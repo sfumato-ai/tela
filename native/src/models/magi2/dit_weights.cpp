@@ -10,6 +10,8 @@
 #include "core/parse.h"
 #include "core/perf.h"
 #include "core/scope_guard.h"
+#include "gpu/profile.h"
+#include "kernels/common/seppia_caps.h"
 #include "kernels/linear/convrot.h"
 #include "models/common/quant_meta.h"
 #include "models/common/quantize.h"
@@ -1269,6 +1271,7 @@ struct Tier2PostOp {
 struct Tier2PostUpload final : RingPostUpload {
   const std::vector<std::vector<Tier2PostOp>>* ops = nullptr;
   std::size_t min_scratch_bytes = 0;
+  int device_cc = 0;
 
   void run(int piece, std::byte* slot_dev, std::size_t slot_bytes, std::byte* scratch_dev, std::size_t scratch_bytes,
            cudaStream_t copy_stream) const override {
@@ -1300,6 +1303,7 @@ struct Tier2PostUpload final : RingPostUpload {
                                                        op.planes, op.rows, op.cols, copy_stream);
           break;
         case Tier2PostOp::Kind::exl3_moe_strips:
+          kernels::require_seppia_kernels(device_cc, "magi2 exl3_repack_strips_batched");
           TELA_CHECK(scratch_dev != nullptr && op.bytes <= scratch_bytes,
                      "magi2 weights: EXL3 MoE strip repack exceeds post-upload scratch");
           CUDA_CHECK(cudaMemcpyAsync(scratch_dev, dst, op.bytes, cudaMemcpyDeviceToDevice, copy_stream));
@@ -1845,6 +1849,7 @@ void DitWeights::rebuild_stream_metadata() {
   post_upload_scratch_bytes_ = next_post_scratch;
   impl_->post_upload.ops = &impl_->stream_post_ops;
   impl_->post_upload.min_scratch_bytes = post_upload_scratch_bytes_;
+  impl_->post_upload.device_cc = next_has_post_upload ? gpu::read(opts_.device).cc : 0;
   has_post_upload_ = next_has_post_upload;
 
   if (needs_uploader) {

@@ -13,6 +13,7 @@
 #include "gpu/seppia.h"
 #include "kernels/attn/phases.h"
 #include "kernels/attn/spark/reblock.h"
+#include "kernels/common/seppia_caps.h"
 #include "kernels/linear/blas.h"
 #include "kernels/linear/convrot.h"
 #include "kernels/linear/ext.h"
@@ -603,6 +604,7 @@ std::size_t lora_stack_bytes(const Config& cfg, const lora::Stack& stack) {
 
 void Dit::prepare_layout(const std::filesystem::path& checkpoint_path, const WeightLoadOptions& opts,
                          const gpu::Profile& profile, std::span<const lora::File> loras) {
+  kernels::require_seppia_kernels(profile.facts.cc, "magi2");
   release_all();
   device_ = opts.device;
   profile_ = profile;

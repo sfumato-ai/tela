@@ -1,5 +1,7 @@
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/common/launch.cuh"
+#include "kernels/common/seppia_caps.h"
 #include "kernels/linear/asym_w4a8.h"
 #include "kernels/linear/convrot.h"
 #include "kernels/moe/moe.h"
@@ -92,8 +94,13 @@ MoePath pick_path(const smoe::LaunchConfig& config, const AllQuantExpert& expert
     if (is_up && (expert.asym.gate_up == sw::GateUpLayout::nongated || !sw::is_gated_moe_act(shape.act))) {
       return MoePath::none;
     }
+    if (expert.asym.convrot_groupsize != linear::convrot::k_group_size &&
+        !kernels::has_seppia_kernels(config.cc)) {
+      return MoePath::none;
+    }
     return MoePath::asym_w4a8;
   }
+  if (!kernels::has_seppia_kernels(config.cc)) return MoePath::none;
   const sw::Expert& e = expert.seppia;
   const sw::QuantFormat fmt = is_up ? e.w13_format : e.w2_format;
   const sw::ExpertLayout layout = is_up ? e.w13_layout : e.w2_layout;
@@ -189,9 +196,13 @@ void validate(const smoe::LaunchConfig& config, const AllQuantExpert& expert, co
   TELA_CHECK(valid_shape(shape), "moe::validate: invalid MoeShape dimensions");
   TELA_CHECK(exl3_pairing_valid(expert), "moe::validate: EXL3 requires both w13 and w2 to use EXL3");
   TELA_CHECK(pick_up_path(config, expert, shape) != MoePath::none,
-             "moe::validate: unsupported w13 format/layout/device configuration");
+             kernels::has_seppia_kernels(config.cc)
+                 ? "moe::validate: unsupported w13 format/layout/device configuration"
+                 : "moe::validate: unsupported w13 format/layout/device configuration (seppia MoE paths require Ampere sm_80+)");
   TELA_CHECK(pick_down_path(config, expert, shape) != MoePath::none,
-             "moe::validate: unsupported w2 format/layout/device configuration");
+             kernels::has_seppia_kernels(config.cc)
+                 ? "moe::validate: unsupported w2 format/layout/device configuration"
+                 : "moe::validate: unsupported w2 format/layout/device configuration (seppia MoE paths require Ampere sm_80+)");
 }
 
 std::size_t all_quant_up_workspace_bytes(const smoe::LaunchConfig& config, const AllQuantExpert& expert,
@@ -228,13 +239,20 @@ void wgemm_up_all_quant(const smoe::LaunchConfig& config, const AllQuantExpert& 
                         std::size_t ws_bytes, cudaStream_t stream) {
   TELA_CHECK(tokens >= 0, "moe::wgemm_up_all_quant: negative tokens");
   const MoePath path = pick_up_path(config, expert, work.shape);
-  TELA_CHECK(path != MoePath::none, "moe::wgemm_up_all_quant: unsupported w13 configuration");
+  TELA_CHECK(path != MoePath::none,
+             kernels::has_seppia_kernels(config.cc)
+                 ? "moe::wgemm_up_all_quant: unsupported w13 configuration"
+                 : "moe::wgemm_up_all_quant: unsupported w13 configuration (seppia MoE paths require Ampere sm_80+)");
   if (tokens == 0) return;
 
   TELA_CHECK(x != nullptr && act != nullptr, "moe::wgemm_up_all_quant: null x or act");
   const std::size_t need = all_quant_up_workspace_bytes(config, expert, work.shape, tokens);
   if (need > 0) {
     TELA_CHECK(workspace != nullptr && ws_bytes >= need, "moe::wgemm_up_all_quant: insufficient workspace");
+  }
+
+  if (path != MoePath::asym_w4a8) {
+    kernels::require_seppia_kernels(kernels::device_cc(), "moe::wgemm_up_all_quant");
   }
 
   const auto* x_u16 = reinterpret_cast<const std::uint16_t*>(x);
@@ -300,13 +318,20 @@ void wgemm_down_all_quant(const smoe::LaunchConfig& config, const AllQuantExpert
                           std::size_t ws_bytes, cudaStream_t stream) {
   TELA_CHECK(tokens >= 0, "moe::wgemm_down_all_quant: negative tokens");
   const MoePath path = pick_down_path(config, expert, work.shape);
-  TELA_CHECK(path != MoePath::none, "moe::wgemm_down_all_quant: unsupported w2 configuration");
+  TELA_CHECK(path != MoePath::none,
+             kernels::has_seppia_kernels(config.cc)
+                 ? "moe::wgemm_down_all_quant: unsupported w2 configuration"
+                 : "moe::wgemm_down_all_quant: unsupported w2 configuration (seppia MoE paths require Ampere sm_80+)");
   if (tokens == 0) return;
 
   TELA_CHECK(act != nullptr && down != nullptr, "moe::wgemm_down_all_quant: null act or down");
   const std::size_t need = all_quant_down_workspace_bytes(config, expert, work.shape, tokens);
   if (need > 0) {
     TELA_CHECK(workspace != nullptr && ws_bytes >= need, "moe::wgemm_down_all_quant: insufficient workspace");
+  }
+
+  if (path != MoePath::asym_w4a8) {
+    kernels::require_seppia_kernels(kernels::device_cc(), "moe::wgemm_down_all_quant");
   }
 
   const int pairs = tokens * work.shape.top_k;

@@ -1,3 +1,4 @@
+#include "common/test_kernels.h"
 #include "common/test_support.h"
 #include "core/check.h"
 #include "core/arena.h"
@@ -246,6 +247,7 @@ int main() {
     for (std::size_t i = 0; i < latent.size(); ++i) latent[i] = det_weight(999, i, 1.5f);
 
     tela::gpu::Stream stream = tela::gpu::Stream::create(true);
+    test_kernels::check_hmax2_f16_oracle(stream.get());
     tela::Arena dev_latent;
     dev_latent.resize(latent.size() * sizeof(float));
     auto* d_lat = reinterpret_cast<float*>(dev_latent.at(0));

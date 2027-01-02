@@ -14,6 +14,7 @@
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "gpu/memory_plan.h"
+#include "kernels/common/seppia_caps.h"
 #include "lora/lora.h"
 #include "models/common/blob_store.h"
 #include "models/common/cache.h"
@@ -665,6 +666,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     if (opts.device < 0 || opts.device >= dev_count) {
       throw parse::ValidationError("magi2: invalid CUDA device index " + std::to_string(opts.device), "device");
     }
+    kernels::require_seppia_kernels(profile.facts.cc, "magi2");
 
     ConfigurePlan plan{};
     plan.device = opts.device;

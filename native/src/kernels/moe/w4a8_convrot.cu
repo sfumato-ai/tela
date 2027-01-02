@@ -4,6 +4,7 @@
 #include "kernels/common/convert.cuh"
 #include "kernels/common/launch.cuh"
 #include "kernels/common/mma.cuh"
+#include "kernels/common/seppia_caps.h"
 #include "kernels/linear/asym_w4a8.h"
 #include "kernels/linear/asym_w4a8_device.cuh"
 #include "kernels/linear/convrot.cuh"
@@ -1501,6 +1502,7 @@ void quantize_asym_act(const __nv_bfloat16* x, int rows, int cols, bool use_rot,
   if (use_rot) {
     (void)linear::int8::quantize(linear::Input::plain, x, rows, cols, act_mem, stream);
   } else {
+    kernels::require_seppia_kernels(kernels::device_cc(), "moe::w4a8_convrot non-convrot quantize_int8");
     seppia::kernels::moe::quantize_int8(reinterpret_cast<const std::uint16_t*>(x), rows, cols, cb.codes, cb.scale,
                                         stream);
   }

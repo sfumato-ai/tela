@@ -322,7 +322,7 @@ class GateContractTest(unittest.TestCase):
 
         linux_entries = parse_matrix_entries(linux_block)
         win_entries = parse_matrix_entries(win_block)
-        self.assertEqual(len(linux_entries), 6)
+        self.assertEqual(len(linux_entries), 7)
         for tag in ("cu128", "cu134"):
             for arch in ("86-real", "89-real", "120"):
                 self.assertTrue(
@@ -334,6 +334,15 @@ class GateContractTest(unittest.TestCase):
                     ),
                     f"linux-cuda missing entry for ({tag}, {arch})",
                 )
+        self.assertTrue(
+            any(
+                e.get("cuda_tag") == "cu128"
+                and e.get("archs") == "75-real"
+                and e.get("check_sm75") == "true"
+                for e in linux_entries
+            ),
+            "linux-cuda must include cu128 75-real sm_75 compile/stub-test leg",
+        )
         self.assertEqual(len(win_entries), 4)
         for tag in ("cu128", "cu134"):
             for arch in ("89-real", "120"):

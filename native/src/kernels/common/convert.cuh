@@ -67,6 +67,24 @@ __device__ __forceinline__ uint4 pack_s8x16(const float (&v)[16], float inv_scal
       pack_s8x4(v[12] * inv_scale, v[13] * inv_scale, v[14] * inv_scale, v[15] * inv_scale));
 }
 
+namespace detail {
+
+__device__ __forceinline__ __half2 hmax2_f16_emulated(__half2 a, __half2 b) {
+  const float2 fa = __half22float2(a);
+  const float2 fb = __half22float2(b);
+  return __floats2half2_rn(fmaxf(fa.x, fb.x), fmaxf(fa.y, fb.y));
+}
+
+}  // namespace detail
+
+__device__ __forceinline__ __half2 hmax2_f16(__half2 a, __half2 b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+  return __hmax2(a, b);
+#else
+  return detail::hmax2_f16_emulated(a, b);
+#endif
+}
+
 __device__ __forceinline__ float ex2_approx_ftz(float x) {
   float y;
   asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));

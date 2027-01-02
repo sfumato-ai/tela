@@ -17,6 +17,7 @@
 #include "gpu/profile.h"
 #include "gpu/seppia.h"
 #include "kernels/attn/gqa_prefill.h"
+#include "kernels/common/seppia_caps.h"
 #include "kernels/flash/flash.h"
 #include "kernels/linear/ext.h"
 #include "kernels/norm/norm.h"
@@ -990,6 +991,10 @@ Encoder& Encoder::operator=(Encoder&& other) noexcept = default;
 
 std::unique_ptr<Encoder> Encoder::open(const fs::path& checkpoint, const fs::path& tokenizer_path,
                                        const OpenOptions& opts) {
+  int dev = opts.device;
+  if (dev < 0) CUDA_CHECK(cudaGetDevice(&dev));
+  kernels::require_seppia_kernels(gpu::read(dev).cc, "qwen35");
+
   checkpoint::Meta meta = checkpoint::probe(checkpoint);
   Config cfg = Config::probe(meta, opts.config_json);
   std::optional<sw::gguf::File> vision_gguf = detail::resolve_vision_gguf(meta, cfg, opts.mmproj_path);
@@ -998,8 +1003,6 @@ std::unique_ptr<Encoder> Encoder::open(const fs::path& checkpoint, const fs::pat
   detail::ModelPlan plan = detail::build_model_plan(meta, cfg, loaded, vision_gguf ? &(*vision_gguf) : nullptr);
   auto tok = try_load_tokenizer(meta, cfg, checkpoint, tokenizer_path);
 
-  int dev = opts.device;
-  if (dev < 0) CUDA_CHECK(cudaGetDevice(&dev));
   auto impl = std::make_unique<Impl>(std::move(meta), std::move(vision_gguf), std::move(cfg), std::move(plan),
                                      std::move(tok), loaded, dev, opts.vram_budget_bytes);
   return std::unique_ptr<Encoder>(new Encoder(std::move(impl)));

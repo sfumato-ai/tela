@@ -2130,6 +2130,7 @@ std::size_t swiglu_quant_scratch_bytes(int rows, int h) {
 Coded multiply_swiglu_quantize(const Coded& x, const Weight& w, void* fc2_codes_mem, void* scratch_f32,
                                cudaStream_t stream, const SwiGLUBranch* branches, int branch_count,
                                __nv_bfloat16* act_out) {
+  TELA_CHECK(kernels::device_cc() >= 80, "int8 multiply_swiglu_quantize: requires SM80+");
   if (x.cols != w.cols) throw std::runtime_error("int8 multiply_swiglu_quantize: x.cols != w.cols");
   if (w.rows % 512 != 0) throw std::invalid_argument("int8 multiply_swiglu_quantize: weight rows must be a multiple of 512");
   if (w.cols % 16 != 0) throw std::invalid_argument("int8 multiply_swiglu_quantize: weight cols must be a multiple of 16");

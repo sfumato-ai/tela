@@ -3,12 +3,16 @@
 #include "core/arena.h"
 #include "core/check.h"
 #include "core/math.h"
+#include "kernels/common/convert.cuh"
 #include "kernels/common/reduce.cuh"
 #include "kernels/linear/int4_common.cuh"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
+#include <string>
+#include <vector>
 
 namespace test_kernels {
 namespace {
@@ -90,6 +94,28 @@ __global__ void accumulate_col_sq_bf16_kernel(const __nv_bfloat16* __restrict__ 
   sum_sq[col] += acc;
 }
 
+__global__ void hmax2_f16_oracle_kernel(const std::uint16_t* __restrict__ vals, int count,
+                                        std::uint16_t* __restrict__ out_emulated,
+                                        std::uint16_t* __restrict__ out_native) {
+  const int idx = int(blockIdx.x) * int(blockDim.x) + int(threadIdx.x);
+  const int total = count * count;
+  if (idx >= total) return;
+  const int i = idx / count;
+  const int j = idx % count;
+  const __half a_lo = __ushort_as_half(vals[i]);
+  const __half a_hi = __ushort_as_half(vals[j]);
+  const __half b_lo = __ushort_as_half(vals[j]);
+  const __half b_hi = __ushort_as_half(vals[i]);
+  const __half2 ha = __halves2half2(a_lo, a_hi);
+  const __half2 hb = __halves2half2(b_lo, b_hi);
+  const __half2 emu = tela::kernels::detail::hmax2_f16_emulated(ha, hb);
+  const __half2 nat = tela::kernels::hmax2_f16(ha, hb);
+  out_emulated[2 * idx + 0] = __half_as_ushort(__low2half(emu));
+  out_emulated[2 * idx + 1] = __half_as_ushort(__high2half(emu));
+  out_native[2 * idx + 0] = __half_as_ushort(__low2half(nat));
+  out_native[2 * idx + 1] = __half_as_ushort(__high2half(nat));
+}
+
 }  // namespace
 
 void transpose_f64(const double* src, double* dst, int rows, int cols, cudaStream_t stream) {
@@ -142,6 +168,59 @@ void accumulate_col_sq_bf16(const __nv_bfloat16* x, int rows, int cols, double* 
   TELA_CHECK(x != nullptr && sum_sq != nullptr, "test_kernels::accumulate_col_sq_bf16: null pointer");
   accumulate_col_sq_bf16_kernel<<<tela::blocks_for(cols, k_threads), k_threads, 0, stream>>>(x, rows, cols, sum_sq);
   CUDA_CHECK(cudaGetLastError());
+}
+
+void check_hmax2_f16_oracle(cudaStream_t stream) {
+  constexpr std::array<std::uint16_t, 13> k_edge_f16 = {
+      0xFC00u,  // -Inf
+      0xFBFFu,  // -65504
+      0xFBF0u,  // -65024 (~-65000)
+      0xBE00u,  // -1.5
+      0x8001u,  // -subnormal
+      0x8000u,  // -0.0
+      0x0000u,  // +0.0
+      0x0001u,  // +subnormal
+      0x3E00u,  // +1.5
+      0x7BF0u,  // +65024 (~+65000)
+      0x7BFFu,  // +65504
+      0x7C00u,  // +Inf
+      0x7E00u,  // qNaN
+  };
+  constexpr int k_count = static_cast<int>(k_edge_f16.size());
+  constexpr int k_pairs = k_count * k_count;
+  constexpr std::size_t k_out_elems = static_cast<std::size_t>(k_pairs) * 2u;
+
+  tela::Arena arena;
+  const std::size_t vals_off = 0u;
+  const std::size_t emu_off = tela::round_up(k_edge_f16.size() * sizeof(std::uint16_t), std::size_t{256});
+  const std::size_t nat_off = emu_off + tela::round_up(k_out_elems * sizeof(std::uint16_t), std::size_t{256});
+  arena.resize(nat_off + tela::round_up(k_out_elems * sizeof(std::uint16_t), std::size_t{256}));
+
+  auto* d_vals = reinterpret_cast<std::uint16_t*>(arena.at(vals_off));
+  auto* d_emu = reinterpret_cast<std::uint16_t*>(arena.at(emu_off));
+  auto* d_nat = reinterpret_cast<std::uint16_t*>(arena.at(nat_off));
+  CUDA_CHECK(cudaMemcpyAsync(d_vals, k_edge_f16.data(), k_edge_f16.size() * sizeof(std::uint16_t),
+                             cudaMemcpyHostToDevice, stream));
+  hmax2_f16_oracle_kernel<<<tela::blocks_for(k_pairs, k_threads), k_threads, 0, stream>>>(d_vals, k_count, d_emu,
+                                                                                          d_nat);
+  CUDA_CHECK(cudaGetLastError());
+
+  std::vector<std::uint16_t> h_emu(k_out_elems);
+  std::vector<std::uint16_t> h_nat(k_out_elems);
+  CUDA_CHECK(cudaMemcpyAsync(h_emu.data(), d_emu, k_out_elems * sizeof(std::uint16_t), cudaMemcpyDeviceToHost, stream));
+  CUDA_CHECK(cudaMemcpyAsync(h_nat.data(), d_nat, k_out_elems * sizeof(std::uint16_t), cudaMemcpyDeviceToHost, stream));
+  tela::gpu::sync_download(stream);
+
+  auto is_f16_nan = [](std::uint16_t bits) noexcept { return (bits & 0x7C00u) == 0x7C00u && (bits & 0x03FFu) != 0u; };
+  auto is_f16_zero = [](std::uint16_t bits) noexcept { return (bits & 0x7FFFu) == 0u; };
+
+  for (std::size_t idx = 0; idx < k_out_elems; ++idx) {
+    const std::uint16_t eb = h_emu[idx];
+    const std::uint16_t nb = h_nat[idx];
+    const bool match = (eb == nb) || (is_f16_nan(eb) && is_f16_nan(nb)) || (is_f16_zero(eb) && is_f16_zero(nb));
+    TELA_CHECK(match, "test_kernels::check_hmax2_f16_oracle: mismatch at lane " + std::to_string(idx) +
+                          " emu=" + std::to_string(eb) + " native=" + std::to_string(nb));
+  }
 }
 
 }  // namespace test_kernels

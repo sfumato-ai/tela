@@ -4,6 +4,7 @@
 #include "core/math.h"
 #include "kernels/common/convert.cuh"
 #include "kernels/common/launch.cuh"
+#include "kernels/common/seppia_caps.h"
 #include "kernels/linear/convrot.h"
 #include "kernels/linear/linear.h"
 
@@ -59,7 +60,11 @@ bool valid_asym(const asym_w4a8::Weight& a) noexcept {
 DensePath pick_dense_path(const seppia::gpu::Facts& facts, const Weight& w, int m) noexcept {
   if (m < 0) return DensePath::none;
   if (w.is_asym_w4a8) {
-    return valid_asym(w.asym) ? DensePath::asym_w4a8 : DensePath::none;
+    if (!valid_asym(w.asym)) return DensePath::none;
+    if (w.asym.convrot_groupsize != convrot::k_group_size && !kernels::has_seppia_kernels(facts.cc())) {
+      return DensePath::none;
+    }
+    return DensePath::asym_w4a8;
   }
   const seppia::weights::Dense& d = w.dense;
   if (d.rows <= 0 || d.cols <= 0) return DensePath::none;
@@ -81,6 +86,7 @@ DensePath pick_dense_path(const seppia::gpu::Facts& facts, const Weight& w, int 
     return DensePath::none;
   }
   if (w.convrot_groupsize != 0 || w.scalar_scale) return DensePath::none;
+  if (!kernels::has_seppia_kernels(facts.cc())) return DensePath::none;
 
   if (d.format == seppia::weights::QuantFormat::exl3) {
     return seppia::kernels::dense::exl3_supports_gemv(d, 1) ? DensePath::exl3_native : DensePath::none;
@@ -185,7 +191,10 @@ void multiply_i8(const Coded& x, const Weight& w, __nv_bfloat16* y, cudaStream_t
 void multiply(const seppia::gpu::Facts& facts, const __nv_bfloat16* x, int m, const Weight& w, __nv_bfloat16* y,
               void* workspace, std::size_t ws_bytes, cudaStream_t stream) {
   const DensePath path = pick_dense_path(facts, w, m);
-  TELA_CHECK(path != DensePath::none, "linear::ext::multiply: unsupported weight/device/shape");
+  TELA_CHECK(path != DensePath::none,
+             kernels::has_seppia_kernels(facts.cc())
+                 ? "linear::ext::multiply: unsupported weight/device/shape"
+                 : "linear::ext::multiply: unsupported weight/device/shape (seppia quantized paths require Ampere sm_80+)");
   if (m == 0) return;
 
   const int rows = w.is_asym_w4a8 ? w.asym.rows : w.dense.rows;
@@ -200,6 +209,10 @@ void multiply(const seppia::gpu::Facts& facts, const __nv_bfloat16* x, int m, co
     TELA_CHECK(workspace != nullptr && ws_bytes >= need, "linear::ext::multiply: insufficient workspace");
     TELA_CHECK(!tela::overlaps(workspace, need, x, x_bytes) && !tela::overlaps(workspace, need, y, y_bytes),
                "linear::ext::multiply: workspace overlaps x or y");
+  }
+
+  if (path == DensePath::exl3_native || path == DensePath::q8_tc || path == DensePath::dequant_bf16) {
+    kernels::require_seppia_kernels(kernels::device_cc(), "linear::ext::multiply");
   }
 
   switch (path) {

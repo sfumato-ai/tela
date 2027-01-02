@@ -19,7 +19,8 @@ struct ArchProfile {
   gpu::Facts facts;
 };
 
-constexpr std::array<ArchProfile, 4> k_arches{{
+constexpr std::array<ArchProfile, 5> k_arches{{
+    {"sm_75", {.cc = 75, .sms = 68, .l2 = 6u << 20, .smem_per_sm = 65536, .smem = 65536, .vram = 11ull << 30, .has_fp8 = false, .has_fp4 = false}},
     {"sm_86", {.cc = 86, .sms = 82, .l2 = 6u << 20, .smem_per_sm = 102400, .smem = 101376, .vram = 24ull << 30, .has_fp8 = false, .has_fp4 = false}},
     {"sm_89", {.cc = 89, .sms = 128, .l2 = 72u << 20, .smem_per_sm = 102400, .smem = 101376, .vram = 24ull << 30, .has_fp8 = true, .has_fp4 = false}},
     {"sm_120", {.cc = 120, .sms = 170, .l2 = 96u << 20, .smem_per_sm = 102400, .smem = 101376, .vram = 32ull << 30, .has_fp8 = true, .has_fp4 = true}},
@@ -126,6 +127,18 @@ void test_single_router_matrix() {
     }
   }
 
+  require(nn::pick_dispatch_path({75, 65536, false}, linear::Format::int8, linear::Path::base,
+                                 nn::EpilogueKind::swiglu, 64, k_hidden, k_ffn, 256, 32) ==
+              nn::DispatchPath::int8_split,
+          "INT8 swiglu routes to int8_split on sm_75");
+  require(nn::pick_dispatch_path({75, 65536, false}, linear::Format::int4, linear::Path::w4a8,
+                                 nn::EpilogueKind::swiglu, 64, k_hidden, k_ffn, 256, 32) ==
+              nn::DispatchPath::w4a8_split,
+          "W4A8 swiglu routes to w4a8_split on sm_75");
+  require(nn::pick_dispatch_path({75, 65536, false}, linear::Format::nvfp4, linear::Path::base,
+                                 nn::EpilogueKind::plain, 64, k_hidden, k_ffn, 16, 0) ==
+              nn::DispatchPath::unsupported,
+          "NVFP4 rejected on sm_75");
   require(nn::pick_dispatch_path({86, 101376, false}, linear::Format::int4, linear::Path::base,
                                  nn::EpilogueKind::swiglu, 64, k_hidden, k_ffn, 128, 64) ==
               nn::DispatchPath::int4_swiglu_quant,

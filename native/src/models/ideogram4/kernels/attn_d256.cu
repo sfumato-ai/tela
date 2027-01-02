@@ -320,14 +320,16 @@ __global__ void __launch_bounds__(k_threads, 2)
       }
     }
 
-    const __half2 hm0 = __hmax2(__hmax2(*reinterpret_cast<const __half2*>(&s16[0][0]),
-                                        *reinterpret_cast<const __half2*>(&s16[1][0])),
-                                __hmax2(*reinterpret_cast<const __half2*>(&s16[2][0]),
-                                        *reinterpret_cast<const __half2*>(&s16[3][0])));
-    const __half2 hm1 = __hmax2(__hmax2(*reinterpret_cast<const __half2*>(&s16[0][1]),
-                                        *reinterpret_cast<const __half2*>(&s16[1][1])),
-                                __hmax2(*reinterpret_cast<const __half2*>(&s16[2][1]),
-                                        *reinterpret_cast<const __half2*>(&s16[3][1])));
+    const __half2 hm0 = tela::kernels::hmax2_f16(
+        tela::kernels::hmax2_f16(*reinterpret_cast<const __half2*>(&s16[0][0]),
+                                 *reinterpret_cast<const __half2*>(&s16[1][0])),
+        tela::kernels::hmax2_f16(*reinterpret_cast<const __half2*>(&s16[2][0]),
+                                 *reinterpret_cast<const __half2*>(&s16[3][0])));
+    const __half2 hm1 = tela::kernels::hmax2_f16(
+        tela::kernels::hmax2_f16(*reinterpret_cast<const __half2*>(&s16[0][1]),
+                                 *reinterpret_cast<const __half2*>(&s16[1][1])),
+        tela::kernels::hmax2_f16(*reinterpret_cast<const __half2*>(&s16[2][1]),
+                                 *reinterpret_cast<const __half2*>(&s16[3][1])));
     const float2 fm0 = __half22float2(hm0);
     const float2 fm1 = __half22float2(hm1);
     float top[2] = {fmaxf(fm0.x, fm0.y), fmaxf(fm1.x, fm1.y)};

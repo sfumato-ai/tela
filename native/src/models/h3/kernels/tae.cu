@@ -1,6 +1,7 @@
 #include "models/h3/kernels/tae.cuh"
 
 #include "core/check.h"
+#include "kernels/common/convert.cuh"
 
 #include <bit>
 #include <cmath>
@@ -23,7 +24,7 @@ __device__ __forceinline__ uint4 relu_uint4(uint4 v) {
   const __half2 zero = __float2half2_rn(0.f);
   __half2* h2 = reinterpret_cast<__half2*>(&v);
 #pragma unroll
-  for (int i = 0; i < 4; ++i) h2[i] = __hmax2(h2[i], zero);
+  for (int i = 0; i < 4; ++i) h2[i] = tela::kernels::hmax2_f16(h2[i], zero);
   return v;
 }
 

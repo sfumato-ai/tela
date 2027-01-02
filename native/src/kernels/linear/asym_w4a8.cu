@@ -4,6 +4,7 @@
 #include "core/math.h"
 #include "kernels/common/launch.cuh"
 #include "kernels/common/mma.cuh"
+#include "kernels/common/seppia_caps.h"
 #include "kernels/linear/asym_w4a8_device.cuh"
 #include "kernels/linear/convrot.h"
 #include "kernels/linear/linear.h"
@@ -343,6 +344,7 @@ void multiply(const __nv_bfloat16* x, int m, const Weight& w, __nv_bfloat16* y, 
   if (w.convrot_groupsize == convrot::k_group_size) {
     x_coded = int8::quantize(Input::plain, x, m, w.cols, workspace, stream);
   } else {
+    kernels::require_seppia_kernels(kernels::device_cc(), "asym_w4a8 non-convrot quantize_int8");
     const int8::CodedBuf cb = int8::coded_at(workspace, m, w.cols);
     seppia::kernels::moe::quantize_int8(reinterpret_cast<const std::uint16_t*>(x), m, w.cols, cb.codes, cb.scale,
                                         stream);

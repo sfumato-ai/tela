@@ -17,4 +17,6 @@ void quantize_residual_weight(const float* residual, int rows, int cols, float c
 
 void accumulate_col_sq_bf16(const __nv_bfloat16* x, int rows, int cols, double* sum_sq, cudaStream_t stream);
 
+void check_hmax2_f16_oracle(cudaStream_t stream);
+
 }  // namespace test_kernels

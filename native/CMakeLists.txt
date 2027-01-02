@@ -91,40 +91,72 @@ if(UNIX AND NOT APPLE AND (TELA_SANITIZER OR CMAKE_CXX_FLAGS MATCHES "-fsanitize
 endif()
 
 set(TELA_HAS_SM120A_ENABLED OFF)
+set(TELA_HAVE_SEPPIA_KERNELS 0)
 if(TELA_ENABLE_CUDA)
   find_package(CUDAToolkit REQUIRED)
 
   set(_tela_120a_archs)
+  set(_tela_seppia_archs)
   set(_tela_archs)
   foreach(_arch IN LISTS CMAKE_CUDA_ARCHITECTURES)
-    if(NOT _arch MATCHES "^(native|all|all-major)$")
-      list(APPEND _tela_archs ${_arch})
-      continue()
-    endif()
-    foreach(_cc 120 121)
-      try_compile(_compiled SOURCE_FROM_CONTENT sm_${_cc}.cu
-                  "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == ${_cc}0\n#error tela: sm_${_cc} is built\n#endif\nint main() { return 0; }\n"
-                  NO_CACHE LOG_DESCRIPTION "Does ${_arch} build sm_${_cc}?"
-                  CMAKE_FLAGS -DCMAKE_CUDA_ARCHITECTURES=${_arch} OUTPUT_VARIABLE _diagnostic)
-      if(_diagnostic MATCHES "tela: sm_${_cc} is built")
-        list(APPEND _tela_archs ${_cc})
+    if(_arch STREQUAL "native")
+      if(CMAKE_CUDA_ARCHITECTURES_NATIVE)
+        list(APPEND _tela_archs ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
+      else()
+        foreach(_cc 75 80 86 87 89 90 100 101 103 120 121)
+          try_compile(_compiled SOURCE_FROM_CONTENT sm_native_${_cc}.cu
+                      "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == ${_cc}0\n#error tela: sm_${_cc} is built\n#endif\nint main() { return 0; }\n"
+                      NO_CACHE LOG_DESCRIPTION "Does native build sm_${_cc}?"
+                      CMAKE_FLAGS -DCMAKE_CUDA_ARCHITECTURES=native OUTPUT_VARIABLE _diagnostic)
+          if(_diagnostic MATCHES "tela: sm_${_cc} is built")
+            list(APPEND _tela_archs ${_cc})
+          endif()
+        endforeach()
       endif()
-    endforeach()
+    elseif(_arch STREQUAL "all")
+      if(CMAKE_CUDA_ARCHITECTURES_ALL)
+        list(APPEND _tela_archs ${CMAKE_CUDA_ARCHITECTURES_ALL})
+      elseif(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
+        list(APPEND _tela_archs 75 80 86 87 89 90 100 120)
+      else()
+        list(APPEND _tela_archs 75 80 86 87 89 90)
+      endif()
+    elseif(_arch STREQUAL "all-major")
+      if(CMAKE_CUDA_ARCHITECTURES_ALL_MAJOR)
+        list(APPEND _tela_archs ${CMAKE_CUDA_ARCHITECTURES_ALL_MAJOR})
+      elseif(CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
+        list(APPEND _tela_archs 75 80 90 100 120)
+      else()
+        list(APPEND _tela_archs 75 80 90)
+      endif()
+    else()
+      list(APPEND _tela_archs ${_arch})
+    endif()
   endforeach()
   foreach(_arch IN LISTS _tela_archs)
     if(_arch MATCHES "^(12[01])(a|f)?(-real|-virtual)?$")
       list(APPEND _tela_120a_archs ${CMAKE_MATCH_1})
     endif()
+    string(REGEX MATCH "^([0-9]+)" _arch_num_match "${_arch}")
+    if(_arch_num_match AND CMAKE_MATCH_1 GREATER_EQUAL 80)
+      list(APPEND _tela_seppia_archs "${_arch}")
+    endif()
   endforeach()
   list(REMOVE_DUPLICATES _tela_120a_archs)
+  list(REMOVE_DUPLICATES _tela_seppia_archs)
   if(_tela_120a_archs AND CUDAToolkit_VERSION VERSION_GREATER_EQUAL "12.8")
     set(TELA_HAS_SM120A_ENABLED ON)
+  endif()
+  if(_tela_seppia_archs)
+    set(TELA_HAVE_SEPPIA_KERNELS 1)
   endif()
   set(_tela_cuda_archs_list ${CMAKE_CUDA_ARCHITECTURES})
   if(CMAKE_CUDA_ARCHITECTURES STREQUAL "native" AND _tela_archs)
     set(_tela_cuda_archs_list ${_tela_archs})
   endif()
   list(JOIN _tela_cuda_archs_list "," _tela_cuda_archs_str)
+  list(JOIN _tela_seppia_archs "," _tela_seppia_archs_str)
+  message(STATUS "Tela CUDA archs: ${_tela_cuda_archs_str} | seppia sm_80+ archs: ${_tela_seppia_archs_str} (TELA_HAVE_SEPPIA_KERNELS=${TELA_HAVE_SEPPIA_KERNELS})")
   file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/generated/tela_cuda_archs.h"
        CONTENT "#pragma once\n#define TELA_CUDA_ARCHITECTURES_STR \"@_tela_cuda_archs_str@\"\n"
        @ONLY)
@@ -424,21 +456,29 @@ elseif(WIN32)
   target_link_libraries(tela_core PRIVATE shell32)
 endif()
 
-add_library(tela_seppia_kernels STATIC
-  third_party/seppia/kernels/moe/route.cu
-  third_party/seppia/kernels/moe/repack.cu
-  third_party/seppia/kernels/moe/wgemm.cu
-  third_party/seppia/kernels/moe/wgemm_fp8.cu
-  third_party/seppia/kernels/moe/wgemm_int8.cu
-  third_party/seppia/kernels/moe/wgemm_q8.cu
-  third_party/seppia/kernels/moe/exl3_prefill.cu
-  third_party/seppia/kernels/dense/dequant.cu
-  third_party/seppia/kernels/dense/q8_tc_gemm.cu
-  third_party/seppia/kernels/dense/exl3_dense.cu
-  src/kernels/linear/ext_seppia.cpp
-  third_party/seppia/kernels/gdn/norm_gated.cu
-  third_party/seppia/kernels/gdn/prefill.cu
-)
+if(TELA_HAVE_SEPPIA_KERNELS)
+  add_library(tela_seppia_kernels STATIC
+    third_party/seppia/kernels/moe/route.cu
+    third_party/seppia/kernels/moe/repack.cu
+    third_party/seppia/kernels/moe/wgemm.cu
+    third_party/seppia/kernels/moe/wgemm_fp8.cu
+    third_party/seppia/kernels/moe/wgemm_int8.cu
+    third_party/seppia/kernels/moe/wgemm_q8.cu
+    third_party/seppia/kernels/moe/exl3_prefill.cu
+    third_party/seppia/kernels/dense/dequant.cu
+    third_party/seppia/kernels/dense/q8_tc_gemm.cu
+    third_party/seppia/kernels/dense/exl3_dense.cu
+    src/kernels/linear/ext_seppia.cpp
+    third_party/seppia/kernels/gdn/norm_gated.cu
+    third_party/seppia/kernels/gdn/prefill.cu
+  )
+  set_target_properties(tela_seppia_kernels PROPERTIES CUDA_ARCHITECTURES "${_tela_seppia_archs}")
+else()
+  add_library(tela_seppia_kernels STATIC
+    src/kernels/linear/ext_seppia.cpp
+  )
+endif()
+target_compile_definitions(tela_seppia_kernels PUBLIC TELA_HAVE_SEPPIA_KERNELS=${TELA_HAVE_SEPPIA_KERNELS})
 target_compile_definitions(tela_seppia_kernels PRIVATE SEPPIA_GDN_PREFILL_ONLY=1)
 target_include_directories(tela_seppia_kernels BEFORE PRIVATE
   ${PROJECT_SOURCE_DIR}/third_party/seppia/shim
@@ -1145,6 +1185,7 @@ if(TELA_TESTS)
   tela_add_test(cpu kernels_linear_int4_hsvd tests/cpu/kernels/kernels_linear_int4_hsvd.cpp tela_kernels)
   tela_add_test(cpu kernels_nvfp4_format tests/cpu/kernels/kernels_nvfp4_format.cpp tela_kernels tela_engine)
   tela_add_test(cpu kernels_w4a4_c tests/cpu/kernels/kernels_w4a4_c.cpp tela_kernels tela_w4a4)
+  tela_add_test(cpu sm75_compat tests/cpu/kernels/sm75_compat.cpp tela_kernels tela_magi2)
   tela_add_test(cpu spectral_trace tests/cpu/sampler/spectral_trace.cpp tela_h3_dit tela_engine)
   tela_add_test(cpu layout_regroup tests/cpu/models/layout_regroup.cpp tela_h3_dit)
   tela_add_test(cpu liteca_basis tests/cpu/sampler/liteca_basis.cpp tela_common)
@@ -1333,7 +1374,7 @@ if(TELA_TESTS)
   tela_add_test(l0 dit_graph_hash_mutates_every_field tests/l0/dit_graph_hash_mutates_every_field.cpp tela_h3_dit SANITIZER_LIFECYCLE)
   tela_add_test(l0 model_sampler tests/l0/model_sampler.cpp tela_h3_dit SANITIZER_KERNEL)
   tela_add_test(l0 h3_prefix_noise_aug_gpu tests/l0/h3_prefix_noise_aug.cpp tela_h3_dit SANITIZER_KERNEL)
-  tela_add_test(l0 h3_tae_gpu tests/l0/h3_tae_gpu.cpp tela_h3_video_vae SANITIZER_KERNEL)
+  tela_add_test(l0 h3_tae_gpu tests/l0/h3_tae_gpu.cpp tela_h3_video_vae test_common_kernels SANITIZER_KERNEL)
   tela_add_test(l0 preview_defer_sync tests/l0/preview_defer_sync.cpp tela_cli_support SANITIZER_LIFECYCLE)
   tela_add_test(l0 plan_cache_war tests/l0/plan_cache_war.cu tela_plan SANITIZER_KERNEL)
   tela_add_test(l0 plan_gqa_reuse_oracle tests/l0/plan_gqa_reuse_oracle.cpp tela_plan tela_gpu SANITIZER_KERNEL)
