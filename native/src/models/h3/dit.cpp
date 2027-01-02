@@ -428,7 +428,7 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
 }
 
 void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& request, const StepView& view,
-                         const float* x_in, cudaStream_t stream) {
+                         const float* x_in, cudaStream_t stream, bool reverse_audio = false) {
   const layout::Layout& layout = *view.layout;
   const bool drop_kf = &layout == &request.layout_no_kf;
   const float* x_audio = x_in + b.latents.video_floats;
@@ -436,7 +436,7 @@ void embed_layout_inputs(const Weights& w, const Buffers& b, const Request& requ
   const float carry =
       request.audio_scale == 1.f ? 1.f : shift_sigma(sigma_v, request.shift_video, request.shift_audio) / sigma_v;
   embed::patchify(x_in, request.video_t, view.video_h, view.video_w, b.video_rows, stream);
-  if (request.audio_t > 0) embed::pack_audio(x_audio, request.audio_t, carry, b.audio_rows, stream);
+  if (request.audio_t > 0) embed::pack_audio(x_audio, request.audio_t, carry, b.audio_rows, stream, reverse_audio);
 
   int cond_video = drop_kf ? request.cond_video_no_kf_rows : 0;
   int cond_audio = drop_kf ? request.cond_audio_no_kf_rows : 0;
@@ -1336,7 +1336,8 @@ void evaluate(Model& model, const Request& request, int step, const plan::Settin
 void evaluate_with_capture(Model& model, const Request& request, int eval_idx, int eval_count,
                            const EvalPoint& eval, const plan::Settings& attention, const float* x_in,
                            float* denoised, const DwdCapture* capture, cudaStream_t stream,
-                           std::uint64_t skip_block_mask, const StepView* view_override, LiteCaPass* liteca) {
+                           std::uint64_t skip_block_mask, const StepView* view_override, LiteCaPass* liteca,
+                           bool reverse_audio) {
   const Weights& w = model.weights;
   const Buffers& b = model.buffers;
   if (eval_idx < 0 || eval_idx >= eval_count || eval.step < 0 || std::size_t(eval.step) >= request.sigmas.size())
@@ -1346,7 +1347,7 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
   const Modulation mod =
       assign_modulation(request, view, diff_threshold_for_step(request.sigmas, eval.step, request.diff_diffusion));
   if (b.step_sigma != nullptr) lora::set_sigma(b.step_sigma, view.sigmas.video, stream);
-  embed_layout_inputs(w, b, request, view, x_in, stream);
+  embed_layout_inputs(w, b, request, view, x_in, stream, reverse_audio);
   LiteCaPass* active_liteca = (skip_block_mask == 0) ? liteca : nullptr;
   if (active_liteca != nullptr && active_liteca->skip) {
     active_liteca->cache->reconstruct_skip(active_liteca->branch, active_liteca->step, active_liteca->va_slice(b.h),

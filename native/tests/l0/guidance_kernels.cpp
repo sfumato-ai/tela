@@ -363,5 +363,69 @@ int main() {
       for (float v : download(d_saved, v_n))
         check::require(std::abs(v - 1.5f) < 1e-5f, "slg rescale zero std_o falls back to 1 - rescale");
     }
+
+    {
+      auto oracle_acfg = [](const std::vector<float>& x, const std::vector<float>& cond, const std::vector<float>& uncond,
+                            const std::vector<float>& base, float scale, float rescale, std::size_t n) {
+        std::vector<double> dg(n), dc(n);
+        double sc = 0.0, sc2 = 0.0, sg = 0.0, sg2 = 0.0;
+        const double dw = double(scale) - 1.0;
+        for (std::size_t i = 0; i < n; ++i) {
+          const double xi = double(x[i]);
+          const double db = xi - double(base[i]);
+          dc[i] = xi - double(cond[i]);
+          const double du = xi - double(uncond[i]);
+          dg[i] = db + dw * (dc[i] - du);
+          sc += dc[i];
+          sc2 += dc[i] * dc[i];
+          sg += dg[i];
+          sg2 += dg[i] * dg[i];
+        }
+        double factor = 1.0;
+        if (rescale > 0.f) {
+          const double nd = double(n);
+          const double denom = n > 1 ? double(n - 1) : 1.0;
+          const double mc = sc / nd, mg = sg / nd;
+          const double std_c = std::sqrt(std::max(0.0, (sc2 - nd * mc * mc) / denom));
+          const double std_g = std::max(std::sqrt(std::max(0.0, (sg2 - nd * mg * mg) / denom)), 1e-6);
+          factor = double(rescale) * (std_c / std_g) + (1.0 - double(rescale));
+        }
+        std::vector<double> out(n);
+        for (std::size_t i = 0; i < n; ++i) out[i] = double(x[i]) - dg[i] * factor;
+        return out;
+      };
+
+      upload(d_x, h_x);
+      upload(d_u, h_u);
+      for (const float rescale : {0.f, 0.7f, 1.f}) {
+        upload(d_c, h_c);
+        guidance::audio_cfg_combine(d_x, d_c, d_u, d_c, 2.2f, rescale, 0, v_n, d_scr, stream);
+        const std::vector<float> got_inplace = download(d_c, v_n);
+        const std::vector<double> ref_inplace = oracle_acfg(h_x, h_c, h_u, h_c, 2.2f, rescale, v_n);
+        check::require(max_abs_diff(got_inplace, ref_inplace) < 1e-5, "audio_cfg_combine in-place matches FP64 oracle");
+
+        upload(d_saved, h_c);
+        upload(d_c, h_s);
+        guidance::audio_cfg_combine(d_x, d_saved, d_u, d_c, 2.2f, rescale, 0, v_n, d_scr, stream);
+        const std::vector<float> got_cfg = download(d_c, v_n);
+        const std::vector<double> ref_cfg = oracle_acfg(h_x, h_c, h_u, h_s, 2.2f, rescale, v_n);
+        check::require(max_abs_diff(got_cfg, ref_cfg) < 1e-5, "audio_cfg_combine CFG-composed matches FP64 oracle");
+      }
+
+      upload(d_c, h_c);
+      guidance::audio_cfg_combine(d_x, d_c, d_u, d_c, 1.f, 0.7f, 0, v_n, d_scr, stream);
+      const std::vector<float> noop = download(d_c, v_n);
+      check::require(std::equal(noop.begin(), noop.end(), h_c.begin()), "audio_cfg_combine scale=1 is a no-op");
+
+      upload(d_c, h_c);
+      guidance::audio_cfg_combine(d_x, d_c, d_u, d_c, 2.2f, 0.7f, 0, 1, d_scr, stream);
+      check::require(std::isfinite(download(d_c, 1)[0]), "audio_cfg_combine n=1 stays finite");
+
+      const std::string err_null = check::error_of([&] {
+        guidance::audio_cfg_combine(d_x, d_c, d_u, d_c, 2.2f, 0.7f, 0, v_n, nullptr, stream);
+      });
+      check::require(err_null.find("null scratch") != std::string::npos,
+                     "audio_cfg_combine rejects null scratch when rescale > 0");
+    }
   });
 }

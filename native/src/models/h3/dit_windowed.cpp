@@ -1223,7 +1223,7 @@ Result render_windowed(Model& model, const Request& base, std::span<const Contex
     throw std::runtime_error("sampler: render_windowed does not support --stop-after-step; pass --window-frames 0");
   if (!base.guidance.is_default())
     throw std::runtime_error(
-        "sampler: render_windowed does not support guidance (--guidance / --slg); "
+        "sampler: render_windowed does not support guidance (--guidance / --slg / --audio-cfg); "
         "pass --window-frames 0 or drop the guidance flags");
   model.buffers.video_locked = detail::is_video_locked(base);
   const int steps = int(base.sigmas.size()) - 1;

@@ -227,6 +227,53 @@ __global__ void scale_inplace_kernel(float* __restrict__ out, std::size_t count,
   out[i] = float(double(out[i]) * factor[0]);
 }
 
+__global__ void audio_cfg_std_reduce_kernel(const float* __restrict__ x, const float* cond_ref,
+                                            const float* __restrict__ uncond, const float* out_base,
+                                            float audio_cfg_scale, float rescale, std::size_t count,
+                                            double* __restrict__ scratch) {
+  __shared__ double smem[k_threads];
+  const double delta_w = double(audio_cfg_scale) - 1.0;
+  double sc = 0.0, sc2 = 0.0, sg = 0.0, sg2 = 0.0;
+  for (std::size_t i = threadIdx.x; i < count; i += blockDim.x) {
+    const double xi = double(x[i]);
+    const double db = xi - double(out_base[i]);
+    const double dc = cond_ref ? (xi - double(cond_ref[i])) : db;
+    const double du = xi - double(uncond[i]);
+    const double dg = db + delta_w * (dc - du);
+    sc += dc;
+    sc2 += dc * dc;
+    sg += dg;
+    sg2 += dg * dg;
+  }
+  const double sum_c = block_sum_f64(sc, smem);
+  const double sum_c2 = block_sum_f64(sc2, smem);
+  const double sum_g = block_sum_f64(sg, smem);
+  const double sum_g2 = block_sum_f64(sg2, smem);
+  if (threadIdx.x == 0) {
+    const double n = double(count);
+    const double denom = count > 1 ? double(count - 1) : 1.0;
+    const double mc = sum_c / n;
+    const double mg = sum_g / n;
+    const double std_c = sqrt(fmax(0.0, (sum_c2 - n * mc * mc) / denom));
+    const double std_g = fmax(sqrt(fmax(0.0, (sum_g2 - n * mg * mg) / denom)), 1e-6);
+    scratch[0] = double(rescale) * (std_c / std_g) + (1.0 - double(rescale));
+  }
+}
+
+__global__ void audio_cfg_apply_kernel(const float* __restrict__ x, const float* cond_ref,
+                                       const float* __restrict__ uncond, float* out_io,
+                                       float audio_cfg_scale, std::size_t count, const double* __restrict__ factor) {
+  const std::size_t i = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
+  if (i >= count) return;
+  const double xi = double(x[i]);
+  const double db = xi - double(out_io[i]);
+  const double dc = cond_ref ? (xi - double(cond_ref[i])) : db;
+  const double du = xi - double(uncond[i]);
+  const double dg = db + (double(audio_cfg_scale) - 1.0) * (dc - du);
+  const double f = factor ? factor[0] : 1.0;
+  out_io[i] = float(xi - dg * f);
+}
+
 }
 
 void tcfg_pre(const float* x, const float* cond, float* uncond_io, std::size_t offset, std::size_t count,
@@ -305,6 +352,25 @@ void slg_combine(const float* cond, const float* slg, float* out_io, float slg_s
     scale_inplace_kernel<<<blocks_for(count, k_threads), k_threads, 0, stream>>>(out_io + offset, count, scratch);
     CUDA_CHECK(cudaGetLastError());
   }
+}
+
+void audio_cfg_combine(const float* x, const float* cond_ref, const float* uncond, float* out_io,
+                       float audio_cfg_scale, float rescale, std::size_t offset, std::size_t count, double* scratch,
+                       cudaStream_t stream) {
+  if (count == 0 || std::fabs(audio_cfg_scale - 1.f) <= 1e-6f) return;
+  if (!x || !cond_ref || !uncond || !out_io) throw std::runtime_error("guidance::audio_cfg_combine: null buffer");
+  const float* cond_arg = (cond_ref == out_io) ? nullptr : (cond_ref + offset);
+  const double* factor_ptr = nullptr;
+  if (rescale > 0.f) {
+    if (!scratch) throw std::runtime_error("guidance::audio_cfg_combine: null scratch for rescale");
+    audio_cfg_std_reduce_kernel<<<1, k_threads, 0, stream>>>(x + offset, cond_arg, uncond + offset,
+                                                             out_io + offset, audio_cfg_scale, rescale, count, scratch);
+    CUDA_CHECK(cudaGetLastError());
+    factor_ptr = scratch;
+  }
+  audio_cfg_apply_kernel<<<blocks_for(count, k_threads), k_threads, 0, stream>>>(
+      x + offset, cond_arg, uncond + offset, out_io + offset, audio_cfg_scale, count, factor_ptr);
+  CUDA_CHECK(cudaGetLastError());
 }
 
 void apply_cfg_pipeline(const GuidanceConfig& cfg, const float* x, float* cond_io, float* uncond_io,

@@ -22,7 +22,7 @@ void evaluate_with_capture(Model& model, const Request& request, int eval_idx, i
                            const EvalPoint& eval, const plan::Settings& attention, const float* x_in,
                            float* denoised, const DwdCapture* capture, cudaStream_t stream,
                            std::uint64_t skip_block_mask = 0, const StepView* view_override = nullptr,
-                           LiteCaPass* liteca = nullptr);
+                           LiteCaPass* liteca = nullptr, bool reverse_audio = false);
 
 struct StepCacheCheck {
   int steps = 0;
@@ -32,6 +32,7 @@ struct StepCacheCheck {
   bool has_control = false;
   bool has_spectral = false;
   bool has_slg = false;
+  bool has_audio_cfg = false;
   bool has_keyframe_until = false;
   bool has_heterogeneous_mask = false;
   bool has_sigma_lora = false;

@@ -447,11 +447,12 @@ tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
   --canvas pass1.safetensors --denoise 0.35 --sampler euler --steps 4 --seed 43 \
   --audio generate --prompt @swap_prompt.txt -o pass2.mp4
 
-# 14. Composable Guidance (--guidance) & Skip-Layer Guidance (--slg) on Base H3 (--cfg > 1.0 requires --prompt-neg)
+# 14. Composable Guidance (--guidance), Skip-Layer Guidance (--slg) & Audio-CFG (--audio-cfg) on Base H3 (--cfg > 1.0 requires --prompt-neg)
 tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 --spark on --lora none \
   --sampler euler --steps 25 --shift 6/3 --cfg 4.5 \
   --guidance zero-star,tcfg,norm=1.0 --slg 7,8,9:scale=2.5:range=0.1..0.5 \
+  --audio-cfg 2.2:0.75..1.0:0.7 \
   --size 1280x704 --frames 73 --audio generate --seed 42 \
   --prompt @t2v_prompt.txt --prompt-neg "blurry, deformed, low quality, jitter, artifacts" -o t2v_guided.mp4
 
@@ -816,7 +817,8 @@ python3 tools/calibrate_plato_key.py \
 | `--dub <video\|off>` | off | Video-to-audio dubbing: locks 100% of video latents, defaults to `--audio generate`, skips Video VAE decode, remuxes `-c:v copy` (or writes audio directly to `.wav`/`.flac`/`.mp3`) |
 | `--guidance <spec>` | `linear` | Composable CFG stages (`off`/`linear`, `zero-star[:zero-init]`, `apg[:eta[:norm_thresh[:momentum]]]`, `tcfg`, `norm=<f>[:pre\|:post]`); requires `--cfg > 1.0` |
 | `--slg <spec>` | `off` | Skip-Layer Guidance DiT block indices/ranges (`0..49`, e.g. `7..9`) with optional `:scale=<f>` (`3.0`), `:range=<a..b>` (`0.01..0.15`), `:rescale=<0..1>` (`0.0`); `off` disables |
-| `--spectral [off\|on\|speed][:<delta>[:<min_scale>]\|:<schedule>]` | `off` | Coarse-to-fine DCT diffusion (bare `--spectral` = `on`; `delta` in `(0, 0.25]`; `speed` also shrinks dense refs on coarse steps when `>= 10%` of tokens). Supports `lcm`, `euler`, `piflow`, `res_multistep`, `dpmpp_2m`. Rejected with `--window-frames`, `--remake`, `--dub`, `--extend`, `--guidance` stages, `--slg`, `--diff-diffusion on`, `--canvas`, `--mask`, `--facefix`, `--controlnet`, `--latent-upscaler`, `--keyframe-until > 0`, `--denoise < 1`, `--stop-after-step`, `--resume-step` |
+| `--audio-cfg <spec>` | `off` | Time-reversed Audio-CFG video guidance (`off` or `<scale>[:<sigma_min>[..<sigma_max>][:<rescale>]]`, defaults `sigma=0.75..1.0`, `rescale=0.7`, optional `time_reversed` / `mode=time_reversed` token); composes with `--cfg` and `--slg`, rejected with `--window-frames` and `--spectral` |
+| `--spectral [off\|on\|speed][:<delta>[:<min_scale>]\|:<schedule>]` | `off` | Coarse-to-fine DCT diffusion (bare `--spectral` = `on`; `delta` in `(0, 0.25]`; `speed` also shrinks dense refs on coarse steps when `>= 10%` of tokens). Supports `lcm`, `euler`, `piflow`, `res_multistep`, `dpmpp_2m`. Rejected with `--window-frames`, `--remake`, `--dub`, `--extend`, `--guidance` stages, `--slg`, `--audio-cfg`, `--diff-diffusion on`, `--canvas`, `--mask`, `--facefix`, `--controlnet`, `--latent-upscaler`, `--keyframe-until > 0`, `--denoise < 1`, `--stop-after-step`, `--resume-step` |
 | `--first-frame <path>`, `--last-frame <path>` | off | Opening (`0`) / closing (`frames - 1`) keyframe images, center-cropped to canvas aspect; requires video (`--frames >= 5`); combines with `--ref`, `--remake`, and non-colliding `--pins` |
 | `--remake <on\|off>` | `off` (`on` in `viggle-remake`) | Enable Viggle Remake pipeline (text-only 2 fps Qwen3-VL, 1:1 cover-cropped guide unless `:Xmp`, held clean target audio); requires explicit `--checkpoint` |
 | `--pins <csv>` | empty | Pin each raw `--ref` image to output frame indices (`none`/`off`/`-`/`x` leaves an image unpinned); combines with `--first-frame`/`--last-frame` when disjoint |

@@ -1,6 +1,7 @@
 #include "common/bf16_support.h"
 #include "core/perf.h"
 #include "core/safetensors.h"
+#include "models/common/guidance.h"
 #include "models/h3/pack.h"
 #include "models/h3/pipeline/internal.h"
 #include "models/h3/request.h"
@@ -1077,6 +1078,11 @@ int main() {
         check::require(check::error_of([&] { (void)engine::pack_windows(lenc, cfg_in, settings, lplan, false); })
                            .find("cfg") != std::string::npos,
                        "pack_windows rejects cfg_scale > 1");
+        engine::PackSettings ac_settings = settings;
+        ac_settings.guidance.audio_cfg_scale = 2.2f;
+        check::require(check::error_of([&] { (void)engine::pack_windows(lenc, lin, ac_settings, lplan, false); })
+                           .find("--audio-cfg") != std::string::npos,
+                       "pack_windows rejects --audio-cfg");
         engine::Encoded sparse_enc = lenc;
         sparse_enc.guides[0].keep.assign(std::size_t(long_t) * gde_cells, 1);
         sparse_enc.guides[0].keep[0] = 0;
@@ -1784,6 +1790,28 @@ int main() {
           auto c = clean;
           c.has_slg = true;
           check_reason(c, "slg", "slg disables liteca");
+        }
+        {
+          auto c = clean;
+          c.has_audio_cfg = true;
+          check_reason(c, "audio_cfg", "audio_cfg disables liteca");
+        }
+        {
+          model::GuidanceConfig ac{};
+          ac.audio_cfg_scale = 2.2f;
+          const std::size_t floats = 1024;
+          const std::size_t slot = ((floats * sizeof(float)) + 255u) & ~std::size_t(255u);
+          const std::size_t scratch = (model::guidance::k_scratch_bytes + 255u) & ~std::size_t(255u);
+          check::require(model::guidance::workspace_bytes(ac, floats, false) == scratch + slot,
+                         "audio_cfg without CFG allocates scratch + aux slot");
+          check::require(model::guidance::workspace_bytes(ac, floats, true) == scratch + slot,
+                         "audio_cfg with CFG allocates scratch + saved_cond slot");
+          ac.slg_block_mask = 1ULL << 7;
+          ac.slg_scale = 2.f;
+          check::require(model::guidance::workspace_bytes(ac, floats, false) == scratch + 2 * slot,
+                         "audio_cfg + slg without CFG shares aux slot plus saved_cond");
+          check::require(model::guidance::workspace_bytes(ac, floats, true) == scratch + slot,
+                         "audio_cfg + slg with CFG reuses cfg.denoised and saved_cond");
         }
         {
           auto c = clean;

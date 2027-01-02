@@ -1443,6 +1443,8 @@ TEST_NOINLINE void test_spectral_trace() {
     require(checked({mode, "guidance=zero-star", "cfg=3"}).find("guidance") != std::string::npos,
             std::string(mode) + " + guidance stages is rejected");
     require(checked({mode, "slg=7,8,9"}).find("--slg") != std::string::npos, std::string(mode) + " + slg is rejected");
+    require(checked({mode, "audio-cfg=2.2"}).find("--audio-cfg") != std::string::npos,
+            std::string(mode) + " + audio-cfg is rejected");
     require(checked({mode, "remake=on"}).find("remake") != std::string::npos, std::string(mode) + " + remake is rejected");
     require(checked({mode, "diff-diffusion=on"}).find("diff-diffusion") != std::string::npos,
             std::string(mode) + " + diff-diffusion on is rejected");
@@ -2380,11 +2382,42 @@ int main(int argc, char** argv) {
         require(!model::parse(std::vector<std::string_view>{"slg=7,8,9", "slg=off"}).pack.guidance.has_slg(),
                 "--slg off resets SLG");
 
+        const model::Options ac_def = model::parse(std::vector<std::string_view>{"audio-cfg=2.2"});
+        require(ac_def.pack.guidance.has_audio_cfg() && std::abs(ac_def.pack.guidance.audio_cfg_scale - 2.2f) < 1e-6f &&
+                    std::abs(ac_def.pack.guidance.audio_cfg_sigma_min - 0.75f) < 1e-6f &&
+                    std::abs(ac_def.pack.guidance.audio_cfg_sigma_max - 1.0f) < 1e-6f &&
+                    std::abs(ac_def.pack.guidance.audio_cfg_rescale - 0.7f) < 1e-6f,
+                "--audio-cfg <scale> fills defaults 0.75..1.0 and rescale=0.7");
+        require(ac_def.pack.guidance.audio_cfg_active(0.75f) && ac_def.pack.guidance.audio_cfg_active(1.0f) &&
+                    !ac_def.pack.guidance.audio_cfg_active(0.5f),
+                "audio_cfg_active respects sigma bounds");
+
+        const model::Options ac_full =
+            model::parse(std::vector<std::string_view>{"audio-cfg=time_reversed:2.5:0.6..0.95:0.4"});
+        require(std::abs(ac_full.pack.guidance.audio_cfg_scale - 2.5f) < 1e-6f &&
+                    std::abs(ac_full.pack.guidance.audio_cfg_sigma_min - 0.6f) < 1e-6f &&
+                    std::abs(ac_full.pack.guidance.audio_cfg_sigma_max - 0.95f) < 1e-6f &&
+                    std::abs(ac_full.pack.guidance.audio_cfg_rescale - 0.4f) < 1e-6f,
+                "--audio-cfg time_reversed:<scale>:<min>..<max>:<rescale> parses cleanly");
+        const model::Options ac_mode =
+            model::parse(std::vector<std::string_view>{"audio-cfg=2.0:0.8:mode=time_reversed"});
+        require(std::abs(ac_mode.pack.guidance.audio_cfg_scale - 2.0f) < 1e-6f &&
+                    std::abs(ac_mode.pack.guidance.audio_cfg_sigma_min - 0.8f) < 1e-6f &&
+                    std::abs(ac_mode.pack.guidance.audio_cfg_sigma_max - 1.0f) < 1e-6f &&
+                    std::abs(ac_mode.pack.guidance.audio_cfg_rescale - 0.7f) < 1e-6f,
+                "--audio-cfg accepts mode=time_reversed alias and single sigma_min");
+        require(!model::parse(std::vector<std::string_view>{"audio-cfg=2.2", "audio-cfg=off"})
+                     .pack.guidance.has_audio_cfg(),
+                "--audio-cfg off resets Audio-CFG");
+        require(!model::parse(std::vector<std::string_view>{"audio-cfg=1.0"}).pack.guidance.has_audio_cfg(),
+                "--audio-cfg 1.0 is a no-op");
+
         const auto g_defs = model::option_defs();
         auto g_has_def = [&](std::string_view key) {
           return std::any_of(g_defs.begin(), g_defs.end(), [&](const engine::OptionDef& d) { return d.key == key; });
         };
-        require(g_has_def("guidance") && g_has_def("slg"), "H3 option_defs must register guidance and slg");
+        require(g_has_def("guidance") && g_has_def("slg") && g_has_def("audio-cfg"),
+                "H3 option_defs must register guidance, slg, and audio-cfg");
         for (const char* removed : {"tcfg", "cfg-norm", "slg-blocks", "slg-scale", "slg-range", "slg-rescale"}) {
           require(!g_has_def(removed), std::string("removed flag must not be registered: ") + removed);
           const std::string pair = std::string(removed) + "=1";
@@ -2416,6 +2449,12 @@ int main(int argc, char** argv) {
                                   "slg=7:range=0.5..0.1", "slg=7:rescale=1.2", "slg=7:bogus=1", "slg=7:",
                                   "slg=0:scale=nan", "slg=7:scale=inf", "slg=0:range=nan..0.5", "slg=7:rescale=nan"})
           require_param_err(bad_s, "slg");
+        for (const char* bad_ac : {"audio-cfg=", "audio-cfg=-1", "audio-cfg=nan", "audio-cfg=inf", "audio-cfg=2.0:",
+                                   "audio-cfg=2.0:0.9..0.5", "audio-cfg=2.0:-0.1..1.0", "audio-cfg=2.0:0.5..1.2",
+                                   "audio-cfg=2.0:0.5:1.5", "audio-cfg=2.0:0.5:-0.1", "audio-cfg=2.0:0.5:0.7:extra",
+                                   "audio-cfg=mode=silence:2.0", "audio-cfg=time_reversed",
+                                   "audio-cfg=time_reversed:time_reversed:2.0"})
+          require_param_err(bad_ac, "audio-cfg");
         for (const char* bad_k : {"knots=nan,0", "knots=1.0,nan,0.0", "knots=1,nan", "knots=inf,0", "knots=1,0.5,0.5,0"})
           require_param_err(bad_k, "knots");
 

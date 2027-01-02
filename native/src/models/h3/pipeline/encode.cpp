@@ -723,6 +723,7 @@ WindowPlanChoice plan_h3_windows(const model::Options& opts, const model::Model&
       .has_control = !opts.controlnet.path.empty(),
       .has_spectral = opts.spectral.active(),
       .has_slg = pack.guidance.has_slg(),
+      .has_audio_cfg = pack.guidance.has_audio_cfg(),
       .has_keyframe_until = pack.keyframe_until > 0.f && (g.has_keyframes() || has_cond_guides),
       .has_heterogeneous_mask = pack.has_audio_window() || has_mask_guides || !opts.mask.empty(),
       .has_sigma_lora = std::any_of(opts.loras.begin(), opts.loras.end(), [](const lora::File& f) {

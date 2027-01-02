@@ -212,7 +212,15 @@ int main() {
       guided.guidance.slg_start = 0.05f;
       guided.guidance.slg_end = 0.25f;
       guided.guidance.slg_rescale = 0.6f;
+      guided.guidance.audio_cfg_scale = 2.2f;
+      guided.guidance.audio_cfg_sigma_min = 0.7f;
+      guided.guidance.audio_cfg_sigma_max = 0.95f;
+      guided.guidance.audio_cfg_rescale = 0.65f;
       engine::request::write(guided, written_file);
+      const Safetensors guided_st(written_file);
+      check::require(guided_st.has("guidance_audio_cfg"), "active audio_cfg writes guidance_audio_cfg tensor");
+      check::require(!Safetensors(base_file).has("guidance_audio_cfg"),
+                     "default audio_cfg omits guidance_audio_cfg tensor");
       const model::GuidanceConfig guided_back = engine::request::read(written_file).guidance;
       check::require(guided_back == guided.guidance,
                      "the composable guidance stack round-trips through the packed request");
@@ -305,6 +313,28 @@ int main() {
       check::require(check::error_of([&] { engine::request::write(bad_mask, written_file); }).find("slg_block_mask") !=
                          std::string::npos,
                      "writing an SLG mask past the last block is rejected");
+      {
+        model::Request bad_ac = syn_req;
+        bad_ac.guidance.audio_cfg_scale = -0.5f;
+        check::require(
+            check::error_of([&] { engine::request::write(bad_ac, written_file); }).find("audio_cfg_scale") !=
+                std::string::npos,
+            "writing negative audio_cfg_scale is rejected");
+        bad_ac = syn_req;
+        bad_ac.guidance.audio_cfg_scale = 2.f;
+        bad_ac.guidance.audio_cfg_sigma_min = 0.9f;
+        bad_ac.guidance.audio_cfg_sigma_max = 0.4f;
+        check::require(check::error_of([&] { engine::request::write(bad_ac, written_file); }).find("audio_cfg") !=
+                           std::string::npos,
+                       "writing inverted audio_cfg sigma range is rejected");
+        bad_ac = syn_req;
+        bad_ac.guidance.audio_cfg_scale = 2.f;
+        bad_ac.guidance.audio_cfg_rescale = 1.5f;
+        check::require(
+            check::error_of([&] { engine::request::write(bad_ac, written_file); }).find("audio_cfg_rescale") !=
+                std::string::npos,
+            "writing out-of-range audio_cfg_rescale is rejected");
+      }
       std::vector<float> sigmas = syn_req.sigmas;
       sigmas.push_back(0.f);
       write_variant(original, written_file, "sigmas",

@@ -10,7 +10,7 @@ namespace tela::embed {
 
 void patchify(const float* latent, int t, int h, int w, float* rows, cudaStream_t stream);
 
-void pack_audio(const float* latent, int a, float scale, float* rows, cudaStream_t stream);
+void pack_audio(const float* latent, int a, float scale, float* rows, cudaStream_t stream, bool reverse_time = false);
 
 void project(const float* rows, int n, int k, const __nv_bfloat16* w, const float* b, __nv_bfloat16* y,
              cudaStream_t stream);

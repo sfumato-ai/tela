@@ -89,6 +89,15 @@ void validate(const Request& r) {
     fail("prefix_noise_aug must be finite in [0, 0.5]");
   if (r.guidance.slg_block_mask >> model::block_count)
     fail("guidance.slg_block_mask sets a block past " + std::to_string(model::block_count - 1));
+  if (!std::isfinite(r.guidance.audio_cfg_scale) || r.guidance.audio_cfg_scale < 0.f)
+    fail("guidance.audio_cfg_scale must be finite and >= 0");
+  if (!std::isfinite(r.guidance.audio_cfg_sigma_min) || !std::isfinite(r.guidance.audio_cfg_sigma_max) ||
+      r.guidance.audio_cfg_sigma_min < 0.f || r.guidance.audio_cfg_sigma_max > 1.f ||
+      r.guidance.audio_cfg_sigma_min > r.guidance.audio_cfg_sigma_max)
+    fail("guidance.audio_cfg sigma range must satisfy 0 <= sigma_min <= sigma_max <= 1");
+  if (!std::isfinite(r.guidance.audio_cfg_rescale) || r.guidance.audio_cfg_rescale < 0.f ||
+      r.guidance.audio_cfg_rescale > 1.f)
+    fail("guidance.audio_cfg_rescale must be in [0, 1]");
   const int steps = int(r.sigmas.size()) - 1;
   const int count = model::noise_count(r.sampler, r.sigmas);
   const auto check_noise = [&](const char* name, const std::vector<std::vector<float>>& noises, const Shape& latent) {
@@ -286,6 +295,13 @@ model::Request read(const std::filesystem::path& file) {
                           : std::uint64_t(0);
     r.guidance = guidance_from_fields(fields, mask);
   }
+  if (in.has("guidance_audio_cfg")) {
+    const auto af = in.take<float>("guidance_audio_cfg", Dtype::f32, {4});
+    r.guidance.audio_cfg_scale = af[0];
+    r.guidance.audio_cfg_sigma_min = af[1];
+    r.guidance.audio_cfg_sigma_max = af[2];
+    r.guidance.audio_cfg_rescale = af[3];
+  }
   if (in.has("control_latent")) {
     r.control_latent = in.take<float>("control_latent", Dtype::f32, video);
     const auto schedule = in.take<float>("control_schedule", Dtype::f32, {3});
@@ -364,6 +380,10 @@ void write(const model::Request& r, const std::filesystem::path& file) {
   tensors.emplace_back("guidance", view<float>(Dtype::f32, {std::int64_t(guidance.size())}, guidance));
   const std::int64_t slg_mask = std::int64_t(r.guidance.slg_block_mask);
   tensors.emplace_back("guidance_slg_mask", scalar_view(Dtype::i64, slg_mask));
+  const std::array<float, 4> audio_cfg = {r.guidance.audio_cfg_scale, r.guidance.audio_cfg_sigma_min,
+                                          r.guidance.audio_cfg_sigma_max, r.guidance.audio_cfg_rescale};
+  if (r.guidance.has_audio_cfg())
+    tensors.emplace_back("guidance_audio_cfg", view<float>(Dtype::f32, {4}, audio_cfg));
   const float schedule[3] = {r.control.strength, r.control.start, r.control.end};
   if (!r.control_latent.empty()) {
     tensors.emplace_back("control_latent", view<float>(Dtype::f32, video, r.control_latent));

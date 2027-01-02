@@ -35,13 +35,14 @@ __global__ void patchify_kernel(const float* latent, int t, int h, int w, float*
   rows[i] = round_bf16(latent[((std::size_t(c) * t + frame) * h + 2 * y + dy) * w + 2 * x + dx]);
 }
 
-__global__ void pack_audio_kernel(const float* latent, int a, float scale, float* rows) {
+__global__ void pack_audio_kernel(const float* latent, int a, float scale, float* rows, bool reverse_time) {
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= std::size_t(2) * a * audio_in) return;
   const int c = int(i % audio_in);
   const std::size_t row = i / audio_in;
   const int pair = int(row / a), step = int(row % a);
-  rows[i] = round_bf16(round_bf16(latent[(std::size_t(c) * 2 + pair) * a + step]) * round_bf16(scale));
+  const int src_step = reverse_time ? (a - 1 - step) : step;
+  rows[i] = round_bf16(round_bf16(latent[(std::size_t(c) * 2 + pair) * a + src_step]) * round_bf16(scale));
 }
 
 __global__ void denoise_kernel(const float* rows, int t, int h, int w, const float* x, float sigma,
@@ -301,9 +302,10 @@ void add_control_skip(const __nv_bfloat16* skip, const float* bias, float scale,
   CUDA_CHECK(cudaGetLastError());
 }
 
-void pack_audio(const float* latent, int a, float scale, float* rows, cudaStream_t stream) {
+void pack_audio(const float* latent, int a, float scale, float* rows, cudaStream_t stream, bool reverse_time) {
   require(a > 0, "pack_audio needs a positive length");
-  pack_audio_kernel<<<blocks_for(std::size_t(2) * a * audio_in, k_block), k_block, 0, stream>>>(latent, a, scale, rows);
+  pack_audio_kernel<<<blocks_for(std::size_t(2) * a * audio_in, k_block), k_block, 0, stream>>>(latent, a, scale, rows,
+                                                                                                reverse_time);
   CUDA_CHECK(cudaGetLastError());
 }
 

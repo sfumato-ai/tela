@@ -328,9 +328,13 @@ struct TimerEvents {
 struct CfgGraphGuard {
   Model& model;
   bool active = false;
-  CfgGraphGuard(Model& m, bool a) noexcept : model(m), active(a) {}
+  bool audio_cfg = false;
+  CfgGraphGuard(Model& m, bool a, bool ac = false) noexcept : model(m), active(a), audio_cfg(ac) {}
   ~CfgGraphGuard() noexcept {
-    if (active && model.graph_cache) model.graph_cache->evict_branch(1);
+    if (model.graph_cache) {
+      if (active) model.graph_cache->evict_branch(1);
+      if (audio_cfg) model.graph_cache->evict_branch(3);
+    }
   }
   CfgGraphGuard(const CfgGraphGuard&) = delete;
   CfgGraphGuard& operator=(const CfgGraphGuard&) = delete;
@@ -356,7 +360,9 @@ struct CfgState {
 };
 
 constexpr int k_slg_qkv_branch = 2;
+constexpr int k_audio_cfg_qkv_branch = 3;
 static_assert(k_slg_qkv_branch < k_qkv_branches, "the SLG pass needs its own qkv_stats slot");
+static_assert(k_audio_cfg_qkv_branch < k_qkv_branches, "the Audio-CFG pass needs its own qkv_stats slot");
 
 struct QkvBranchGuard {
   Buffers& buffers;
@@ -1326,7 +1332,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
   Arena guidance_arena;
   guidance::Workspace guidance_ws{};
   float* guidance_saved_cond = nullptr;
-  float* guidance_slg_out = nullptr;
+  float* guidance_aux_out = nullptr;
   std::vector<guidance::StreamLayout> guidance_streams;
   if (!request.guidance.is_default()) {
     const std::size_t v_floats = b.latents.video_floats;
@@ -1337,16 +1343,17 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     if (a_floats > 0)
       guidance_streams.push_back(
           {v_floats, a_floats, audio_in, std::size_t(audio_streams) * std::size_t(request.audio_t)});
-    const bool need_saved = request.guidance.cfg_norm_strength > 0.f || request.guidance.has_slg();
+    const bool need_saved = request.guidance.cfg_norm_strength > 0.f || request.guidance.has_slg() ||
+                            (request.guidance.has_audio_cfg() && has_cfg);
     const bool need_mom = request.guidance.mode == CfgMode::apg && request.guidance.apg_momentum != 0.f;
-    const bool need_slg_buf = request.guidance.has_slg() && !has_cfg;
+    const bool need_aux_buf = (request.guidance.has_slg() || request.guidance.has_audio_cfg()) && !has_cfg;
     const std::size_t gbytes = guidance::workspace_bytes(request.guidance, floats, has_cfg);
     guidance_arena.resize(gbytes);
     Bump gb = Bump::over(guidance_arena.at(0), guidance_arena.capacity());
     guidance_ws.scratch = gb.alloc<double>(guidance::k_scratch_doubles, 256);
     if (need_saved) guidance_saved_cond = gb.alloc<float>(floats, 256);
     if (need_mom) guidance_ws.apg_momentum = gb.alloc<float>(floats, 256);
-    if (need_slg_buf) guidance_slg_out = gb.alloc<float>(floats, 256);
+    if (need_aux_buf) guidance_aux_out = gb.alloc<float>(floats, 256);
   }
   if (has_dwd && dwd_video_rows > 0) {
     dwd_cap_arena.resize(dwd_capture_bytes(request.layout, true));
@@ -1364,21 +1371,35 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
 
   const bool has_sigma = lora::has_sigma_gate(model.weights.branch_factors);
   std::uint64_t prev_regime = has_sigma ? lora::sigma_regime_hash(model.weights.branch_factors, evals[0].sigma) : 0;
+  const bool has_acfg = request.audio_t > 0 && !b.video_locked && request.guidance.has_audio_cfg();
+  if (request.guidance.has_audio_cfg() && !has_acfg)
+    warn("h3", request.audio_t == 0 ? "--audio-cfg ignored because audio is disabled (--audio none)"
+                                    : "--audio-cfg ignored because video is locked (--dub)");
+  bool prev_acfg = has_acfg && request.guidance.audio_cfg_active(evals[0].sigma);
   bool prev_no_kf = request.use_no_kf_layout(evals[0].sigma);
   auto eval_model = [&](int eval_idx, const EvalPoint& ev, const float* x_src, bool allow_dwd) {
     trace.refresh(ev.step, stream);
+    bool regime_changed = false;
     if (has_sigma) {
       const std::uint64_t cur_regime = lora::sigma_regime_hash(model.weights.branch_factors, ev.sigma);
       if (cur_regime != prev_regime) {
-        cache.have_prev = false;
-        cache.have_prev2 = false;
-        cache.have_metric = false;
-        cache.consec_skips = 0;
-        b.qkv_stats_valid.fill(false);
-        if (model.plan.reblock_cache) model.plan.reblock_cache->invalidate(stream);
-        if (has_cfg && cfg.plan.reblock_cache) cfg.plan.reblock_cache->invalidate(stream);
+        regime_changed = true;
         prev_regime = cur_regime;
       }
+    }
+    const bool acfg_now = has_acfg && request.guidance.audio_cfg_active(ev.sigma);
+    if (has_acfg && acfg_now != prev_acfg) {
+      regime_changed = true;
+      prev_acfg = acfg_now;
+    }
+    if (regime_changed) {
+      cache.have_prev = false;
+      cache.have_prev2 = false;
+      cache.have_metric = false;
+      cache.consec_skips = 0;
+      b.qkv_stats_valid.fill(false);
+      if (model.plan.reblock_cache) model.plan.reblock_cache->invalidate(stream);
+      if (has_cfg && cfg.plan.reblock_cache) cfg.plan.reblock_cache->invalidate(stream);
     }
     const bool cur_no_kf = request.use_no_kf_layout(ev.sigma);
     if (cur_no_kf != prev_no_kf) {
@@ -1407,11 +1428,12 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
                               0, trace.view(1), lc_uncond ? &*lc_uncond : nullptr);
       }
       if (request.guidance.needs_cfg()) {
-        float* save_dst = (request.guidance.cfg_norm_strength > 0.f || slg_now) ? guidance_saved_cond : nullptr;
+        float* save_dst =
+            (request.guidance.cfg_norm_strength > 0.f || slg_now || acfg_now) ? guidance_saved_cond : nullptr;
         guidance::apply_cfg_pipeline(request.guidance, b.x_in, b.denoised, cfg.denoised, save_dst,
                                      request.cfg_scale, eval_idx == 0, guidance_streams, guidance_ws, stream);
       } else {
-        if (guidance_saved_cond && slg_now)
+        if (guidance_saved_cond && (slg_now || acfg_now))
           CUDA_CHECK(cudaMemcpyAsync(guidance_saved_cond, b.denoised, floats * sizeof(float),
                                      cudaMemcpyDeviceToDevice, stream));
         trace.combine_cfg(cfg.denoised, request.cfg_scale, stream);
@@ -1421,7 +1443,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
                                  stream));
     }
     if (slg_now) {
-      float* slg_dst = has_cfg ? cfg.denoised : guidance_slg_out;
+      float* slg_dst = has_cfg ? cfg.denoised : guidance_aux_out;
       plan::Settings slg_attn = apply_skip_reuse(attention, true);
       slg_attn.reblock_reuse = false;
       const QkvBranchGuard branch_guard(b, k_slg_qkv_branch);
@@ -1431,6 +1453,18 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
         guidance::slg_combine(guidance_saved_cond, slg_dst, b.denoised, request.guidance.slg_scale,
                               request.guidance.slg_rescale, st.offset, st.count, guidance_ws.scratch, stream);
       }
+    }
+    if (acfg_now) {
+      float* acfg_dst = has_cfg ? cfg.denoised : guidance_aux_out;
+      const float* acfg_cond_ref = (guidance_saved_cond && (has_cfg || slg_now)) ? guidance_saved_cond : b.denoised;
+      plan::Settings acfg_attn = apply_skip_reuse(attention, true);
+      acfg_attn.reblock_reuse = false;
+      const QkvBranchGuard branch_guard(b, k_audio_cfg_qkv_branch);
+      evaluate_with_capture(model, request, eval_idx, eval_count, ev, acfg_attn, b.x_in, acfg_dst, nullptr, stream, 0,
+                            nullptr, nullptr, true);
+      guidance::audio_cfg_combine(b.x_in, acfg_cond_ref, acfg_dst, b.denoised, request.guidance.audio_cfg_scale,
+                                  request.guidance.audio_cfg_rescale, 0, b.latents.video_floats, guidance_ws.scratch,
+                                  stream);
     }
     mask_output(request, b.latents, ev.step, b.denoised, stream);
   };
@@ -1585,6 +1619,7 @@ const char* liteca_disable_reason(const StepCacheCheck& check) noexcept {
   if (stage_count(check.sampler) > 1) return "multi_stage_sampler";
   if (needs_step_noise(check.sampler)) return "stochastic_sampler";
   if (check.has_slg) return "slg";
+  if (check.has_audio_cfg) return "audio_cfg";
   if (check.has_dwd || check.has_early_stop) return "dwd_or_early_stop";
   if (check.has_control) return "controlnet";
   if (check.has_heterogeneous_mask) return "heterogeneous_mask";
@@ -1646,6 +1681,7 @@ plan::Settings effective_step_attention(const Request& request, const plan::Sett
       .has_control = !request.control_latent.empty(),
       .has_spectral = request.spectral.active(),
       .has_slg = request.guidance.has_slg(),
+      .has_audio_cfg = request.guidance.has_audio_cfg(),
       .has_keyframe_until = request.layout_no_kf.rows > 0,
       .has_heterogeneous_mask = has_heterogeneous_va_mask(request),
       .has_sigma_lora = has_sigma_lora,
@@ -1726,7 +1762,7 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
   const bool has_dwd = !request.dwd_adapter.empty() && request.stop_after_step == 0;
 
   CfgState cfg;
-  CfgGraphGuard cfg_graph_guard{model, has_cfg};
+  CfgGraphGuard cfg_graph_guard{model, has_cfg, request.guidance.has_audio_cfg()};
   Buffers& b = model.buffers;
   b.qkv_stats_valid.fill(false);
   b.qkv_cfg_branch = 0;

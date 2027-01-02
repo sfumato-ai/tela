@@ -182,4 +182,61 @@ void parse_slg(GuidanceConfig& dst, std::string_view key, std::string_view value
   dst.slg_rescale = parsed.slg_rescale;
 }
 
+void parse_audio_cfg(GuidanceConfig& dst, std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(trim(value));
+  if (low.empty()) fail(key, value, "wanted off or <scale>[:<sigma_min>[..<sigma_max>][:<rescale>]]");
+  GuidanceConfig parsed{};
+  if (low != "off" && low != "none") {
+    std::vector<std::string_view> parts;
+    bool has_mode = false;
+    for (const std::string_view raw_part : split(low, ':')) {
+      const std::string_view tok = trim(raw_part);
+      if (tok == "time_reversed" || tok == "time-reversed" || tok == "mode=time_reversed" ||
+          tok == "mode=time-reversed") {
+        if (has_mode) fail(key, value, "duplicate mode token in audio-cfg");
+        has_mode = true;
+        continue;
+      }
+      if (tok.starts_with("mode=")) fail(key, value, "audio-cfg only supports mode=time_reversed");
+      parts.push_back(tok);
+    }
+    if (parts.empty() || parts.size() > 3u || parts[0].empty() || (parts.size() >= 2u && parts.back().empty())) {
+      fail(key, value, "wanted off or <scale>[:<sigma_min>[..<sigma_max>][:<rescale>]]");
+    }
+    const float scale = number<float>(key, value, parts[0]);
+    if (!std::isfinite(scale) || scale < 0.0f) fail(key, value, "audio-cfg scale must be finite and >= 0");
+    parsed.audio_cfg_scale = scale;
+    if (parts.size() >= 2u && !parts[1].empty()) {
+      const std::string_view sv = parts[1];
+      const std::size_t sep = sv.find("..");
+      if (sep == std::string_view::npos) {
+        parsed.audio_cfg_sigma_min = number<float>(key, value, sv);
+        parsed.audio_cfg_sigma_max = 1.0f;
+      } else {
+        if (sv.find("..", sep + 2u) != std::string_view::npos || sv.find("...") != std::string_view::npos) {
+          fail(key, value, "sigma window must be <sigma_min> or <sigma_min>..<sigma_max> in [0, 1]");
+        }
+        parsed.audio_cfg_sigma_min = number<float>(key, value, trim(sv.substr(0, sep)));
+        parsed.audio_cfg_sigma_max = number<float>(key, value, trim(sv.substr(sep + 2u)));
+      }
+      if (!std::isfinite(parsed.audio_cfg_sigma_min) || !std::isfinite(parsed.audio_cfg_sigma_max) ||
+          parsed.audio_cfg_sigma_min < 0.0f || parsed.audio_cfg_sigma_max > 1.0f ||
+          parsed.audio_cfg_sigma_min > parsed.audio_cfg_sigma_max) {
+        fail(key, value, "sigma window must satisfy 0 <= sigma_min <= sigma_max <= 1");
+      }
+    }
+    if (parts.size() == 3u && !parts[2].empty()) {
+      const float rescale = number<float>(key, value, parts[2]);
+      if (!std::isfinite(rescale) || rescale < 0.0f || rescale > 1.0f) {
+        fail(key, value, "audio-cfg rescale must be in [0, 1]");
+      }
+      parsed.audio_cfg_rescale = rescale;
+    }
+  }
+  dst.audio_cfg_scale = parsed.audio_cfg_scale;
+  dst.audio_cfg_sigma_min = parsed.audio_cfg_sigma_min;
+  dst.audio_cfg_sigma_max = parsed.audio_cfg_sigma_max;
+  dst.audio_cfg_rescale = parsed.audio_cfg_rescale;
+}
+
 }  // namespace tela::model

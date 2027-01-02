@@ -385,6 +385,8 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     model::parse_guidance(options.pack.guidance, key, value);
   } else if (key == "slg") {
     model::parse_slg(options.pack.guidance, key, value, block_count);
+  } else if (key == "audio-cfg") {
+    model::parse_audio_cfg(options.pack.guidance, key, value);
   } else if (key == "av-lambda") {
     const float lam = number<float>(key, value, value);
     if (!(std::isfinite(lam) && lam >= 0.f)) fail(key, value, "must be a finite number >= 0");
@@ -523,6 +525,7 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"dub", K::media_input, H::upload_only},
       {"guidance", K::text, H::allow},
       {"slg", K::text, H::allow},
+      {"audio-cfg", K::text, H::allow},
       {"av-lambda", K::number, H::deny},
       {"keep-int8-blocks", K::text, H::deny},
       {"spark", K::flag, H::allow},
@@ -872,6 +875,7 @@ void check_spectral(const Options& options) {
   if (!options.guide_clips.empty()) conflict("extend");
   if (options.pack.guidance.needs_cfg()) conflict("guidance");
   if (options.pack.guidance.has_slg()) conflict("slg");
+  if (options.pack.guidance.has_audio_cfg()) conflict("audio-cfg");
   if (options.pack.is_remake) conflict("remake");
   if (options.pack.diff_diffusion == engine::DiffDiffusion::on) conflict("diff-diffusion");
   if (!options.canvas.empty()) conflict("canvas");

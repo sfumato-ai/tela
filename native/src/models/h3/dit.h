@@ -219,7 +219,7 @@ struct Weights {
   }
 };
 
-inline constexpr int k_qkv_branches = 3;
+inline constexpr int k_qkv_branches = 4;
 
 struct Latents {
   float* noise = nullptr;

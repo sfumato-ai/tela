@@ -283,6 +283,15 @@ void test_synthetic_oracles() {
     const double want = double(__bfloat162float(__float2bfloat16(v * sc_bf)));
     require(got_audio[i] == want, "synthetic pack_audio mismatch at " + std::to_string(i));
   }
+  embed::pack_audio(d_alat.ptr, a_len, a_scale, d_apack.ptr, nullptr, true);
+  const auto got_audio_rev = download_f64(d_apack, unused);
+  for (std::size_t i = 0; i < got_audio_rev.size(); ++i) {
+    const int c = int(i % 32), pair = int((i / 32) / a_len), step = int((i / 32) % a_len);
+    const int src_step = a_len - 1 - step;
+    const float v = __bfloat162float(__float2bfloat16(audio_lat[(std::size_t(c) * 2 + pair) * a_len + src_step]));
+    const double want = double(__bfloat162float(__float2bfloat16(v * sc_bf)));
+    require(got_audio_rev[i] == want, "synthetic pack_audio reverse_time mismatch at " + std::to_string(i));
+  }
 
   constexpr int proj_n = 19, proj_k = 96, hidden = 5376;
   std::vector<float> pr_in(std::size_t(proj_n) * proj_k), pr_b(hidden);

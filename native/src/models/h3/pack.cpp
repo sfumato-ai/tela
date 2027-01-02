@@ -1214,7 +1214,7 @@ void check_render_compat(const Geometry& g, const WindowPlan& wplan, const Rende
   if (c.cfg_scale > 1.0f)
     fail("pack_windows: CFG (--cfg > 1.0) is not supported with windowed MultiDiffusion; use --cfg 1.0 or pass --window-frames 0");
   if (c.has_guidance)
-    fail("pack_windows: composable guidance (--guidance / --slg) is not supported with windowed MultiDiffusion; pass --window-frames 0 or disable guidance");
+    fail("pack_windows: composable guidance (--guidance / --slg / --audio-cfg) is not supported with windowed MultiDiffusion; pass --window-frames 0 or disable guidance");
   if (c.keyframe_until > 0.f && (g.has_keyframes() || has_cond_guide_clips))
     fail("pack_windows: --keyframe-until > 0 with keyframes or --extend ...:soft is not supported with windowed MultiDiffusion; set --keyframe-until 0 or pass --window-frames 0");
   if (g.has_any_vae_guide() && (c.ref_tokens_mode != RefTokensMode::full || c.has_ref_mask))
@@ -1235,6 +1235,8 @@ WindowPackContext pack_windows(const Encoded& e, const tela_inputs& inputs, cons
   if (plan.windows.empty()) fail("pack_windows: empty window plan");
   if (plan.is_windowed() && inputs.cfg_scale > 1.0f)
     fail("pack_windows: CFG (--cfg > 1.0) is not supported with windowed MultiDiffusion; use --cfg 1.0 or pass --window-frames 0");
+  if (plan.is_windowed() && !settings.guidance.is_default())
+    fail("pack_windows: composable guidance (--guidance / --slg / --audio-cfg) is not supported with windowed MultiDiffusion; pass --window-frames 0 or disable guidance");
   const bool has_non_mask_keyframes =
       std::any_of(e.keyframes.begin(), e.keyframes.end(), [](const Keyframe& kf) { return !kf.is_mask_bridge; });
   if (plan.is_windowed() && settings.keyframe_until > 0.f && has_non_mask_keyframes)
