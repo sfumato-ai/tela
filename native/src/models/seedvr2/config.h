@@ -1,6 +1,6 @@
 #pragma once
 
-#include "kernels/linear/linear.h"
+#include "kernels/linear/types.h"
 
 #include <cstdint>
 #include <string>

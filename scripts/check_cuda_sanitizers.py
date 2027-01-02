@@ -44,6 +44,7 @@ CUTLASS_SM80_INITCHECK_GLOBAL_TESTS: frozenset[str] = frozenset({
     "lora_sigma_gate",
     "relayvsr_dit_and_flash_vae",
     "seedvr2_dit_and_graph",
+    "seedvr2_streaming_parity",
     "text_encoder_kernels",
     "vae_dec_fp16",
 })

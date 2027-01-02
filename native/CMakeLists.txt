@@ -403,6 +403,14 @@ target_include_directories(tela_magi2_spec PUBLIC src include)
 target_include_directories(tela_magi2_spec SYSTEM PRIVATE third_party)
 target_link_libraries(tela_magi2_spec PUBLIC tela_options_host tela_media_host tela_seppia_text)
 
+add_library(tela_seedvr2_plan STATIC
+  src/models/seedvr2/window.cpp
+  src/models/seedvr2/latents.cpp
+)
+tela_apply_warnings(tela_seedvr2_plan)
+target_include_directories(tela_seedvr2_plan PUBLIC src include)
+target_link_libraries(tela_seedvr2_plan PUBLIC tela_core_host)
+
 if(TELA_ENABLE_CUDA)
 add_library(tela_core STATIC
   src/core/arena.cpp
@@ -707,7 +715,6 @@ tela_apply_warnings(tela_magi2)
 
 add_library(tela_seedvr2 STATIC
   src/models/seedvr2/options.cpp
-  src/models/seedvr2/window.cpp
   src/models/seedvr2/dit_weights.cpp
   src/models/seedvr2/dit.cpp
   src/models/seedvr2/vae.cpp
@@ -717,7 +724,7 @@ add_library(tela_seedvr2 STATIC
   src/models/seedvr2/kernels/vae_ops.cu
   src/models/seedvr2/kernels/color_fix.cu
 )
-target_link_libraries(tela_seedvr2 PUBLIC tela_engine_util)
+target_link_libraries(tela_seedvr2 PUBLIC tela_seedvr2_plan tela_engine_util)
 target_include_directories(tela_seedvr2 SYSTEM PRIVATE third_party)
 target_compile_definitions(tela_seedvr2 PRIVATE TELA_STATIC)
 tela_apply_warnings(tela_seedvr2)
@@ -1023,6 +1030,8 @@ if(TELA_TESTS)
   tela_add_host_test(magi2_turbo_vaed_streaming_spec tests/cpu/models/magi2_turbo_vaed_streaming_spec.cpp tela_magi2_spec)
   tela_add_host_test(magi2_refmod tests/cpu/models/magi2_refmod.cpp tela_magi2_spec tela_spec_host)
   tela_add_host_test(magi2_tier_stream_tsan tests/cpu/models/magi2_tier_stream_tsan.cpp tela_magi2_spec MT RUN_SERIAL)
+  tela_add_host_test(seedvr2_window_and_chunk tests/cpu/models/seedvr2_window_and_chunk.cpp tela_seedvr2_plan)
+  tela_add_host_test(seedvr2_latents_tsan tests/cpu/models/seedvr2_latents_tsan.cpp tela_seedvr2_plan MT RUN_SERIAL)
   tela_add_host_test(qwen35_prepack_feeder_tsan tests/cpu/models/qwen35_prepack_feeder_tsan.cpp tela_core_host MT RUN_SERIAL)
   tela_add_host_test(ring_reset_tsan tests/cpu/core/ring_reset_tsan.cpp tela_core_host MT RUN_SERIAL)
   tela_add_host_test(nvml_fault tests/cpu/core/nvml_fault.cpp tela_core_host MT)
@@ -1192,7 +1201,6 @@ if(TELA_TESTS)
   add_dependencies(test_regressions_v0518 tela-cli)
   tela_add_test(cpu convrot_quant_ssot tests/cpu/kernels/convrot_quant_ssot.cpp tela_common)
   tela_add_test(cpu seedvr2_probe_and_validation tests/cpu/models/seedvr2_probe_and_validation.cpp tela_seedvr2)
-  tela_add_test(cpu seedvr2_window_and_chunk tests/cpu/models/seedvr2_window_and_chunk.cpp tela_seedvr2)
   tela_add_test(cpu relayvsr_probe_and_validation tests/cpu/models/relayvsr_probe_and_validation.cpp tela_relayvsr)
   tela_add_test(cpu relayvsr_schedule_and_rope tests/cpu/models/relayvsr_schedule_and_rope.cpp tela_relayvsr)
   tela_add_test(cpu upscaler_cli_and_policy tests/cpu/cli/upscaler_cli_and_policy.cpp tela_cli_support MT)
@@ -1278,6 +1286,8 @@ if(TELA_TESTS)
   tela_add_test(l0 seedvr2_color_fix tests/l0/seedvr2_color_fix.cpp tela_seedvr2 SANITIZER_KERNEL)
   tela_add_test(l0 seedvr2_vae tests/l0/seedvr2_vae.cpp tela_seedvr2 SANITIZER_KERNEL SANITIZER_FAST)
   tela_add_test(l0 seedvr2_dit_and_graph tests/l0/seedvr2_dit_and_graph.cpp tela_seedvr2 SANITIZER_LIFECYCLE)
+  tela_add_test(l0 seedvr2_streaming_parity tests/l0/seedvr2_streaming_parity.cpp tela_seedvr2 SANITIZER_LIFECYCLE SANITIZER_FAST)
+  add_dependencies(test_seedvr2_streaming_parity tela-cli)
   tela_add_test(l0 kernels_attn_window2d tests/l0/kernels_attn_window2d.cpp tela_kernels SANITIZER_KERNEL SANITIZER_FAST)
   tela_add_test(l0 relayvsr_ops tests/l0/relayvsr_ops.cpp tela_relayvsr SANITIZER_KERNEL)
   tela_add_test(l0 relayvsr_dit_and_flash_vae tests/l0/relayvsr_dit_and_flash_vae.cpp tela_relayvsr SANITIZER_LIFECYCLE)

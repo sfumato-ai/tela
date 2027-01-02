@@ -192,6 +192,12 @@ void SeedVr2Vae::release_decoder() noexcept {
   has_dec_ = false;
 }
 
+void SeedVr2Vae::release_scratch() noexcept {
+  gpu::NothrowDeviceGuard dg(device_);
+  scratch_.release();
+  cache_arena_.release();
+}
+
 void SeedVr2Vae::release_vram() noexcept {
   gpu::NothrowDeviceGuard dg(device_);
   enc_arena_.release();

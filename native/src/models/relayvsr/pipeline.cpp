@@ -282,21 +282,13 @@ class RelayVsrPipeline final : public engine::Pipeline {
     }
 
     std::optional<engine::MemoryFrameSource> mem_src;
-    engine::FrameSource* pass2_src = io.source;
-    if (pass2_src != nullptr) {
-      pass2_src->reset();
-    } else {
-      mem_src.emplace(src_rgb, t_in, w_in, h_in, double(in_fps > 0.f ? in_fps : 24.f));
-      pass2_src = &*mem_src;
-    }
+    engine::FrameSource* pass2_src =
+        upscaler::source_or_memory(io.source, mem_src, src_rgb, t_in, w_in, h_in, double(in_fps));
+    if (io.source != nullptr) pass2_src->reset();
 
     const bool need_resize = (out_h != native_h || out_w != native_w);
     std::optional<engine::MemoryFrameSink> mem_sink;
-    engine::FrameSink* active_sink = io.sink;
-    if (!active_sink) {
-      mem_sink.emplace();
-      active_sink = &*mem_sink;
-    }
+    engine::FrameSink* active_sink = upscaler::sink_or_memory(io.sink, mem_sink);
     active_sink->open(out_w, out_h, t_in, double(in_fps > 0.f ? in_fps : 24.f), {}, fps_num, fps_den);
 
     struct Pass2ReadCtx {
@@ -343,10 +335,7 @@ class RelayVsrPipeline final : public engine::Pipeline {
     TELA_CHECK(wctx.written == t_in, "relayvsr: Pass-2 decoded frame count mismatch (expected " +
                                          std::to_string(t_in) + ", got " + std::to_string(wctx.written) + ")");
 
-    if (io.source != nullptr) io.source->close();
-    active_sink->finish();
-    if (io.sink != nullptr) res.streamed_output = true;
-    else res.frames = std::move(mem_sink->frames());
+    upscaler::finish_stream_output(io.source, io.sink, active_sink, mem_sink, res);
 
     upscaler::finalize_render(res, pm, fn, ctx, t_total0, t_dec0, 1, arch_.depth, streamed_blocks, state_.cc, out_w,
                               out_h, t_in, in_fps, peak_vram);

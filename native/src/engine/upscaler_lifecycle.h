@@ -7,6 +7,7 @@
 #include "core/parse.h"
 #include "core/perf.h"
 #include "core/safetensors.h"
+#include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
 #include "gpu/memory_plan.h"
@@ -248,6 +249,31 @@ inline bool ensure_dit_loaded(DitT& dit, const RuntimeState& state, const ArchT&
     return true;
   }
   return false;
+}
+
+inline FrameSource* source_or_memory(FrameSource* io_source, std::optional<MemoryFrameSource>& storage,
+                                     const std::uint8_t* rgb, int frames, int width, int height, double fps,
+                                     int fps_num = 0, int fps_den = 0) {
+  if (io_source != nullptr) return io_source;
+  storage.emplace(rgb, frames, width, height, fps > 0.0 ? fps : 24.0, fps_num, fps_den);
+  return &*storage;
+}
+
+inline FrameSink* sink_or_memory(FrameSink* io_sink, std::optional<MemoryFrameSink>& storage) {
+  if (io_sink != nullptr) return io_sink;
+  storage.emplace();
+  return &*storage;
+}
+
+inline void finish_stream_output(FrameSource* io_source, FrameSink* io_sink, FrameSink* active_sink,
+                                 std::optional<MemoryFrameSink>& mem_sink, RenderResult& res) {
+  if (io_source != nullptr) io_source->close();
+  active_sink->finish();
+  if (io_sink != nullptr) {
+    res.streamed_output = true;
+  } else {
+    res.frames = std::move(mem_sink->frames());
+  }
 }
 
 inline void finalize_render(RenderResult& res, ProgressMeta& pm, tela_progress_fn fn, void* ctx,
