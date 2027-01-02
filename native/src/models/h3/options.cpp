@@ -385,6 +385,18 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     model::parse_guidance(options.pack.guidance, key, value);
   } else if (key == "slg") {
     model::parse_slg(options.pack.guidance, key, value, block_count);
+  } else if (key == "edit") {
+    options.pack.edit = model::edit::parse_edit_spec(key, value, true);
+    if (!options.pack.edit.preview_steps.empty()) options.preview_steps = options.pack.edit.preview_steps;
+    if (!options.save_step_state.empty()) options.pack.edit.save_step_state = options.save_step_state;
+  } else if (key == "prompt-source") {
+    options.prompt_source = std::string(value);
+  } else if (key == "preview-steps") {
+    options.preview_steps = model::edit::parse_preview_steps(key, value);
+    options.pack.edit.preview_steps = options.preview_steps;
+  } else if (key == "save-step-state") {
+    set_opt_path(options.save_step_state, key, value);
+    options.pack.edit.save_step_state = options.save_step_state;
   } else if (key == "av-lambda") {
     const float lam = number<float>(key, value, value);
     if (!(std::isfinite(lam) && lam >= 0.f)) fail(key, value, "must be a finite number >= 0");
@@ -523,6 +535,10 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"dub", K::media_input, H::upload_only},
       {"guidance", K::text, H::allow},
       {"slg", K::text, H::allow},
+      {"edit", K::text, H::allow},
+      {"prompt-source", K::text, H::allow, R::none, nullptr, false, true},
+      {"preview-steps", K::text, H::allow},
+      {"save-step-state", K::host_path, H::deny},
       {"av-lambda", K::number, H::deny},
       {"keep-int8-blocks", K::text, H::deny},
       {"spark", K::flag, H::allow},
@@ -872,6 +888,7 @@ void check_spectral(const Options& options) {
   if (!options.guide_clips.empty()) conflict("extend");
   if (options.pack.guidance.needs_cfg()) conflict("guidance");
   if (options.pack.guidance.has_slg()) conflict("slg");
+  if (options.pack.edit.has_sampler_edit()) conflict("edit");
   if (options.pack.is_remake) conflict("remake");
   if (options.pack.diff_diffusion == engine::DiffDiffusion::on) conflict("diff-diffusion");
   if (!options.canvas.empty()) conflict("canvas");

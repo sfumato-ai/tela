@@ -263,6 +263,58 @@ void Server::on_videos_create(const HttpRequest& req, std::string_view remix_fro
             parsed.has_preview = true;
             j.erase("preview");
         }
+        if (j.contains("preview_steps") && !j["preview_steps"].is_null()) {
+            const auto& ps = j["preview_steps"];
+            if (ps.is_array()) {
+                std::string csv;
+                for (const auto& item : ps) {
+                    if (!item.is_number_integer())
+                        throw cli::BadRequest("'preview_steps' entries must be integers", "preview_steps");
+                    if (!csv.empty()) csv.push_back(',');
+                    csv += std::to_string(item.get<std::int64_t>());
+                }
+                cli::apply_spec_field(job.render_spec, "preview-steps", csv, cli::SpecMode::http_upload, parsed.family,
+                                      &resolver);
+                j.erase("preview_steps");
+            }
+        }
+        if (j.contains("edit") && !j["edit"].is_null()) {
+            const bool is_json_str =
+                j["edit"].is_string() && parse::trim(j["edit"].get<std::string>()).starts_with('{');
+            if (j["edit"].is_object() || is_json_str) {
+                nlohmann::json ed;
+                if (j["edit"].is_object()) {
+                    ed = j["edit"];
+                } else {
+                    try {
+                        ed = nlohmann::json::parse(j["edit"].get<std::string>());
+                    } catch (const std::exception& e) {
+                        throw cli::BadRequest(std::string("invalid 'edit' JSON: ") + e.what(), "edit", 400,
+                                              "invalid_value");
+                    }
+                    if (!ed.is_object())
+                        throw cli::BadRequest("'edit' JSON must be an object", "edit", 400, "invalid_value");
+                }
+                if (ed.contains("save_step_state") && !ed["save_step_state"].is_null()) {
+                    throw cli::BadRequest("'edit.save_step_state' is not allowed over HTTP", "edit", 400,
+                                          "invalid_value");
+                }
+                if (ed.contains("ops") && ed["ops"].is_array()) {
+                    for (auto& op : ed["ops"]) {
+                        if (!op.is_object()) continue;
+                        for (const char* mf : {"mask", "protect"}) {
+                            if (op.contains(mf) && op[mf].is_string() && !op[mf].get<std::string>().empty()) {
+                                op[mf] = resolver.resolve_media(std::string("edit.ops.") + mf,
+                                                                op[mf].get<std::string>(), ".png");
+                            }
+                        }
+                    }
+                }
+                cli::apply_spec_field(job.render_spec, "edit", ed.dump(), cli::SpecMode::http_upload, parsed.family,
+                                      &resolver);
+                j.erase("edit");
+            }
+        }
         extract_typed_refs_and_inpaint_mask(j, job.render_spec, resolver, parsed.mask_path,
                                             parsed.mask_suffix);
         extract_json_geometry(j, parsed.size_val, parsed.width_val, parsed.height_val);

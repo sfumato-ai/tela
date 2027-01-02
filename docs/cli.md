@@ -455,6 +455,19 @@ tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   --size 1280x704 --frames 73 --audio generate --seed 42 \
   --prompt @t2v_prompt.txt --prompt-neg "blurry, deformed, low quality, jitter, artifacts" -o t2v_guided.mp4
 
+# 14b. Latent Editing (FlowEdit & HELD_T Blend / CoarseLock / Step-State Probe) on H3
+tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on --lora none \
+  --canvas src.mp4 --mask mask.png --sampler euler --steps 8 --seed 42 \
+  --edit flowedit:redraw=0.0:start=1 --prompt-source "woman in yellow jacket" \
+  --prompt "woman in crimson leather jacket" -o flowedit.mp4
+tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on --lora none \
+  --canvas src.mp4 --mask mask.png --sampler euler --steps 8 --seed 42 \
+  --edit branch:blend-until=6:margin=2:ramp:coarse-lock=3:blur=2 \
+  --preview-steps 2,3 --stop-after-step 4 --save-step-state probe_s4.safetensors \
+  --prompt "woman walking left on a rainy neon street" -o probe_s4.safetensors
+
 # 15. Optional Low-VRAM 4-Bit (W4A8 universal or Blackwell NVFP4; requires :branch LoRAs)
 tela render --checkpoint minimax-h3-ref2va-int4.safetensors --quant dit=w4a8 --quant vae-video-dec=int8 \
   --spark on --lora pika_h3_flex_ref2va_v1_bf16.safetensors:1.0:branch \
@@ -814,6 +827,10 @@ python3 tools/calibrate_plato_key.py \
 | `--diff-diffusion <auto\|on\|off>` | `auto` | Differential Diffusion per-token schedule for soft/feathered masks (`auto` activates on grayscale masks) |
 | `--facefix [on\|off]` | `off` | Crop tightly around `--mask` bbox, render at high detail, and blend back onto `--canvas`; requires `--canvas` and `--mask` |
 | `--dub <video\|off>` | off | Video-to-audio dubbing: locks 100% of video latents, defaults to `--audio generate`, skips Video VAE decode, remuxes `-c:v copy` (or writes audio directly to `.wav`/`.flac`/`.mp3`) |
+| `--edit <spec\|json\|@plan.json>` | `off` | MiniMax-H3 latent editing (`flowedit[:redraw=<0..1>][:start=<k>][:seed=<n>]`, `branch[:blend-until=<k>][:margin=<w>[:ramp]][:coarse-lock=<step>[:blur=<r>]][:held-t=<f>]`, inline JSON `{...}`, or CLI-only `@plan.json` with `move`/`remove`/`mirror`/`retime`/`renoise`/`zoom` ops + chunk-aware `background_fill` / multi-ring `knn_fill`) |
+| `--prompt-source <text\|@file>` | empty | Source scene prompt paired with `--edit flowedit` (CLI supports `@file`; HTTP accepts literal text only) |
+| `--preview-steps <csv>` | all | Restrict TAEH3 live step previews to specific 0-based steps (e.g. `2,3`) |
+| `--save-step-state <path.safetensors>` | off | CLI-only: write trajectory step state (`video`, `video_xt`, `video_eps`, `step_index`, `sigma`, plus audio tensors) for exact `--canvas <state.safetensors> --resume-step <k>` continuation |
 | `--guidance <spec>` | `linear` | Composable CFG stages (`off`/`linear`, `zero-star[:zero-init]`, `apg[:eta[:norm_thresh[:momentum]]]`, `tcfg`, `norm=<f>[:pre\|:post]`); requires `--cfg > 1.0` |
 | `--slg <spec>` | `off` | Skip-Layer Guidance DiT block indices/ranges (`0..49`, e.g. `7..9`) with optional `:scale=<f>` (`3.0`), `:range=<a..b>` (`0.01..0.15`), `:rescale=<0..1>` (`0.0`); `off` disables |
 | `--spectral [off\|on\|speed][:<delta>[:<min_scale>]\|:<schedule>]` | `off` | Coarse-to-fine DCT diffusion (bare `--spectral` = `on`; `delta` in `(0, 0.25]`; `speed` also shrinks dense refs on coarse steps when `>= 10%` of tokens). Supports `lcm`, `euler`, `piflow`, `res_multistep`, `dpmpp_2m`. Rejected with `--window-frames`, `--remake`, `--dub`, `--extend`, `--guidance` stages, `--slg`, `--diff-diffusion on`, `--canvas`, `--mask`, `--facefix`, `--controlnet`, `--latent-upscaler`, `--keyframe-until > 0`, `--denoise < 1`, `--stop-after-step`, `--resume-step` |

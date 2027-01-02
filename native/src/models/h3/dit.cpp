@@ -902,19 +902,22 @@ StepView step_view(const Request& request, const EvalPoint& eval) {
           {eval.sigma, eval.sigma, eval.sigma_next, eval.sigma_next}};
 }
 
-Modulation assign_modulation(const Request& request, float sigma, float diff_threshold) {
+Modulation assign_modulation(const Request& request, float sigma, float diff_threshold, bool unpin_video) {
   const StepView view{&request.active_layout(sigma), request.video_h, request.video_w, {sigma, sigma, sigma, sigma}};
-  return assign_modulation(request, view, diff_threshold);
+  return assign_modulation(request, view, diff_threshold, unpin_video);
 }
 
-Modulation assign_modulation(const Request& request, const StepView& view, float diff_threshold) {
+Modulation assign_modulation(const Request& request, const StepView& view, float diff_threshold, bool unpin_video) {
   const float sigma_v = std::max(view.sigmas.video, 1e-6f);
   const float sigma_audio = std::max(view.sigmas.audio, 1e-6f);
   const float t_v = 1.f - sigma_v;
   const float t_a = 1.f - shift_sigma(sigma_audio, request.shift_video, request.shift_audio);
+  const float pin_default = request.edit.has_sampler_edit() ? request.edit.held_t : k_visual_pin;
   const std::vector<float> video_rows_t =
-      video_row_timesteps(request.mask_video, request.video_t, view.video_h, view.video_w, t_v, sigma_v,
-                          pinned_video_timestep(request.prefix_noise_aug, sigma_v, k_visual_pin), diff_threshold);
+      unpin_video ? std::vector<float>{}
+                  : video_row_timesteps(request.mask_video, request.video_t, view.video_h, view.video_w, t_v, sigma_v,
+                                        pinned_video_timestep(request.prefix_noise_aug, sigma_v, pin_default),
+                                        diff_threshold);
   const std::vector<float> audio_frames_t =
       frame_timesteps(request.mask_audio, request.audio_t, std::size_t(audio_in) * audio_streams, t_a, 1.f - t_a,
                       std::max(t_a, k_audio_pin));
@@ -1336,15 +1339,16 @@ void evaluate(Model& model, const Request& request, int step, const plan::Settin
 void evaluate_with_capture(Model& model, const Request& request, int eval_idx, int eval_count,
                            const EvalPoint& eval, const plan::Settings& attention, const float* x_in,
                            float* denoised, const DwdCapture* capture, cudaStream_t stream,
-                           std::uint64_t skip_block_mask, const StepView* view_override, LiteCaPass* liteca) {
+                           std::uint64_t skip_block_mask, const StepView* view_override, LiteCaPass* liteca,
+                           bool unpin_video) {
   const Weights& w = model.weights;
   const Buffers& b = model.buffers;
   if (eval_idx < 0 || eval_idx >= eval_count || eval.step < 0 || std::size_t(eval.step) >= request.sigmas.size())
     throw std::runtime_error("evaluate: step out of range for request.sigmas");
   if (request.audio_t > 0 || !request.cond_audio.empty()) require_audio_stream(w.has_audio);
   const StepView view = view_override ? *view_override : step_view(request, eval);
-  const Modulation mod =
-      assign_modulation(request, view, diff_threshold_for_step(request.sigmas, eval.step, request.diff_diffusion));
+  const Modulation mod = assign_modulation(
+      request, view, diff_threshold_for_step(request.sigmas, eval.step, request.diff_diffusion), unpin_video);
   if (b.step_sigma != nullptr) lora::set_sigma(b.step_sigma, view.sigmas.video, stream);
   embed_layout_inputs(w, b, request, view, x_in, stream);
   LiteCaPass* active_liteca = (skip_block_mask == 0) ? liteca : nullptr;

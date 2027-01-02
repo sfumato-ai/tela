@@ -299,11 +299,15 @@ ConditioningResult run_conditioning(const model::Options& opts, model::Model& mo
   s.sound_ms = encoded.sound_ms, s.keyframe_ms = encoded.keyframe_ms;
   cond.cached_encoded = &encoded.encoded;
 
-  if (s.eff.cfg_scale > 1.0f) {
+  if (s.eff.cfg_scale > 1.0f || opts.pack.edit.is_flowedit()) {
     const auto neg_t0 = Clock::now();
+    const char* dual_text = opts.pack.edit.is_flowedit()
+                                ? opts.prompt_source.c_str()
+                                : (s.eff.prompt_neg ? s.eff.prompt_neg : "");
+    if (opts.pack.edit.is_flowedit() && parse::trim(opts.prompt_source).empty())
+      throw engine::ValidationError("edit: flowedit requires a non-empty --prompt-source", "prompt-source");
     cond.cfg_encoded = encoded.encoded;
-    cond.cfg_encoded->prompt_neg =
-        prompt_for_window(opts, model, codecs, s, ctx, s.eff.prompt_neg ? s.eff.prompt_neg : "");
+    cond.cfg_encoded->prompt_neg = prompt_for_window(opts, model, codecs, s, ctx, dual_text);
     const double neg_ms = since_ms(neg_t0);
     s.prompt_ms += neg_ms, out.encode_ms += neg_ms;
   }
@@ -723,6 +727,7 @@ WindowPlanChoice plan_h3_windows(const model::Options& opts, const model::Model&
       .has_control = !opts.controlnet.path.empty(),
       .has_spectral = opts.spectral.active(),
       .has_slg = pack.guidance.has_slg(),
+      .has_edit = pack.edit.has_sampler_edit(),
       .has_keyframe_until = pack.keyframe_until > 0.f && (g.has_keyframes() || has_cond_guides),
       .has_heterogeneous_mask = pack.has_audio_window() || has_mask_guides || !opts.mask.empty(),
       .has_sigma_lora = std::any_of(opts.loras.begin(), opts.loras.end(), [](const lora::File& f) {
@@ -735,10 +740,14 @@ WindowPlanChoice plan_h3_windows(const model::Options& opts, const model::Model&
         const engine::WindowTokenEstimate est =
             engine::estimate_window_tokens(g, refmods, win_t, opts.guide_clips);
         if (!engine::window_tokens_fit_int(est, 1024)) return {false, 0};
+        const bool dual_prompt = cfg_scale > 1.0f || pack.edit.is_flowedit();
         const model::FitEstimate fe = model::estimate_fit(
             model, int(1024 + est.media_tokens), 1024, int(est.ref_video_tokens), int(est.media_tokens),
-            est.latent_floats, steps, probe_attn, cfg_scale > 1.0f, has_dwd, !opts.controlnet.path.empty(),
-            model::guidance::workspace_bytes(pack.guidance, est.latent_floats, cfg_scale > 1.0f) + deferred_dit_bytes);
+            est.latent_floats, steps, probe_attn, dual_prompt, has_dwd, !opts.controlnet.path.empty(),
+            model::guidance::workspace_bytes(pack.guidance, est.latent_floats, dual_prompt) +
+                model::edit::vram_bytes(pack.edit, est.latent_floats, est.latent_floats, false,
+                                        pack.edit.margin.active()) +
+                deferred_dit_bytes);
         return {fe.fits, fe.peak_bytes};
       });
 }

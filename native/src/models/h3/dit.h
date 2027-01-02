@@ -17,6 +17,7 @@
 #include "models/common/window.h"
 #include "models/h3/config.h"
 #include "models/common/spectral.h"
+#include "models/h3/edit_ops.h"
 #include "models/h3/step_head.h"
 #include "plan/plan.h"
 
@@ -97,8 +98,12 @@ struct Request {
   std::vector<float> control_latent;
   std::vector<float> dial_shift;
   engine::ControlSchedule control;
+  edit::EditPlan edit;
+  edit::PreparedEditState edit_state;
 
-  bool has_cfg() const noexcept { return cfg_scale > 1.0f && !text_uncond.empty() && layout_uncond.rows > 0; }
+  bool has_dual_prompt() const noexcept { return !text_uncond.empty() && layout_uncond.rows > 0; }
+  bool has_cfg() const noexcept { return cfg_scale > 1.0f && has_dual_prompt(); }
+  bool needs_cfg_state() const noexcept { return has_cfg() || (edit.is_flowedit() && has_dual_prompt()); }
   bool use_no_kf_layout(float sigma) const noexcept {
     return layout_no_kf.rows > 0 && keyframe_until > 0.f && sigma < keyframe_until;
   }
@@ -124,6 +129,9 @@ StepView step_view(const Request& request, const EvalPoint& eval);
 
 struct Result {
   std::vector<float> video, audio, audio_state;
+  std::vector<float> video_xt, video_eps;
+  int stopped_step = -1;
+  float stopped_sigma = -1.f;
   double refiner_ms = 0;
   std::vector<double> step_ms;
   std::vector<std::uint8_t> dwd_frames;
@@ -413,8 +421,10 @@ struct Modulation {
   int video_t = 0, audio_t = 0;
   bool use_row_mod = false;
 };
-Modulation assign_modulation(const Request& request, float sigma, float diff_threshold = -1.f);
-Modulation assign_modulation(const Request& request, const StepView& view, float diff_threshold = -1.f);
+Modulation assign_modulation(const Request& request, float sigma, float diff_threshold = -1.f,
+                             bool unpin_video = false);
+Modulation assign_modulation(const Request& request, const StepView& view, float diff_threshold = -1.f,
+                             bool unpin_video = false);
 
 void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloat16* text, cudaStream_t stream,
                  bool apply_dial = true);
