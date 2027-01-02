@@ -16,6 +16,7 @@ namespace {
 using model::audio_in;
 using model::hidden;
 using model::latent_channels;
+using model::patch;
 using model::video_in;
 constexpr int k_block = 256;
 
@@ -216,6 +217,47 @@ __global__ void denoise_audio_kernel(const float* rows, int audio_t, const float
   out[i] = __fadd_rn(x_src, __fmul_rn(-sigma_v, vel));
 }
 
+__device__ __forceinline__ float mask_blend(float a, float p, float b, float q) {
+  return __fadd_rn(__fmul_rn(a, p), __fmul_rn(b, q));
+}
+
+__device__ __forceinline__ float token_mask_max(const float* __restrict__ mask, std::size_t video_index, int t, int h,
+                                                int w) {
+  const std::size_t hw = std::size_t(h) * std::size_t(w);
+  const std::size_t t_hw = std::size_t(t) * hw;
+  const std::size_t spatial = video_index % t_hw;
+  const int frame = int(spatial / hw);
+  const int cell = int(spatial % hw);
+  const int y = cell / w, x = cell % w;
+  const int py = y / patch, px = x / patch;
+  const std::size_t patch_offset = std::size_t(py * patch) * std::size_t(w) + std::size_t(px * patch);
+  float m = 0.f;
+  for (int c = 0; c < latent_channels; ++c) {
+    const float* p = mask + std::size_t(c) * t_hw + std::size_t(frame) * hw + patch_offset;
+    for (int dy = 0; dy < patch; ++dy)
+      for (int dx = 0; dx < patch; ++dx) m = fmaxf(m, p[std::size_t(dy) * w + dx]);
+  }
+  return fminf(fmaxf(m, 0.f), 1.f);
+}
+
+__global__ void mask_input_video_tokens_kernel(const float* __restrict__ x, const float* __restrict__ noise,
+                                               const float* __restrict__ clean, const float* __restrict__ mask,
+                                               float* __restrict__ x_in, std::size_t video_floats, std::size_t floats,
+                                               int t, int h, int w, float aug, float audio_factor,
+                                               float diff_threshold) {
+  const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= floats) return;
+  const bool is_video = i < video_floats;
+  float m = mask[i];
+  if (is_video) {
+    const float token = token_mask_max(mask, i, t, h, w);
+    m = diff_threshold >= 0.f ? ((token > 1e-6f && token > diff_threshold) ? 1.f : 0.f) : token;
+  }
+  const float injected =
+      is_video ? mask_blend(aug, clean[i], 1.f - aug, noise[i]) : __fmul_rn(clean[i], audio_factor);
+  x_in[i] = mask_blend(x[i], m, injected, 1.f - m);
+}
+
 struct PddWeights {
   float w[64];
   int count;
@@ -355,6 +397,22 @@ void denoise_audio(const float* rows, int audio_t, const float* x_audio, float s
   require(audio_t > 0, "denoise_audio needs a positive audio length");
   denoise_audio_kernel<<<blocks_for(std::size_t(audio_in) * 2 * audio_t, k_block), k_block, 0, stream>>>(
       rows, audio_t, x_audio, sigma_v, sigma_a, audio_scale, out, vel_mask);
+  CUDA_CHECK(cudaGetLastError());
+}
+
+void mask_input_video_tokens(const float* x, const float* noise, const float* clean, const float* mask, float* x_in,
+                             std::size_t video_floats, std::size_t floats, int t, int h, int w, float aug,
+                             float audio_factor, float diff_threshold, cudaStream_t stream) {
+  require(t > 0 && h > 0 && w > 0 && h % patch == 0 && w % patch == 0,
+          "mask_input_video_tokens needs positive patch-aligned latent dimensions");
+  require(video_floats == std::size_t(latent_channels) * std::size_t(t) * std::size_t(h) * std::size_t(w),
+          "mask_input_video_tokens video_floats does not match latent shape");
+  require(video_floats <= floats, "mask_input_video_tokens floats smaller than video_floats");
+  require(x != nullptr && noise != nullptr && clean != nullptr && mask != nullptr && x_in != nullptr,
+          "mask_input_video_tokens needs non-null pointers");
+  if (floats == 0) return;
+  mask_input_video_tokens_kernel<<<blocks_for(floats, k_block), k_block, 0, stream>>>(
+      x, noise, clean, mask, x_in, video_floats, floats, t, h, w, aug, audio_factor, diff_threshold);
   CUDA_CHECK(cudaGetLastError());
 }
 

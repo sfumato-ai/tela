@@ -34,6 +34,33 @@
 #include <vector>
 
 namespace tela::model {
+
+std::vector<float> video_token_mask(std::span<const float> mask, int frames, int h, int w) {
+  if (frames <= 0 || h <= 0 || w <= 0 || (h % patch) != 0 || (w % patch) != 0 || mask.empty()) return {};
+  const std::size_t expected = std::size_t(latent_channels) * std::size_t(frames) * std::size_t(h) * std::size_t(w);
+  if (mask.size() != expected) throw std::runtime_error("request: video mask shape does not match latent dimensions");
+  const int ph = h / patch, pw = w / patch;
+  const std::size_t hw = std::size_t(h) * std::size_t(w);
+  const std::size_t t_hw = std::size_t(frames) * hw;
+  std::vector<float> out(std::size_t(frames) * ph * pw, 0.f);
+  for (int t = 0; t < frames; ++t) {
+    for (int py = 0; py < ph; ++py) {
+      for (int px = 0; px < pw; ++px) {
+        float m = 0.f;
+        const std::size_t cell = std::size_t(t) * hw + std::size_t(patch * py) * std::size_t(w) +
+                                 std::size_t(patch * px);
+        for (int c = 0; c < latent_channels; ++c) {
+          const float* p = mask.data() + std::size_t(c) * t_hw + cell;
+          for (int dy = 0; dy < patch; ++dy)
+            for (int dx = 0; dx < patch; ++dx) m = std::max(m, p[std::size_t(dy) * w + dx]);
+        }
+        out[(std::size_t(t) * ph + py) * pw + px] = std::clamp(m, 0.f, 1.f);
+      }
+    }
+  }
+  return out;
+}
+
 namespace {
 
 constexpr int k_inner = heads * head_dim;
@@ -70,37 +97,22 @@ std::vector<float> video_row_timesteps(std::span<const float> mask, int frames, 
                                        float sigma, float pin, float diff_threshold) {
   if (frames <= 0 || h <= 0 || w <= 0 || (h % patch) != 0 || (w % patch) != 0 || mask.empty()) return {};
   if (std::all_of(mask.begin(), mask.end(), [](float m) { return m >= 1.f - 1e-3f; })) return {};
-  const std::size_t expected = std::size_t(latent_channels) * std::size_t(frames) * std::size_t(h) * std::size_t(w);
-  if (mask.size() != expected) throw std::runtime_error("request: video mask shape does not match latent dimensions");
-
-  const int ph = h / patch, pw = w / patch;
-  const std::size_t hw = std::size_t(h) * std::size_t(w);
-  const std::size_t t_hw = std::size_t(frames) * hw;
-  std::vector<float> out(std::size_t(frames) * ph * pw, stream_t);
-  for (int t = 0; t < frames; ++t) {
-    for (int py = 0; py < ph; ++py) {
-      for (int px = 0; px < pw; ++px) {
-        float m = 0.f;
-        const std::size_t cell = std::size_t(t) * hw + std::size_t(2 * py) * w + std::size_t(2 * px);
-        for (int c = 0; c < latent_channels; ++c) {
-          const float* p = mask.data() + std::size_t(c) * t_hw + cell;
-          m = std::max({m, p[0], p[1], p[w], p[w + 1]});
-        }
-        m = std::clamp(m, 0.f, 1.f);
-        float t_row = stream_t;
-        if (diff_threshold >= 0.f) {
-          t_row = (m > 1e-6f && m > diff_threshold) ? stream_t : pin;
-        } else if (m >= 1.f - 1e-3f) {
-          t_row = stream_t;
-        } else if (m <= 1e-6f) {
-          t_row = pin;
-        } else {
-          const double q = std::ceil(double(m) * double(k_mask_levels)) / double(k_mask_levels);
-          t_row = (q >= 1.0 - 1e-6) ? stream_t : float(std::min(1.0 - q * double(sigma), double(pin)));
-        }
-        out[(std::size_t(t) * ph + py) * pw + px] = t_row;
-      }
+  const std::vector<float> tokens = video_token_mask(mask, frames, h, w);
+  std::vector<float> out(tokens.size(), stream_t);
+  for (std::size_t i = 0; i < tokens.size(); ++i) {
+    const float m = tokens[i];
+    float t_row = stream_t;
+    if (diff_threshold >= 0.f) {
+      t_row = (m > 1e-6f && m > diff_threshold) ? stream_t : pin;
+    } else if (m >= 1.f - 1e-3f) {
+      t_row = stream_t;
+    } else if (m <= 1e-6f) {
+      t_row = pin;
+    } else {
+      const double q = std::ceil(double(m) * double(k_mask_levels)) / double(k_mask_levels);
+      t_row = (q >= 1.0 - 1e-6) ? stream_t : float(std::min(1.0 - q * double(sigma), double(pin)));
     }
+    out[i] = t_row;
   }
   return out;
 }

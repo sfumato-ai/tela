@@ -381,6 +381,22 @@ void test_mask_ops_and_latent_reduction() {
                    "3-stage amax hits exact (tau=1, ly=1, lx=2) cell across all 24 channels");
     check::require(lat_mask[std::size_t(c) * plane + 0] == 0.f, "untouched latent cell remains 0");
   }
+  const int tph = h_lat / model::patch, tpw = w_lat / model::patch;
+  const std::vector<float> token_mask = model::video_token_mask(lat_mask, t_lat, h_lat, w_lat);
+  check::require(token_mask.size() == std::size_t(t_lat) * tph * tpw,
+                 "H3 video token mask has one value per 2x2 latent patch");
+  const std::size_t token_hit = (std::size_t(1) * tph + std::size_t(1) / model::patch) * tpw +
+                                std::size_t(2) / model::patch;
+  check::require(std::abs(token_mask[token_hit] - 0.75f) < 1e-6f,
+                 "video_token_mask takes the peak over all 2x2 cells of a patch");
+  check::require(token_mask[std::size_t(1) * tph * tpw] == 0.f, "video_token_mask keeps untouched patches at zero");
+
+  std::vector<float> mixed(std::size_t(model::latent_channels) * 4, 0.f);
+  mixed[((std::size_t(5) * 2 + 1) * 2 + 1)] = 0.4f;
+  mixed[((std::size_t(9) * 2 + 0) * 2 + 1)] = 0.8f;
+  const std::vector<float> mixed_tokens = model::video_token_mask(mixed, 1, 2, 2);
+  check::require(mixed_tokens.size() == 1 && std::abs(mixed_tokens[0] - 0.8f) < 1e-6f,
+                 "video_token_mask takes the peak across all channels and all four patch cells");
 }
 
 void test_mean_reduction_keeps_a_feathered_edge() {

@@ -86,9 +86,16 @@ void mask_input_at(const Request& request, const Latents& latents, const EvalPoi
   const float video_aug = request.prefix_noise_aug > 0.f
                               ? pinned_video_timestep(request.prefix_noise_aug, eval.sigma, k_visual_pin)
                               : request.visual_aug;
-  steps::mask_input(x, latents.noise, latents.clean, latents.mask, x_in, latents.video_floats, latents.floats,
-                    video_aug, audio_factor, stream,
-                    diff_threshold_for_step(request.sigmas, eval.step, request.diff_diffusion, false));
+  const float diff_threshold = diff_threshold_for_step(request.sigmas, eval.step, request.diff_diffusion, false);
+  const bool has_video_shape = request.video_t > 0 || request.video_h > 0 || request.video_w > 0;
+  if (latents.mask == nullptr || !has_video_shape) {
+    steps::mask_input(x, latents.noise, latents.clean, latents.mask, x_in, latents.video_floats, latents.floats,
+                      video_aug, audio_factor, stream, diff_threshold);
+    return;
+  }
+  embed::mask_input_video_tokens(x, latents.noise, latents.clean, latents.mask, x_in, latents.video_floats,
+                                 latents.floats, request.video_t, request.video_h, request.video_w, video_aug,
+                                 audio_factor, diff_threshold, stream);
 }
 
 void init_render_tables(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream) {

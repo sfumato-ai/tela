@@ -415,6 +415,7 @@ struct Modulation {
 };
 Modulation assign_modulation(const Request& request, float sigma, float diff_threshold = -1.f);
 Modulation assign_modulation(const Request& request, const StepView& view, float diff_threshold = -1.f);
+std::vector<float> video_token_mask(std::span<const float> mask, int frames, int h, int w);
 
 void run_refiner(Model& model, const __nv_bfloat16* states, int rows, __nv_bfloat16* text, cudaStream_t stream,
                  bool apply_dial = true);
