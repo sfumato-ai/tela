@@ -1406,7 +1406,7 @@ class H3Pipeline final : public engine::Pipeline {
     out.sample_ms = since_ms(mark);
     if (model_.is_oneshot && model_.heap.used() == 0) is_ready_ = false;
     if (!options_.save_step_state.empty() && !s.wplan.is_windowed()) {
-      av_latent::Data state;
+      models::h3::av_latent::Data state;
       state.info.t = s.request.video_t;
       state.info.h = s.request.video_h;
       state.info.w = s.request.video_w;
@@ -1427,7 +1427,7 @@ class H3Pipeline final : public engine::Pipeline {
       }
       state.video_xt = dit_res.video_xt;
       state.video_eps = dit_res.video_eps;
-      av_latent::write(options_.save_step_state, state, "h3");
+      models::h3::av_latent::write(options_.save_step_state, state, "h3");
       log("edit", "saved step state " + parse::utf8_from_path(options_.save_step_state));
     }
     if (hessian_cap) {
