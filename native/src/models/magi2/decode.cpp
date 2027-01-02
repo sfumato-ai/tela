@@ -381,7 +381,7 @@ engine::DecodeSummary latents(const engine::DecodeBuild& req) {
                               reinterpret_cast<const std::byte*>(stitched.data.audio.data()),
                               stitched.data.audio.size() * sizeof(float)});
     }
-    const std::string fps_str = (fps == 12.5f) ? "12.5" : "25";
+    const std::string fps_str = (fps == 12.5f) ? "12.5" : (fps == 16.0f) ? "16" : (fps == 20.0f) ? "20" : "25";
     const std::string tela_meta =
         nlohmann::json{{"family", "magi2"},
                        {"fps", fps},

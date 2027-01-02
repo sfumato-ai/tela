@@ -358,8 +358,8 @@ void validate_request(const RequestOptions& opts) {
   if (!std::isfinite(opts.seconds) || opts.seconds <= 0.0f) {
     throw parse::ValidationError("magi2: duration seconds must be positive and finite", "seconds");
   }
-  if (opts.fps != 12.5f && opts.fps != 25.0f) {
-    throw parse::ValidationError("magi2: fps must be 12.5 or 25.0", "fps");
+  if (opts.fps != 12.5f && opts.fps != 16.0f && opts.fps != 20.0f && opts.fps != 25.0f) {
+    throw parse::ValidationError("magi2: fps must be 12.5, 16.0, 20.0 or 25.0", "fps");
   }
   if (opts.steps < 1) {
     throw parse::ValidationError("magi2: steps must be >= 1", "steps");
@@ -604,8 +604,8 @@ FamilyExtras parse_extras(const engine::Options& opts, int max_blocks, bool vali
   if (!std::isfinite(ex.audio_shift) || ex.audio_shift <= 0.0f) {
     throw parse::ValidationError("magi2: audio-shift must be positive and finite", "audio-shift");
   }
-  if (ex.fps != 12.5f && ex.fps != 25.0f) {
-    throw parse::ValidationError("magi2: fps must be 12.5 or 25.0", "fps");
+  if (ex.fps != 12.5f && ex.fps != 16.0f && ex.fps != 20.0f && ex.fps != 25.0f) {
+    throw parse::ValidationError("magi2: fps must be 12.5, 16.0, 20.0 or 25.0", "fps");
   }
   if (!std::isfinite(ex.seconds) || ex.seconds <= 0.0f) {
     throw parse::ValidationError("magi2: seconds must be positive and finite", "seconds");
@@ -660,7 +660,7 @@ std::optional<float> read_metadata_fps(const Safetensors& st) {
   if (const auto it = st.metadata().find("fps"); it != st.metadata().end() && !it->second.empty()) {
     try {
       const float v = number<float>("fps", it->second, trim(it->second));
-      if (v == 12.5f || v == 25.0f) return v;
+      if (v == 12.5f || v == 16.0f || v == 20.0f || v == 25.0f) return v;
     } catch (...) {
     }
   }
@@ -670,7 +670,7 @@ std::optional<float> read_metadata_fps(const Safetensors& st) {
       if (j.is_object()) {
         if (const auto fi = j.find("fps"); fi != j.end() && fi->is_number()) {
           const float v = fi->get<float>();
-          if (v == 12.5f || v == 25.0f) return v;
+          if (v == 12.5f || v == 16.0f || v == 20.0f || v == 25.0f) return v;
         }
         if (const auto oi = j.find("options"); oi != j.end() && oi->is_array()) {
           std::optional<float> meta_fps;
@@ -681,7 +681,7 @@ std::optional<float> read_metadata_fps(const Safetensors& st) {
               const parse::OptionPair p = parse::split_pair(raw_opt, true);
               if (trim(p.key) != "fps") continue;
               const float v = number<float>("fps", p.value, trim(p.value));
-              if (v == 12.5f || v == 25.0f) meta_fps = v;
+              if (v == 12.5f || v == 16.0f || v == 20.0f || v == 25.0f) meta_fps = v;
             } catch (...) {
             }
           }
