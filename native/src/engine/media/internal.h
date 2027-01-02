@@ -16,6 +16,7 @@ namespace tela::engine::media_detail {
 
 std::string unique_tmp_tag();
 bool ffmpeg_has_h264_nvenc();
+std::string map_preset_for_codec(std::string_view preset, std::string_view resolved_codec);
 std::string format_fps_arg(double fps, int fps_num, int fps_den);
 std::pair<int, int> parse_picture_probe(std::string_view raw, std::string_view label);
 ClipProbe parse_clip_probe(std::string_view raw, std::string_view label);

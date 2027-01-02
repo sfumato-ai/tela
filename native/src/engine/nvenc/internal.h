@@ -32,6 +32,7 @@ constexpr std::uint32_t struct_version(std::uint32_t ver, bool is_v2_flag = fals
 inline constexpr std::uint32_t k_open_session_ex_params_ver = struct_version(1u);
 inline constexpr std::uint32_t k_caps_param_ver = struct_version(1u);
 inline constexpr std::uint32_t k_preset_config_ver = struct_version(4u, true);
+inline constexpr std::uint32_t k_rc_params_ver = struct_version(1u);
 inline constexpr std::uint32_t k_config_ver = struct_version(8u, true);
 inline constexpr std::uint32_t k_initialize_params_ver = struct_version(5u, true);
 inline constexpr std::uint32_t k_create_bitstream_buffer_ver = struct_version(1u);
@@ -79,6 +80,9 @@ inline constexpr std::uint32_t k_caps_support_lossless_encode = 34u;
 inline constexpr std::uint32_t k_caps_width_min = 45u;
 inline constexpr std::uint32_t k_caps_height_min = 46u;
 
+inline constexpr std::uint32_t k_rc_enable_min_qp = 1u << 0;
+inline constexpr std::uint32_t k_rc_enable_max_qp = 1u << 1;
+inline constexpr std::uint32_t k_rc_enable_initial_rc_qp = 1u << 2;
 inline constexpr std::uint32_t k_rc_enable_lookahead = 1u << 5;
 inline constexpr std::uint32_t k_h264_repeat_sps_pps = 1u << 12;
 inline constexpr std::uint32_t k_h264_qp_prime_y_zero_transform_bypass = 1u << 15;
@@ -134,7 +138,8 @@ struct RcParams {
   Qp const_qp{};
   std::uint32_t average_bit_rate = 0;
   std::uint32_t max_bit_rate = 0;
-  std::uint32_t reserved0[2]{};
+  std::uint32_t vbv_buffer_size = 0;
+  std::uint32_t vbv_initial_delay = 0;
   std::uint32_t flags = 0;
   std::uint32_t reserved1[12]{};
   std::uint8_t target_quality = 0;

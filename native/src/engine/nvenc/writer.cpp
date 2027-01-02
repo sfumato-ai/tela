@@ -238,6 +238,7 @@ class NvencVideoWriter final : public engine::FrameSink {
 
     engine::VideoWriterOptions fallback_opts = opts_;
     fallback_opts.encode.codec = "libx264";
+    fallback_opts.encode.preset = engine::media_detail::map_preset_for_codec(opts_.encode.preset, "libx264");
     mux_.emplace(output_path_, std::move(fallback_opts));
     mux_->open(width, height, expected_frames, fps, audio, fps_num, fps_den);
     width_ = width;
@@ -586,11 +587,14 @@ Session::OpenError Session::try_open(const SessionConfig& cfg, const Api* api) {
   enc_cfg->gop_length = k_default_gop_length;
   enc_cfg->frame_interval_p = 1;
 
-  enc_cfg->rc_params.version = 0;
-  enc_cfg->rc_params.flags &= ~abi::k_rc_enable_lookahead;
+  enc_cfg->rc_params.version = abi::k_rc_params_ver;
+  enc_cfg->rc_params.flags &=
+      ~(abi::k_rc_enable_min_qp | abi::k_rc_enable_max_qp | abi::k_rc_enable_initial_rc_qp | abi::k_rc_enable_lookahead);
   enc_cfg->rc_params.lookahead_depth = 0;
   enc_cfg->rc_params.average_bit_rate = 0;
   enc_cfg->rc_params.max_bit_rate = 0;
+  enc_cfg->rc_params.vbv_buffer_size = 0;
+  enc_cfg->rc_params.vbv_initial_delay = 0;
   if (lossless) {
     enc_cfg->rc_params.multi_pass = abi::k_multi_pass_disabled;
     enc_cfg->rc_params.rate_control_mode = abi::k_rc_constqp;

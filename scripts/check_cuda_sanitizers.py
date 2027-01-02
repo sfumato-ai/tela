@@ -48,12 +48,14 @@ CUTLASS_SM80_INITCHECK_GLOBAL_TESTS: frozenset[str] = frozenset({
     "vae_dec_fp16",
 })
 
-# Negative CUDA API tests that intentionally pass invalid device indices
-# (e.g. cudaGetDeviceProperties(-1)) and clear cudaGetLastError(). Suppress
-# API-error reporting on memcheck only for these targets while keeping full
-# memory-access and leak checking active.
+# Negative CUDA API tests (e.g. gpu_read) and NVENC lifecycle tests (where
+# libnvidia-encode.so.1 -> libnvcuvid.so.1 internally probes cuArrayGetPlane on
+# non-planar surfaces during nvEncInitializeEncoder). Suppress API-error noise
+# on memcheck while keeping full memory-access and --leak-check full active.
 MEMCHECK_NEGATIVE_API_TESTS: frozenset[str] = frozenset({
     "gpu_read",
+    "nvenc_mux_contracts",
+    "nvenc_roundtrip",
 })
 
 

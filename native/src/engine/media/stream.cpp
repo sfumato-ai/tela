@@ -45,29 +45,6 @@ bool contains_sv(const std::array<std::string_view, N>& table, std::string_view 
   return std::find(table.begin(), table.end(), value) != table.end();
 }
 
-std::string map_preset_for_codec(std::string_view preset, std::string_view resolved_codec) {
-  if (resolved_codec == "h264_nvenc") {
-    if (preset.empty()) return "p4";
-    if (contains_sv(k_nvenc_presets, preset)) return std::string(preset);
-    if (preset == "ultrafast" || preset == "superfast") return "p1";
-    if (preset == "veryfast") return "p2";
-    if (preset == "faster" || preset == "fast") return "p3";
-    if (preset == "medium") return "p4";
-    if (preset == "slow") return "p5";
-    if (preset == "slower") return "p6";
-    return "p7";
-  }
-  if (preset.empty()) return {};
-  if (contains_sv(k_x264_presets, preset)) return std::string(preset);
-  if (preset == "p1") return "ultrafast";
-  if (preset == "p2") return "veryfast";
-  if (preset == "p3") return "fast";
-  if (preset == "p4") return "medium";
-  if (preset == "p5") return "slow";
-  if (preset == "p6") return "slower";
-  return "veryslow";
-}
-
 bool ffmpeg_has_encoder(const std::string& ffmpeg_bin, std::string_view encoder) {
   static std::mutex mu;
   static std::unordered_map<std::string, bool> cache;
@@ -106,7 +83,7 @@ void append_video_codec_args(Args& args, const VideoEncodeOptions& encode, std::
   const std::string color_vf =
       "scale=out_color_matrix=bt709:out_range=tv:flags=accurate_rnd+full_chroma_int,format=" + encode.pix_fmt +
       ",setparams=colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv";
-  const std::string preset = map_preset_for_codec(encode.preset, resolved_codec);
+  const std::string preset = media_detail::map_preset_for_codec(encode.preset, resolved_codec);
   args.insert(args.end(), {"-vf", color_vf});
   if (resolved_codec == "h264_nvenc") {
     args.insert(args.end(), {"-c:v", "h264_nvenc", "-preset", preset});
@@ -153,7 +130,7 @@ bool probe_nvenc_1frame(const std::string& ffmpeg_bin, const VideoEncodeOptions&
   static std::unordered_map<NvencProbeKey, bool, NvencProbeKeyHash> cache;
   static std::deque<NvencProbeKey> order;
 
-  const std::string preset = map_preset_for_codec(encode.preset, "h264_nvenc");
+  const std::string preset = media_detail::map_preset_for_codec(encode.preset, "h264_nvenc");
   const NvencProbeKey key{ffmpeg_bin, encode.pix_fmt, encode.crf == 0, preset, width, height};
   {
     std::lock_guard<std::mutex> lk(mu);
@@ -243,6 +220,29 @@ std::string unique_tmp_tag() {
 bool ffmpeg_has_h264_nvenc() {
   const std::optional<std::string> bin = find_media_tool("ffmpeg");
   return bin.has_value() && ffmpeg_has_encoder(*bin, "h264_nvenc");
+}
+
+std::string map_preset_for_codec(std::string_view preset, std::string_view resolved_codec) {
+  if (resolved_codec == "h264_nvenc") {
+    if (preset.empty()) return "p4";
+    if (contains_sv(k_nvenc_presets, preset)) return std::string(preset);
+    if (preset == "ultrafast" || preset == "superfast") return "p1";
+    if (preset == "veryfast") return "p2";
+    if (preset == "faster" || preset == "fast") return "p3";
+    if (preset == "medium") return "p4";
+    if (preset == "slow") return "p5";
+    if (preset == "slower") return "p6";
+    return "p7";
+  }
+  if (preset.empty()) return {};
+  if (contains_sv(k_x264_presets, preset)) return std::string(preset);
+  if (preset == "p1") return "ultrafast";
+  if (preset == "p2") return "veryfast";
+  if (preset == "p3") return "fast";
+  if (preset == "p4") return "medium";
+  if (preset == "p5") return "slow";
+  if (preset == "p6") return "slower";
+  return "veryslow";
 }
 
 }

@@ -99,7 +99,8 @@ void verify_monotonic_ippp_packets(const fs::path& mp4, int expected_frames) {
 std::vector<std::uint8_t> decode_bt709_tv_rgb(const fs::path& mp4, int width, int height, int frames) {
   const std::string ffmpeg = engine::require_media_tool("ffmpeg", "decoding BT.709 TV RGB");
   os::Process dec({ffmpeg, "-v", "error", "-nostdin", "-i", parse::utf8_from_path(mp4), "-vf",
-                   "scale=in_color_matrix=bt709:in_range=tv", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"},
+                   "scale=in_color_matrix=bt709:in_range=tv:flags=accurate_rnd+full_chroma_int", "-f", "rawvideo",
+                   "-pix_fmt", "rgb24", "-"},
                   false, true);
   std::vector<std::uint8_t> rgb = dec.read_all();
   check::require(dec.finish() == 0, "ffmpeg forced BT.709 decode failed on " + parse::utf8_from_path(mp4));
@@ -177,8 +178,8 @@ double probe_duration_s(const fs::path& mp4) {
 }
 
 void test_quality_bt709_vui_and_ntsc(const fs::path& dir) {
-  constexpr int k_w = 256;
-  constexpr int k_h = 192;
+  constexpr int k_w = 512;
+  constexpr int k_h = 384;
   constexpr int k_frames = 12;
   const std::vector<std::uint8_t> clip = make_test_clip(k_frames, k_w, k_h);
   const std::size_t frame_bytes = os::checked_rgb_bytes(1, k_h, k_w);
@@ -234,6 +235,7 @@ void test_quality_bt709_vui_and_ntsc(const fs::path& dir) {
   const std::vector<std::uint8_t> dec_x264 = decode_bt709_tv_rgb(x264_mp4, k_w, k_h, k_frames);
   const double psnr_vs_x264 = compute_psnr(dec_nvenc.data(), dec_x264.data(), dec_nvenc.size());
   const double psnr_vs_src = compute_psnr(dec_nvenc.data(), clip.data(), dec_nvenc.size());
+  const double psnr_x264_vs_src = compute_psnr(dec_x264.data(), clip.data(), dec_x264.size());
 
   // Separate pure R/G/B solid-patch clip to verify BT.709 matrix accuracy (bias <= 1.5).
   const fs::path patch_mp4 = dir / "nvenc_rgb_patches.mp4";
@@ -274,8 +276,9 @@ void test_quality_bt709_vui_and_ntsc(const fs::path& dir) {
   const double green_bias = patch_bias(b1 + 8, b2 - 8, 8, k_h - 8, 0, 255, 0);
   const double blue_bias = patch_bias(b2 + 8, k_w - 8, 8, k_h - 8, 0, 0, 255);
 
-  std::printf("nvenc_mux quality: psnr_vs_x264=%.2f dB psnr_vs_src=%.2f dB patch_bias=(R:%.2f G:%.2f B:%.2f)\n",
-              psnr_vs_x264, psnr_vs_src, red_bias, green_bias, blue_bias);
+  std::printf(
+      "nvenc_mux quality: psnr_vs_x264=%.2f dB psnr_vs_src=%.2f dB x264_vs_src=%.2f dB patch_bias=(R:%.2f G:%.2f B:%.2f)\n",
+      psnr_vs_x264, psnr_vs_src, psnr_x264_vs_src, red_bias, green_bias, blue_bias);
   check::require(psnr_vs_x264 >= 45.0, "NVENC PSNR vs libx264 too low: " + std::to_string(psnr_vs_x264));
   check::require(psnr_vs_src >= 44.0, "NVENC PSNR vs source too low: " + std::to_string(psnr_vs_src));
   check::require(red_bias <= 1.5 && green_bias <= 1.5 && blue_bias <= 1.5, "NVENC RGB patch bias exceeded 1.5");

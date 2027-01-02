@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -42,6 +43,40 @@ struct MockDriverState {
   bool enforce_session_cap = false;
   nvenc::abi::Status open_status = nvenc::abi::k_success;
   nvenc::abi::Status init_status = nvenc::abi::k_success;
+  nvenc::abi::Status create_bs_status = nvenc::abi::k_success;
+  int create_bs_fail_at = 0;
+  int create_bs_calls = 0;
+  nvenc::abi::Status register_status = nvenc::abi::k_success;
+  nvenc::abi::Status map_status = nvenc::abi::k_success;
+  int map_fail_at = 0;
+  int map_calls = 0;
+  nvenc::abi::Status encode_status = nvenc::abi::k_success;
+  int encode_fail_at = 0;
+  int encode_calls = 0;
+  nvenc::abi::Status lock_status = nvenc::abi::k_success;
+  int lock_fail_at = 0;
+  int lock_calls = 0;
+  std::vector<std::uint8_t> large_annexb;
+  bool use_large_annexb = false;
+
+  void reset_faults() {
+    open_status = nvenc::abi::k_success;
+    init_status = nvenc::abi::k_success;
+    create_bs_status = nvenc::abi::k_success;
+    create_bs_fail_at = 0;
+    create_bs_calls = 0;
+    register_status = nvenc::abi::k_success;
+    map_status = nvenc::abi::k_success;
+    map_fail_at = 0;
+    map_calls = 0;
+    encode_status = nvenc::abi::k_success;
+    encode_fail_at = 0;
+    encode_calls = 0;
+    lock_status = nvenc::abi::k_success;
+    lock_fail_at = 0;
+    lock_calls = 0;
+    use_large_annexb = false;
+  }
 
   std::array<std::uint8_t, 32> fake_annexb = {
       0x00, 0x00, 0x00, 0x01, 0x67, 0x64, 0x00, 0x1f, 0x00, 0x00, 0x00, 0x01, 0x68, 0xee, 0x3c, 0x80,
@@ -129,6 +164,12 @@ nvenc::abi::Status TELA_NVENC_API mock_init_encoder(void*, nvenc::abi::Initializ
 nvenc::abi::Status TELA_NVENC_API mock_create_bs(void*, nvenc::abi::CreateBitstreamBuffer* params) {
   auto* st = active_mock();
   if (!st || !params) return nvenc::abi::k_err_invalid_ptr;
+  if (st->create_bs_status != nvenc::abi::k_success) {
+    ++st->create_bs_calls;
+    if (st->create_bs_fail_at == 0 || st->create_bs_calls == st->create_bs_fail_at) {
+      return st->create_bs_status;
+    }
+  }
   st->active_bitstreams.fetch_add(1, std::memory_order_acq_rel);
   params->bitstream_buffer = new int(2);
   return nvenc::abi::k_success;
@@ -145,6 +186,7 @@ nvenc::abi::Status TELA_NVENC_API mock_destroy_bs(void*, void* bs) {
 nvenc::abi::Status TELA_NVENC_API mock_register_res(void*, nvenc::abi::RegisterResource* params) {
   auto* st = active_mock();
   if (!st || !params) return nvenc::abi::k_err_invalid_ptr;
+  if (st->register_status != nvenc::abi::k_success) return st->register_status;
   st->active_registered.fetch_add(1, std::memory_order_acq_rel);
   params->registered_resource = new int(3);
   return nvenc::abi::k_success;
@@ -161,6 +203,12 @@ nvenc::abi::Status TELA_NVENC_API mock_unregister_res(void*, void* reg) {
 nvenc::abi::Status TELA_NVENC_API mock_map_res(void*, nvenc::abi::MapInputResource* params) {
   auto* st = active_mock();
   if (!st || !params) return nvenc::abi::k_err_invalid_ptr;
+  if (st->map_status != nvenc::abi::k_success) {
+    ++st->map_calls;
+    if (st->map_fail_at == 0 || st->map_calls == st->map_fail_at) {
+      return st->map_status;
+    }
+  }
   st->active_mapped.fetch_add(1, std::memory_order_acq_rel);
   params->mapped_resource = params->registered_resource;
   params->mapped_buffer_fmt = nvenc::abi::k_buffer_format_nv12;
@@ -174,14 +222,34 @@ nvenc::abi::Status TELA_NVENC_API mock_unmap_res(void*, void*) {
   return nvenc::abi::k_success;
 }
 
-nvenc::abi::Status TELA_NVENC_API mock_encode_pic(void*, nvenc::abi::PicParams*) { return nvenc::abi::k_success; }
+nvenc::abi::Status TELA_NVENC_API mock_encode_pic(void*, nvenc::abi::PicParams* pic) {
+  auto* st = active_mock();
+  if (st && st->encode_status != nvenc::abi::k_success && pic && (pic->encode_pic_flags & nvenc::abi::k_pic_flag_eos) == 0u) {
+    ++st->encode_calls;
+    if (st->encode_fail_at == 0 || st->encode_calls == st->encode_fail_at) {
+      return st->encode_status;
+    }
+  }
+  return nvenc::abi::k_success;
+}
 
 nvenc::abi::Status TELA_NVENC_API mock_lock_bs(void*, nvenc::abi::LockBitstream* lock) {
   auto* st = active_mock();
   if (!st || !lock) return nvenc::abi::k_err_invalid_ptr;
+  if (st->lock_status != nvenc::abi::k_success) {
+    ++st->lock_calls;
+    if (st->lock_fail_at == 0 || st->lock_calls == st->lock_fail_at) {
+      return st->lock_status;
+    }
+  }
   st->active_locked.fetch_add(1, std::memory_order_acq_rel);
-  lock->bitstream_buffer_ptr = st->fake_annexb.data();
-  lock->bitstream_size_in_bytes = static_cast<std::uint32_t>(st->fake_annexb.size());
+  if (st->use_large_annexb && !st->large_annexb.empty()) {
+    lock->bitstream_buffer_ptr = st->large_annexb.data();
+    lock->bitstream_size_in_bytes = static_cast<std::uint32_t>(st->large_annexb.size());
+  } else {
+    lock->bitstream_buffer_ptr = st->fake_annexb.data();
+    lock->bitstream_size_in_bytes = static_cast<std::uint32_t>(st->fake_annexb.size());
+  }
   lock->output_time_stamp = 0;
   lock->picture_type = nvenc::abi::k_pic_type_idr;
   return nvenc::abi::k_success;
@@ -290,6 +358,30 @@ void assert_zero_leaks(const MockDriverState& st, const char* label) {
   check::require(st.active_mapped.load() == 0, std::string(label) + ": leaked mapped input");
   check::require(st.active_locked.load() == 0, std::string(label) + ": leaked locked bitstream");
   check::require(st.active_ctxs.load() == 0, std::string(label) + ": leaked primary CUcontext");
+}
+
+void assert_no_tmp_files(const fs::path& dir, const char* label) {
+  std::error_code ec;
+  for (const auto& entry : fs::directory_iterator(dir, ec)) {
+    const std::string name = parse::utf8_from_path(entry.path().filename());
+    check::require(name.find(".tela.tmp.") == std::string::npos,
+                   std::string(label) + ": leftover temp file " + name);
+  }
+}
+
+std::string read_file_bytes(const fs::path& p) {
+  std::ifstream in(p, std::ios::binary);
+  return std::string((std::istreambuf_iterator<char>(in)), {});
+}
+
+fs::path write_stub_script(const fs::path& path, const char* body) {
+  check::write_text(path, body);
+  if constexpr (!os::k_is_windows) {
+    std::error_code ec;
+    fs::permissions(path, fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec,
+                    fs::perm_options::replace, ec);
+  }
+  return path;
 }
 
 void test_fault_injection_and_fallback_contracts(const fs::path& dir) {
@@ -451,6 +543,297 @@ void test_fault_injection_and_fallback_contracts(const fs::path& dir) {
   active_mock() = nullptr;
 }
 
+void test_unhappy_paths_and_raii_unwind(const fs::path& dir) {
+  const fs::path sub = dir / "unhappy";
+  fs::create_directories(sub);
+
+  MockDriverState mock;
+  mock.large_annexb.resize(512u * 1024u, 0xABu);
+  active_mock() = &mock;
+  const nvenc::Api api = make_mock_api();
+
+  const fs::path stub_ok = write_stub_script(
+      sub / "stub_ok.sh",
+      "#!/bin/sh\n"
+      "for a in \"$@\"; do\n"
+      "  if [ \"$a\" = \"-encoders\" ]; then printf ' V....D libx264\\n'; exit 0; fi\n"
+      "done\n"
+      "cat > /dev/null\n"
+      "last=\"\"\n"
+      "for a in \"$@\"; do last=\"$a\"; done\n"
+      "if [ -n \"$last\" ] && [ \"$last\" != \"-\" ]; then : > \"$last\"; fi\n"
+      "exit 0\n");
+  const fs::path stub_fail_mid = write_stub_script(
+      sub / "stub_fail_mid.sh",
+      "#!/bin/sh\n"
+      "for a in \"$@\"; do\n"
+      "  if [ \"$a\" = \"-encoders\" ]; then printf ' V....D libx264\\n'; exit 0; fi\n"
+      "done\n"
+      "dd bs=32 count=1 >/dev/null 2>&1\n"
+      "exit 1\n");
+  const fs::path stub_fail_imm = write_stub_script(
+      sub / "stub_fail_imm.sh",
+      "#!/bin/sh\n"
+      "for a in \"$@\"; do\n"
+      "  if [ \"$a\" = \"-encoders\" ]; then printf ' V....D libx264\\n'; exit 0; fi\n"
+      "done\n"
+      "exit 1\n");
+
+  const std::string sentinel = "PRIOR-VALID-MP4-BYTES";
+  const engine::GpuFrameView good_view{0x3000u, 128, 96, 128 * 3, 0, nullptr};
+
+  {
+    check::EnvGuard ff_guard("TELA_FFMPEG", parse::utf8_from_path(stub_ok));
+
+    // 1a. Mid-open failures: nvEncInitializeEncoder, partial nvEncCreateBitstreamBuffer, nvEncRegisterResource.
+    struct OpenFault {
+      const char* name;
+      void (*arm)(MockDriverState&);
+    };
+    const OpenFault open_faults[] = {
+        {"init_fail", [](MockDriverState& s) { s.init_status = nvenc::abi::k_err_invalid_param; }},
+        {"create_bs_slot2_fail",
+         [](MockDriverState& s) {
+           s.create_bs_status = nvenc::abi::k_err_out_of_memory;
+           s.create_bs_fail_at = 2;
+         }},
+        {"register_res_fail", [](MockDriverState& s) { s.register_status = nvenc::abi::k_err_invalid_param; }},
+    };
+    for (const auto& f : open_faults) {
+      mock.reset_faults();
+      f.arm(mock);
+      {
+        perf::RunScope perf_scope;
+        engine::VideoWriterOptions opts{};
+        opts.encode = {16, "yuv420p", "h264_nvenc", "p4"};
+        auto sink = nvenc::make_video_sink(sub / (std::string(f.name) + "_strict.mp4"), opts, 0, &api);
+        const std::string err = check::error_of([&] { sink->open(128, 96, 2, 24.0); });
+        check::require(!err.empty(), std::string(f.name) + ": explicit h264_nvenc must throw");
+      }
+      assert_zero_leaks(mock, f.name);
+
+      mock.reset_faults();
+      f.arm(mock);
+      {
+        perf::RunScope perf_scope;
+        perf::StrictFastpathScope non_strict(false, true);
+        engine::VideoWriterOptions opts{};
+        opts.encode = {16, "yuv420p", "auto", "p4"};
+        auto sink = nvenc::make_video_sink(sub / (std::string(f.name) + "_auto.mp4"), opts, 0, &api);
+        sink->open(128, 96, 2, 24.0);
+        check::require(!sink->supports_gpu_frame(), std::string(f.name) + ": auto must fall back");
+        check::require(perf::state().snapshot().note_count("nvenc_fallback") == 1,
+                       std::string(f.name) + ": auto fallback must emit 1 note");
+      }
+      assert_zero_leaks(mock, f.name);
+      assert_no_tmp_files(sub, f.name);
+    }
+
+    // 1b. Mid-frame failures on frame 2: map, encode, lock -> MapGuard/LockGuard unwind + target preserved.
+    struct FrameFault {
+      const char* name;
+      void (*arm)(MockDriverState&);
+    };
+    const FrameFault frame_faults[] = {
+        {"map_frame2_fail",
+         [](MockDriverState& s) {
+           s.map_status = nvenc::abi::k_err_invalid_param;
+           s.map_fail_at = 2;
+         }},
+        {"encode_frame2_fail",
+         [](MockDriverState& s) {
+           s.encode_status = nvenc::abi::k_err_generic;
+           s.encode_fail_at = 2;
+         }},
+        {"lock_frame2_fail",
+         [](MockDriverState& s) {
+           s.lock_status = nvenc::abi::k_err_generic;
+           s.lock_fail_at = 2;
+         }},
+    };
+    for (const auto& f : frame_faults) {
+      mock.reset_faults();
+      f.arm(mock);
+      const fs::path out = sub / (std::string(f.name) + ".mp4");
+      check::write_text(out, sentinel);
+      {
+        engine::VideoWriterOptions opts{};
+        opts.encode = {16, "yuv420p", "auto", "p4"};
+        auto sink = nvenc::make_video_sink(out, opts, 0, &api);
+        sink->open(128, 96, 3, 24.0);
+        check::require(sink->supports_gpu_frame(), std::string(f.name) + ": must open native NVENC");
+        sink->write_frame_gpu(good_view);
+        const std::string err = check::error_of([&] { sink->write_frame_gpu(good_view); });
+        check::require(!err.empty(), std::string(f.name) + ": frame 2 must throw");
+      }
+      assert_zero_leaks(mock, f.name);
+      assert_no_tmp_files(sub, f.name);
+      check::require(read_file_bytes(out) == sentinel, std::string(f.name) + ": prior output must stay intact");
+    }
+
+    // 2. Mid-stream cancel flip (false -> true after frame 1).
+    {
+      mock.reset_faults();
+      perf::RunScope perf_scope;
+      const fs::path out = sub / "mid_cancel.mp4";
+      check::write_text(out, sentinel);
+      std::atomic<bool> cancel{false};
+      {
+        engine::VideoWriterOptions opts{};
+        opts.encode = {16, "yuv420p", "auto", "p4"};
+        opts.cancel = &cancel;
+        auto sink = nvenc::make_video_sink(out, opts, 0, &api);
+        sink->open(128, 96, 3, 24.0);
+        check::require(sink->supports_gpu_frame(), "mid_cancel: must open native NVENC");
+        sink->write_frame_gpu(good_view);
+        cancel.store(true, std::memory_order_release);
+        const std::string err = check::error_of([&] { sink->write_frame_gpu(good_view); });
+        check::require(err.find("cancelled") != std::string::npos, "mid_cancel: expected cancelled, got: " + err);
+      }
+      check::require(perf::state().snapshot().note_count("nvenc_fallback") == 0,
+                     "mid_cancel: must emit 0 nvenc_fallback notes");
+      assert_zero_leaks(mock, "mid_cancel");
+      assert_no_tmp_files(sub, "mid_cancel");
+      check::require(read_file_bytes(out) == sentinel, "mid_cancel: prior output must stay intact");
+    }
+
+    // 4. Invalid GpuFrameView & lifecycle misuse.
+    {
+      mock.reset_faults();
+      for (const char* codec : {"auto", "h264_nvenc"}) {
+        engine::VideoWriterOptions opts{};
+        opts.encode = {16, "yuv420p", codec, "p4"};
+        auto sink = nvenc::make_video_sink(sub / (std::string("odd_") + codec + ".mp4"), opts, 0, &api);
+        const std::string err = check::error_of([&] { sink->open(129, 97, 2, 24.0); });
+        check::require(!err.empty(), std::string("odd_dims_") + codec + ": must reject odd dimensions");
+      }
+      assert_zero_leaks(mock, "odd_dims");
+
+      {
+        engine::VideoWriterOptions opts{};
+        opts.encode = {16, "yuv420p", "auto", "p4"};
+        auto sink = nvenc::make_video_sink(sub / "lifecycle_pre_open.mp4", opts, 0, &api);
+        check::require(!check::error_of([&] { sink->write_frame_gpu(good_view); }).empty(),
+                       "write_frame_gpu before open must throw");
+        check::require(!check::error_of([&] { sink->finish(); }).empty(), "finish before open must throw");
+      }
+      assert_zero_leaks(mock, "pre_open");
+
+      {
+        engine::VideoWriterOptions opts{};
+        opts.encode = {16, "yuv420p", "auto", "p4"};
+        auto sink = nvenc::make_video_sink(sub / "bad_views.mp4", opts, 0, &api);
+        sink->open(128, 96, 2, 24.0);
+        check::require(!check::error_of([&] { sink->write_frame_gpu({0, 128, 96, 128 * 3, 0, nullptr}); }).empty(),
+                       "device_ptr==0 must throw");
+        check::require(!check::error_of([&] { sink->write_frame_gpu({0x3000u, 128, 96, 128 * 3, 1, nullptr}); }).empty(),
+                       "device mismatch must throw");
+        check::require(!check::error_of([&] { sink->write_frame_gpu({0x3000u, 64, 96, 128 * 3, 0, nullptr}); }).empty(),
+                       "width mismatch must throw");
+        check::require(!check::error_of([&] { sink->write_frame_gpu({0x3000u, 128, 48, 128 * 3, 0, nullptr}); }).empty(),
+                       "height mismatch must throw");
+        check::require(
+            !check::error_of([&] { sink->write_frame_gpu({0x3000u, 128, 96, 128 * 3 - 1, 0, nullptr}); }).empty(),
+            "pitch_bytes < width * 3 must throw");
+        sink->write_frame_gpu(good_view);
+        sink->finish();
+        check::require(!check::error_of([&] { sink->write_frame_gpu(good_view); }).empty(),
+                       "write_frame_gpu after finish must throw");
+      }
+      assert_zero_leaks(mock, "bad_views");
+      assert_no_tmp_files(sub, "bad_views");
+
+      {
+        const fs::path out = sub / "zero_frames.mp4";
+        check::write_text(out, sentinel);
+        engine::VideoWriterOptions opts{};
+        opts.encode = {16, "yuv420p", "auto", "p4"};
+        auto sink = nvenc::make_video_sink(out, opts, 0, &api);
+        sink->open(128, 96, 0, 24.0);
+        const std::string err = check::error_of([&] { sink->finish(); });
+        check::require(!err.empty(), "open -> finish with 0 frames must throw");
+        check::require(read_file_bytes(out) == sentinel, "zero_frames: prior output must stay intact");
+      }
+      assert_zero_leaks(mock, "zero_frames");
+      assert_no_tmp_files(sub, "zero_frames");
+    }
+
+    // 5. CPU write_frame(rgb) on a native NVENC sink (happy path + PNG + null + lifecycle + mid-stream cancel).
+    {
+      mock.reset_faults();
+      std::vector<std::uint8_t> rgb(128u * 96u * 3u, 0x55u);
+      const fs::path png_out = sub / "host_last.png";
+      {
+        engine::VideoWriterOptions opts{};
+        opts.encode = {16, "yuv420p", "auto", "p4"};
+        opts.save_last_frame_png = png_out;
+        auto sink = nvenc::make_video_sink(sub / "host_write_native.mp4", opts, 0, &api);
+        check::require(!check::error_of([&] { sink->write_frame(rgb.data()); }).empty(),
+                       "write_frame before open must throw");
+        sink->open(128, 96, 2, 24.0);
+        check::require(sink->supports_gpu_frame(), "host_write_native: must open native NVENC");
+        check::require(!check::error_of([&] { sink->write_frame(nullptr); }).empty(),
+                       "write_frame(nullptr) must throw");
+        sink->write_frame(rgb.data());
+        sink->write_frame(rgb.data());
+        sink->finish();
+        check::require(!check::error_of([&] { sink->write_frame(rgb.data()); }).empty(),
+                       "write_frame after finish must throw");
+      }
+      check::require(fs::exists(png_out) && fs::file_size(png_out) > 0,
+                     "host_write_native: save_last_frame_png must be written");
+      assert_zero_leaks(mock, "host_write_native");
+      assert_no_tmp_files(sub, "host_write_native");
+
+      {
+        const fs::path out = sub / "host_write_cancel.mp4";
+        check::write_text(out, sentinel);
+        std::atomic<bool> cancel{false};
+        engine::VideoWriterOptions opts{};
+        opts.encode = {16, "yuv420p", "auto", "p4"};
+        opts.cancel = &cancel;
+        auto sink = nvenc::make_video_sink(out, opts, 0, &api);
+        sink->open(128, 96, 2, 24.0);
+        sink->write_frame(rgb.data());
+        cancel.store(true, std::memory_order_release);
+        const std::string err = check::error_of([&] { sink->write_frame(rgb.data()); });
+        check::require(err.find("cancelled") != std::string::npos, "host_write_cancel: expected cancelled");
+        check::require(read_file_bytes(out) == sentinel, "host_write_cancel: prior output must stay intact");
+      }
+      assert_zero_leaks(mock, "host_write_cancel");
+      assert_no_tmp_files(sub, "host_write_cancel");
+    }
+  }
+
+  // 3. Broken/exiting ffmpeg muxer pipe mid-stream (both short-read exit and immediate EPIPE on large packet).
+  for (bool immediate_epipe : {false, true}) {
+    mock.reset_faults();
+    mock.use_large_annexb = immediate_epipe;
+    const char* label = immediate_epipe ? "ffmpeg_pipe_epipe" : "ffmpeg_pipe_mid_exit";
+    check::EnvGuard ff_guard("TELA_FFMPEG",
+                             parse::utf8_from_path(immediate_epipe ? stub_fail_imm : stub_fail_mid));
+    const fs::path out = sub / (std::string(label) + ".mp4");
+    check::write_text(out, sentinel);
+    {
+      engine::VideoWriterOptions opts{};
+      opts.encode = {16, "yuv420p", "auto", "p4"};
+      auto sink = nvenc::make_video_sink(out, opts, 0, &api);
+      sink->open(128, 96, 4, 24.0);
+      check::require(sink->supports_gpu_frame(), std::string(label) + ": must open native NVENC");
+      const std::string err = check::error_of([&] {
+        for (int f = 0; f < 4; ++f) sink->write_frame_gpu(good_view);
+        sink->finish();
+      });
+      check::require(!err.empty(), std::string(label) + ": broken ffmpeg muxer must throw");
+    }
+    assert_zero_leaks(mock, label);
+    assert_no_tmp_files(sub, label);
+    check::require(read_file_bytes(out) == sentinel, std::string(label) + ": prior output must stay intact");
+  }
+
+  active_mock() = nullptr;
+}
+
 void test_16_thread_session_cap_barrier() {
   MockDriverState mock;
   mock.enforce_session_cap = true;
@@ -534,6 +917,7 @@ int main() {
     check::ScratchDir scratch("nvenc_cpu");
     test_dispatch_router_exhaustive();
     test_fault_injection_and_fallback_contracts(scratch.dir);
+    test_unhappy_paths_and_raii_unwind(scratch.dir);
     test_16_thread_session_cap_barrier();
   });
 }
