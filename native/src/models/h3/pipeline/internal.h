@@ -122,6 +122,7 @@ struct DitReloadSpec {
   std::size_t cn_bytes = 0;
   bool has_audio = true;
   model::StepHead head{};
+  std::optional<model::StepHead> stage2_head;
 };
 
 void reset_graph_cache(model::Model& model, cudaStream_t stream = nullptr, bool trim = true) noexcept;
@@ -175,7 +176,7 @@ enum class WeightAction : std::uint8_t { keep, rebranch, reload_same_device, rel
 enum class CodecAction : std::uint8_t { keep, reconfigure_retention, reset };
 
 struct ConfigurePlan {
-  bool first_configure = false, had_prev_branches = false;
+  bool first_configure = false;
   WeightAction weights = WeightAction::keep;
   CodecAction codecs = CodecAction::keep;
   bool reopen_plan = false, reload_ref_lora = false, reset_cache = false, defer_dit_load = false;
@@ -190,6 +191,7 @@ struct ConfigureSnapshot {
   model::HeadKind head_kind = model::HeadKind::plain;
   gpu::Precision precision{};
   const model::Options* options = nullptr;
+  const std::vector<lora::File>* active_branches = nullptr;
 };
 
 ConfigurePlan plan_configure(const ConfigureSnapshot& cur, const model::Options& next,
@@ -220,7 +222,8 @@ WindowPlanChoice plan_windows_for_attention(
 WindowPlanChoice plan_h3_windows(const model::Options& opts, const model::Model& model, const engine::Geometry& g,
                                  const engine::PackSettings& pack, std::span<const engine::RefModBlock> refmods,
                                  const plan::Settings& attn, int steps, float cfg_scale, bool has_dwd,
-                                 bool has_early_stop = false);
+                                 bool has_early_stop = false,
+                                 const std::vector<lora::File>* loras_override = nullptr);
 void commit_window_plan(RenderState& s, WindowPlanChoice choice);
 struct EncodeEvictInputs {
   bool has_resident_text = false;
@@ -241,7 +244,9 @@ engine::Prompt resolve_window_prompt(bool use_cache,
                                      const std::function<void()>* on_prompt_miss,
                                      const std::function<engine::Prompt()>& encode_fn);
 
-void resolve_inputs(const model::Options& opts, const model::Model& model, RenderState& s);
+void resolve_inputs(const model::Options& opts, const model::Model& model, RenderState& s,
+                    const DitReloadSpec* reload_spec = nullptr,
+                    const std::function<void(bool skip_stage1_dit)>& on_before_window_plan = {});
 void run_conditioning_and_pack(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                engine::Cache& cache, cudaStream_t stream, RenderState& s, engine::RenderResult& out,
                                const std::function<void()>* on_prompt_miss = nullptr);
@@ -272,11 +277,16 @@ void apply_split_audio_carry(model::LatentUpscaleMode mode, engine::AudioMode au
                              model::Request& stage2_req, engine::AudioWindow audio_window = {}) noexcept;
 void resolve_latent_upscaler_mode(model::LatentUpscalerSpec& spec, bool has_spatial_residual,
                                   bool emit_log = false);
+void check_stage2_lora_compat(const model::Options& opts, std::span<const lora::File> eff_loras,
+                              const std::filesystem::path& overlay = {});
 void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common, bool probed_lu = true);
-TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::StepHead& head);
+TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::StepHead& head,
+                                     const model::StepHead* stage2_head = nullptr);
 std::vector<engine::ProgressBand> planned_two_stage_bands(const TwoStagePlan& plan, int stage1_windows = 1);
 void apply_stage2_canvas_lock(std::span<const float> lifted, engine::Canvas& canvas);
-void check_two_stage_upfront(const model::Options& opts, const model::Model& model, RenderState& s);
+void check_two_stage_upfront(const model::Options& opts, const model::Model& model, RenderState& s,
+                             const model::StepHead* stage1_head = nullptr,
+                             const model::StepHead* stage2_head = nullptr);
 void pack_request_from_encoded(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                const engine::Encoded& encoded, bool has_guide, bool is_pcrg,
                                const engine::GazeSet* gazes, double gaze_ms, std::size_t eff_budget_bytes,
@@ -284,6 +294,7 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
                                const std::function<void()>* on_prompt_miss = nullptr);
 bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                 model::Result& stage1_res, cudaStream_t stream, RenderState& s,
-                                engine::RenderResult& out);
+                                engine::RenderResult& out,
+                                const std::function<void()>& on_before_stage2_pack = {});
 
 }

@@ -297,12 +297,18 @@ std::optional<BasisSource> resolve_branch_basis(const lora::Stack& stack, const 
   return branch;
 }
 
+std::size_t basis_head_bytes(const BasisSource& src, bool has_audio) {
+  const auto streams = basis_streams(has_audio);
+  const auto active = std::span<const basis::StreamSpec>(streams).subspan(0, has_audio ? 2 : 1);
+  return basis::factor_bytes(*src.file, active);
+}
+
 void load_basis_head(const BasisSource& src, Heap& dst_heap, bool has_audio, StepHead& head, bool in_main_heap,
                      cudaStream_t stream, PinnedUploader* uploader) {
   const auto streams = basis_streams(has_audio);
   const basis::Meta meta = validate_basis(*src.file, src.path, streams, src.strength);
   const auto active = std::span<const basis::StreamSpec>(streams).subspan(0, has_audio ? 2 : 1);
-  const std::size_t bytes = basis::factor_bytes(*src.file, active);
+  const std::size_t bytes = basis_head_bytes(src, has_audio);
   const auto factors =
       basis::load_factors(*src.file, src.path, active, src.strength, dst_heap.alloc(bytes, 256), stream, uploader);
   head.kind = HeadKind::horizon_basis;

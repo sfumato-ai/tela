@@ -80,10 +80,17 @@ tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:denoise=0.5:steps=4:sampler=euler:size=1920x1088 \
   --prompt @prompt.txt -o out_1920x1088.mp4
 
-# Same-size in-place refine (no upscaler checkpoint loaded)
+# Same-size in-place refine (no upscaler checkpoint loaded; optionally clear or swap stage-2 LoRAs)
 tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
-  --latent-upscaler none:denoise=0.3:steps=4:sampler=euler \
+  --lora draft_turbo.safetensors:1.0:branch \
+  --latent-upscaler none:denoise=0.3:steps=4:sampler=euler:lora=none \
   --prompt @prompt.txt -o out_refined.mp4
+
+# Two-stage draft LoRA -> TaoMate-RefVSR 2K refine LoRA hot-swap (zero base DiT reload)
+tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --lora anyflow2_h3_ref2va_33b_4step_bf16.safetensors:1.0:branch \
+  --latent-upscaler taomate_refvsr_upsampler.safetensors:denoise=0.5:x2:lora=TaoMate-RefVSR-1550-raw-PCA-r16.safetensors@1.0 \
+  --prompt @prompt.txt -o out_2k.mp4
 
 # Upscale-only: lift the latents, no second denoise pass
 tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
@@ -93,8 +100,10 @@ tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
 
 Modifiers are shared with `docs/cli.md` (`--latent-upscaler`): `:<S1>+<S2>`, `:split=<sigma>`,
 `:denoise=<d>`, `:steps=<n>` (`1|2` for TaoMate-RefVSR, or resampled refine steps with `:denoise=<d>`),
-`:sampler=<name>` (stage-2 solver override), `:size=<WxH>`, `:x<scale>`, `none:denoise=<d>` (same-size in-place refine),
-`off|none`. `--steps` must equal `S1+S2` (or match the `--knots` count), and `:size` needs both edges on multiples of 32.
+`:sampler=<name>` (stage-2 solver override), `:spark-warmup=<0..1>`, `:lora=<name|path|none>[@<strength>]`
+(repeatable stage-2 `:branch` LoRA hot-swap; `:lora=none` clears stage-1 LoRAs for a base pass; stage-1 `--lora`
+entries must use `:branch`, and `:lora=` is rejected in `upscale_only` mode or with `--dwd-adapter`), `:size=<WxH>`,
+`:x<scale>`, `none:denoise=<d>` (same-size in-place refine), `off|none`. `--steps` must equal `S1+S2` (or match the `--knots` count), and `:size` needs both edges on multiples of 32.
 
 ### TaoMate-RefVSR 2K upscaling
 

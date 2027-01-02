@@ -689,7 +689,7 @@ WindowPlanChoice plan_windows_for_attention(
 WindowPlanChoice plan_h3_windows(const model::Options& opts, const model::Model& model, const engine::Geometry& g,
                                  const engine::PackSettings& pack, std::span<const engine::RefModBlock> refmods,
                                  const plan::Settings& attn, int steps, float cfg_scale, bool has_dwd,
-                                 bool has_early_stop) {
+                                 bool has_early_stop, const std::vector<lora::File>* loras_override) {
   std::size_t deferred_dit_bytes = 0;
   if (model.heap.used() == 0) {
     constexpr std::size_t k_inner = std::size_t(model::heads) * model::head_dim;
@@ -715,6 +715,7 @@ WindowPlanChoice plan_h3_windows(const model::Options& opts, const model::Model&
                                            [](const engine::GuideClipSpec& gc) { return gc.mode == engine::AnchorMode::cond; });
   const bool has_mask_guides = std::any_of(opts.guide_clips.begin(), opts.guide_clips.end(),
                                            [](const engine::GuideClipSpec& gc) { return gc.mode == engine::AnchorMode::mask; });
+  const std::vector<lora::File>& check_loras = loras_override ? *loras_override : opts.loras;
   const model::StepCacheCheck cache_check{
       .steps = steps,
       .sampler = pack.sampler,
@@ -725,7 +726,7 @@ WindowPlanChoice plan_h3_windows(const model::Options& opts, const model::Model&
       .has_slg = pack.guidance.has_slg(),
       .has_keyframe_until = pack.keyframe_until > 0.f && (g.has_keyframes() || has_cond_guides),
       .has_heterogeneous_mask = pack.has_audio_window() || has_mask_guides || !opts.mask.empty(),
-      .has_sigma_lora = std::any_of(opts.loras.begin(), opts.loras.end(), [](const lora::File& f) {
+      .has_sigma_lora = std::any_of(check_loras.begin(), check_loras.end(), [](const lora::File& f) {
         return f.apply == lora::Apply::branch && f.strength != 0.f && f.sigma.active();
       }),
   };
@@ -751,7 +752,9 @@ void commit_window_plan(RenderState& s, WindowPlanChoice choice) {
   }
 }
 
-void resolve_inputs(const model::Options& opts, const model::Model& model, RenderState& s) {
+void resolve_inputs(const model::Options& opts, const model::Model& model, RenderState& s,
+                    const DitReloadSpec* reload_spec,
+                    const std::function<void(bool skip_stage1_dit)>& on_before_window_plan) {
   if (!opts.first_frame.empty()) {
     engine::check_file(opts.first_frame, "first_frame");
     s.first_frame_pic = engine::read_picture(opts.first_frame);
@@ -883,7 +886,11 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
       if (av_latent::is_path(gc.path)) probe_latent_guide_clip(gc, s.geometry, eff_audio);
     }
   }
-  if (opts.latent_upscaler.active()) check_two_stage_upfront(opts, model, s);
+  if (opts.latent_upscaler.active()) {
+    check_two_stage_upfront(opts, model, s, reload_spec ? &reload_spec->head : nullptr,
+                            (reload_spec && reload_spec->stage2_head) ? &*reload_spec->stage2_head : nullptr);
+  }
+  if (on_before_window_plan) on_before_window_plan(s.two_stage.skip_stage1_dit);
   const int steps = std::max(1, int(s.eff_pack.knots.size()) - 1);
   const int stop_step = s.two_stage.active ? s.two_stage.stage1_stop_after_step : opts.stop_after_step;
   if (stop_step > 0 && stop_step >= steps)

@@ -99,8 +99,24 @@ std::vector<lora::File> loras_with(std::span<const lora::File> all, lora::Apply 
   return files;
 }
 
-bool same_loras(const std::vector<lora::File>& a, const std::vector<lora::File>& b) {
-  return a == b;
+bool same_loras(std::span<const lora::File> a, std::span<const lora::File> b) {
+  if (a.size() != b.size()) return false;
+  for (std::size_t i = 0; i < a.size(); ++i) {
+    if (!models::h3::same_file_path(a[i].path, b[i].path) || a[i].strength != b[i].strength ||
+        a[i].apply != b[i].apply || a[i].sigma != b[i].sigma || a[i].blocks != b[i].blocks)
+      return false;
+  }
+  return true;
+}
+
+std::string format_stage2_loras(std::span<const lora::File> loras) {
+  if (loras.empty()) return "none";
+  std::string out;
+  for (std::size_t i = 0; i < loras.size(); ++i) {
+    if (i > 0) out += ",";
+    out += std::format("{}@{:g}", parse::utf8_from_path(loras[i].path.filename()), loras[i].strength);
+  }
+  return out;
 }
 
 bool same_codecs(const model::Options& a, const model::Options& b) {
@@ -201,6 +217,14 @@ void check_files(const model::Options& opts, bool check_render_inputs = false) {
     engine::check_file(opts.latent_upscaler.checkpoint, "latent_upscaler");
     model::LatentUpscaler::probe(opts.latent_upscaler.checkpoint);
   }
+  for (const lora::File& f : opts.latent_upscaler.stage2_loras) {
+    engine::check_file(f.path, "stage-2 LoRA");
+    if (model::has_dit_overlay_tensors(f.path))
+      throw engine::ValidationError(
+          "latent-upscaler: stage-2 LoRA '" + parse::utf8_from_path(f.path.filename()) +
+              "' contains DiT adapter weight overrides and cannot be swapped via :branch",
+          "latent-upscaler");
+  }
   if ((opts.preview_vae.mode == engine::PreviewVaeMode::required ||
        opts.preview_vae.mode == engine::PreviewVaeMode::explicit_path) &&
       !opts.preview_vae.path.empty()) {
@@ -289,6 +313,14 @@ model::Options resolve_options(model::Options options, bool query_gpu = true, bo
     models::h3::resolve_latent_upscaler_mode(options.latent_upscaler, lu_cfg.has_spatial_residual, emit_log);
   }
   engine::resolve_loras(options, roots, query_gpu, emit_log);
+  if (options.latent_upscaler.has_stage2_loras) {
+    for (lora::File& f : options.latent_upscaler.stage2_loras) {
+      f.path = parse::resolve_model(f.path, "loras", roots, "stage2_lora", true, emit_log);
+      f.apply = lora::Apply::branch;
+    }
+    std::size_t no_preset = 0;
+    engine::dedupe_loras(options.latent_upscaler.stage2_loras, no_preset, emit_log);
+  }
   if (options.auto_preset_lora_count > 0 && options.auto_preset_lora_count <= options.loras.size()) {
     bool user_has_basis = false;
     for (std::size_t i = options.auto_preset_lora_count; i < options.loras.size(); ++i)
@@ -446,6 +478,22 @@ void probe_deferred_head(const Safetensors& ckpt, const fs::path& ckpt_path, con
     head.default_final_step_scale = meta.final_step_scale;
     head.default_steps = meta.default_steps;
   }
+}
+
+std::optional<model::StepHead> probe_validated_stage2_head(const Safetensors& ckpt_probe, const model::Options& opts) {
+  if (!opts.latent_upscaler.active() || !opts.latent_upscaler.has_stage2_loras) return std::nullopt;
+  std::optional<lora::Stack> s2_stack;
+  if (!opts.latent_upscaler.stage2_loras.empty()) {
+    model::validate_head_compat(ckpt_probe, opts.checkpoint, opts.latent_upscaler.stage2_loras, {}, {});
+    s2_stack.emplace(
+        lora::open(opts.latent_upscaler.stage2_loras, model::linears_for(ckpt_probe).all, model::lora_policy()));
+    if (model::is_unpruned_adaln_checkpoint(ckpt_probe)) model::reject_adaln_loras(*s2_stack, opts.checkpoint);
+  }
+  const lora::Stack empty_stack;
+  bool has_audio = true;
+  model::StepHead s2_head;
+  probe_deferred_head(ckpt_probe, opts.checkpoint, s2_stack ? *s2_stack : empty_stack, has_audio, s2_head);
+  return s2_head;
 }
 
 void log_head_config(const ConfigurePlan& plan, const model::Options& opts, const model::Weights& weights) {
@@ -666,6 +714,8 @@ class H3Pipeline final : public engine::Pipeline {
     }
     const Safetensors ckpt_probe(next.checkpoint);
     model::validate_head_compat(ckpt_probe, next.checkpoint, next_eff, next.dwd_adapter, next_overlay);
+    models::h3::check_stage2_lora_compat(next, next_eff, next_overlay);
+    const std::optional<model::StepHead> stage2_head = probe_validated_stage2_head(ckpt_probe, next);
     check_controlnet_ckpt_compat(ckpt_probe, next.checkpoint, next.controlnet);
 
     const ConfigurePlan plan = plan_configure(next, profile.precision, cur_eff, next_eff);
@@ -690,8 +740,9 @@ class H3Pipeline final : public engine::Pipeline {
         release_resources(stream);
         model_.profile = prev_profile, model_.vram_budget = prev_vram_budget;
       } else if (rebranch_started) {
+        if (stream) gpu::drain_teardown(stream);
         model::clear_branches(model_, true);
-        if (plan.had_prev_branches) is_ready_ = false;
+        active_branch_loras_.clear();
       }
     }};
 
@@ -714,7 +765,8 @@ class H3Pipeline final : public engine::Pipeline {
       warn("", msg);
     stage.next_reload_spec = {
         .overlay = next_overlay, .eff_loras = next_eff, .cn_bytes = cn_bytes,
-        .has_audio = model_.weights.has_audio, .head = model_.weights.head};
+        .has_audio = model_.weights.has_audio, .head = model_.weights.head,
+        .stage2_head = stage2_head};
     if (plan.reset_cache) stage.next_cache.emplace(identity_of(stage.next_options));
     stage_codecs(plan, stage, stream);
 
@@ -770,6 +822,8 @@ class H3Pipeline final : public engine::Pipeline {
       if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire)) preview_fetch_.reset();
     }};
 
+    const std::vector<lora::File> stage1_branches = loras_with(dit_reload_spec_.eff_loras, lora::Apply::branch);
+
     {
       perf::Range nvtx_encode("encode");
       if (s.eff.request) {
@@ -778,7 +832,11 @@ class H3Pipeline final : public engine::Pipeline {
         model::coarse::check_request(s.request);
         s.name = parse::utf8_from_path(parse::path_from_utf8(s.eff.request).parent_path().filename());
       } else {
-        models::h3::resolve_inputs(options_, model_, s);
+        const auto on_before_window_plan = [&](bool skip_stage1_dit) {
+          if (!dit_load_pending_ && !skip_stage1_dit)
+            sync_branch_loras(stage1_branches, stream, nullptr, "stage1_lora");
+        };
+        models::h3::resolve_inputs(options_, model_, s, &dit_reload_spec_, on_before_window_plan);
         if (!options_.skips_decode() && !s.eff_pack.is_lock_video && s.geometry.frames > 0 && s.geometry.height > 0 &&
             s.geometry.width > 0) {
           gpu::require_host_memory(decode_host_need_bytes(s.geometry.frames, s.geometry.video_t, s.geometry.height,
@@ -817,7 +875,7 @@ class H3Pipeline final : public engine::Pipeline {
       }
     }
 
-    ensure_dit_loaded(stream, fn, ctx);
+    ensure_dit_loaded(stream, fn, ctx, s.two_stage.skip_stage1_dit && options_.latent_upscaler.has_stage2_loras);
     if (fn) s.relay.base.resident_blocks = model_.resident_blocks;
 
     const bool skip_decode = options_.skips_decode();
@@ -843,13 +901,29 @@ class H3Pipeline final : public engine::Pipeline {
 
     model::Result dit_result;
     if (!s.two_stage.skip_stage1_dit) {
+      sync_branch_loras(stage1_branches, stream, nullptr, "stage1_lora");
       std::optional<engine::ScopedProgressBand> s1_band;
       if (has_two_passes) s1_band.emplace(progress_tracker_, two_stage_bands[0]);
       dit_result = run_dit(s, in, stream, out);
     }
     if (s.two_stage.active) {
-      const bool run_stage2 =
-          models::h3::run_latent_upscale_handoff(options_, model_, ensure_codecs(), dit_result, stream, s, out);
+      ScopeGuard cleanup_stage2_branches{[&] {
+        if (same_loras(active_branch_loras_, stage1_branches)) return;
+        if (stream) gpu::drain_teardown(stream);
+        model::clear_branches(model_, false);
+        active_branch_loras_.clear();
+      }};
+      const auto on_before_stage2_pack = [&] {
+        const std::span<const lora::File> want =
+            options_.latent_upscaler.has_stage2_loras
+                ? std::span<const lora::File>(options_.latent_upscaler.stage2_loras)
+                : std::span<const lora::File>(stage1_branches);
+        if (options_.latent_upscaler.has_stage2_loras && !same_loras(active_branch_loras_, want))
+          log("latent_upscaler", std::format("stage2 loras={}", format_stage2_loras(want)));
+        sync_branch_loras(want, stream);
+      };
+      const bool run_stage2 = models::h3::run_latent_upscale_handoff(
+          options_, model_, ensure_codecs(), dit_result, stream, s, out, on_before_stage2_pack);
       s.two_stage.active = false;
       prep_guard = start_decode_prefetch();
       if (run_stage2) {
@@ -946,7 +1020,8 @@ class H3Pipeline final : public engine::Pipeline {
          .has_audio = model_.weights.has_audio,
          .head_kind = model_.weights.head.kind,
          .precision = model_.profile.precision,
-         .options = &options_},
+         .options = &options_,
+         .active_branches = &active_branch_loras_},
         next, next_precision, cur_eff, next_eff);
   }
 
@@ -960,6 +1035,7 @@ class H3Pipeline final : public engine::Pipeline {
     preview_tae_.reset();
     preview_tae_failed_ = false;
     clear_model_state(model_, true);
+    active_branch_loras_.clear();
     dit_load_pending_ = false;
     banner_pending_ = false;
     dit_reload_spec_ = {};
@@ -1043,6 +1119,7 @@ class H3Pipeline final : public engine::Pipeline {
       if (stream) gpu::sync_setup(stream);
       if (plan.codecs == CodecAction::reset) codecs_.reset();
       clear_model_state(model_, false);
+      active_branch_loras_.clear();
       is_ready_ = false;
     }
     active_device_ = stage.next_options.device;
@@ -1083,13 +1160,44 @@ class H3Pipeline final : public engine::Pipeline {
                                std::span<const lora::File> eff_loras, const model::W4A4LoadOptions& w4a4_opts,
                                std::size_t cn_bytes, bool load_controlnet, cudaStream_t stream) {
     model::load(model_, opts.checkpoint, stack, stream, w4a4_opts);
-    if (!loras_with(eff_loras, lora::Apply::branch).empty()) model::attach_branches(model_, stack, stream);
-    else model_.branch_heap.reset();
+    const std::vector<lora::File> branch_loras = loras_with(eff_loras, lora::Apply::branch);
+    if (!branch_loras.empty()) {
+      model::attach_branches(model_, stack, stream);
+      active_branch_loras_ = branch_loras;
+    } else {
+      model_.branch_heap.reset();
+      active_branch_loras_.clear();
+    }
     if (load_controlnet && !opts.controlnet.path.empty())
       model_.controlnet = load_controlnet_weights(opts, model_.profile.precision.weights, cn_bytes, stream);
   }
 
-  void ensure_dit_loaded(cudaStream_t stream, tela_progress_fn fn, void* ctx) {
+  void sync_branch_loras(std::span<const lora::File> want, cudaStream_t stream,
+                         const lora::Stack* preopened = nullptr, const char* reason = "stage2_lora") {
+    if (same_loras(active_branch_loras_, want)) return;
+    std::optional<lora::Stack> owned;
+    const lora::Stack* stack = preopened;
+    if (!want.empty() && !stack) {
+      owned.emplace(lora::open(want, model::linears_for(model_.weights).all, model::lora_policy()));
+      stack = &*owned;
+    }
+    if (stream) gpu::sync_setup(stream);
+    models::h3::reset_graph_cache(model_, stream, true);
+    model_.liteca_cache.reset();
+    model_.arena.release();
+    model::clear_branches(model_, false);
+    active_branch_loras_.clear();
+    if (!want.empty()) {
+      const std::size_t need =
+          std::max(model::estimate_branch_attach_bytes(model_.weights, *stack), std::size_t(128) << 20);
+      models::h3::ensure_vram(model_, options_.device, options_.vram_budget_bytes, stream, need,
+                              std::size_t(128) << 20, reason);
+      model::attach_branches(model_, *stack, stream);
+      active_branch_loras_.assign(want.begin(), want.end());
+    }
+  }
+
+  void ensure_dit_loaded(cudaStream_t stream, tela_progress_fn fn, void* ctx, bool skip_stage1_branches = false) {
     if (!dit_load_pending_) return;
     if (cancel_flag_ && cancel_flag_->load(std::memory_order_acquire)) throw std::runtime_error("render cancelled");
     const auto t0 = Clock::now();
@@ -1098,6 +1206,7 @@ class H3Pipeline final : public engine::Pipeline {
       if (loaded) return;
       if (stream) gpu::drain_teardown(stream);
       clear_model_state(model_, false);
+      active_branch_loras_.clear();
       dit_load_pending_ = false;
       banner_pending_ = false;
       is_ready_ = false;
@@ -1105,11 +1214,12 @@ class H3Pipeline final : public engine::Pipeline {
     if (stream) gpu::sync_setup(stream);
     model_.arena.release();
     const Safetensors ckpt_probe(options_.checkpoint);
-    const lora::Stack stack =
-        lora::open(dit_reload_spec_.eff_loras, model::linears_for(ckpt_probe).all, model::lora_policy());
+    const std::vector<lora::File> load_loras =
+        skip_stage1_branches ? loras_with(dit_reload_spec_.eff_loras, lora::Apply::fold) : dit_reload_spec_.eff_loras;
+    const lora::Stack stack = lora::open(load_loras, model::linears_for(ckpt_probe).all, model::lora_policy());
     const model::W4A4LoadOptions w4a4_opts =
         prepare_dit_load_opts(options_, model_.profile, gpu_name_, dit_reload_spec_.overlay, stream, fn, ctx);
-    load_dit_and_controlnet(options_, stack, dit_reload_spec_.eff_loras, w4a4_opts, dit_reload_spec_.cn_bytes, true, stream);
+    load_dit_and_controlnet(options_, stack, load_loras, w4a4_opts, dit_reload_spec_.cn_bytes, true, stream);
     dit_load_pending_ = false;
     loaded = true;
     const double reload_ms = since_ms(t0);
@@ -1122,6 +1232,7 @@ class H3Pipeline final : public engine::Pipeline {
 
   void evict_dit_for_reload(cudaStream_t stream, const char* reason = "dit_evict_for_reload") {
     models::h3::evict_model_for_reload(model_, dit_reload_spec_, stream, reason);
+    active_branch_loras_.clear();
     dit_load_pending_ = true;
     is_ready_ = true;
   }
@@ -1175,7 +1286,7 @@ class H3Pipeline final : public engine::Pipeline {
     if (picked(3u)) {
       if (options_.is_oneshot && phase == gpu::Phase::decode) {
         if (stream) gpu::sync_setup(stream);
-        clear_model_state(model_, false), is_ready_ = false;
+        clear_model_state(model_, false), active_branch_loras_.clear(), is_ready_ = false;
       } else {
         const std::size_t pn = vram::sat_add(need_host, mapped);
         std::vector<gpu::PhaseCost> pc{{phase, 0, {gpu::ResourceKind::ram, 0}, pn, 0}, {phase, 1, {gpu::ResourceKind::commit, 0}, pn, 0}};
@@ -1199,7 +1310,7 @@ class H3Pipeline final : public engine::Pipeline {
     if (plan.weights == WeightAction::keep) return;
     if (plan.weights == WeightAction::rebranch) {
       rebranch_started = true;
-      model::attach_branches(model_, *stage.lora_stack, stream);
+      sync_branch_loras(loras_with(next_eff, lora::Apply::branch), stream, &*stage.lora_stack, "rebranch_lora");
       return;
     }
     const model::Options& next = stage.next_options;
@@ -1399,7 +1510,7 @@ class H3Pipeline final : public engine::Pipeline {
                                      s.window_schedule.seq_steps)
             : model::render(model_, s.request, s.eff_attn, stream);
     out.sample_ms = since_ms(mark);
-    if (model_.is_oneshot && model_.heap.used() == 0) is_ready_ = false;
+    if (model_.is_oneshot && model_.heap.used() == 0) active_branch_loras_.clear(), is_ready_ = false;
     if (hessian_cap) {
       gpu::sync_download(stream);
       hessian_cap->finalize(stream);
@@ -1570,6 +1681,7 @@ class H3Pipeline final : public engine::Pipeline {
   std::string gpu_name_;
   models::h3::DitReloadSpec dit_reload_spec_;
   int active_device_ = -1;
+  std::vector<lora::File> active_branch_loras_;
   bool configured_ = false;
   bool is_ready_ = false;
   bool dit_load_pending_ = false;
@@ -1596,18 +1708,24 @@ void validate_options(const engine::Options& common) {
   const bool probed_lu = resolve_latent_upscaler_checkpoint(parsed);
   models::h3::check_latent_upscaler_guards(parsed, common, probed_lu);
   if (parsed.checkpoint.empty()) {
+    std::vector<lora::File> deduped_loras = parsed.loras;
+    std::size_t preset_count = parsed.auto_preset_lora_count;
+    engine::dedupe_loras(deduped_loras, preset_count, false);
+    models::h3::check_stage2_lora_compat(parsed, deduped_loras);
     models::h3::check_canvas_options(parsed);
     check_control_compat(parsed);
     return;
   }
   const model::Options opts = resolve_options(parsed, false, false);
   check_files(opts, true);
+  const fs::path overlay = model::resolve_adapter_overlay(opts);
+  const std::vector<lora::File> eff_loras = effective_loras(opts, model::has_dit_adapter_tensors(opts.dwd_adapter));
+  models::h3::check_stage2_lora_compat(opts, eff_loras, overlay);
   std::error_code ec;
   if (fs::file_size(opts.checkpoint, ec) >= 8 && !ec) {
     const Safetensors ckpt_probe(opts.checkpoint);
-    const std::vector<lora::File> eff_loras = effective_loras(opts, model::has_dit_adapter_tensors(opts.dwd_adapter));
-    model::validate_head_compat(ckpt_probe, opts.checkpoint, eff_loras, opts.dwd_adapter,
-                                model::resolve_adapter_overlay(opts));
+    model::validate_head_compat(ckpt_probe, opts.checkpoint, eff_loras, opts.dwd_adapter, overlay);
+    (void)probe_validated_stage2_head(ckpt_probe, opts);
     check_controlnet_ckpt_compat(ckpt_probe, opts.checkpoint, opts.controlnet);
   }
 }
@@ -1896,8 +2014,8 @@ ConfigurePlan plan_configure(const ConfigureSnapshot& cur, const model::Options&
   ConfigurePlan plan;
   plan.first_configure = !cur.configured;
   const std::vector<lora::File> cur_branches =
-      cur.configured ? loras_with(cur_eff, lora::Apply::branch) : std::vector<lora::File>{};
-  plan.had_prev_branches = !cur_branches.empty();
+      !cur.configured ? std::vector<lora::File>{}
+      : (cur.active_branches ? *cur.active_branches : loras_with(cur_eff, lora::Apply::branch));
   if (cur.configured && next.device != cur_opts.device) plan.weights = WeightAction::reload_new_device;
   else if (!cur.configured || model::needs_weight_reload(cur.is_ready, cur_opts, next, cur.precision, next_precision,
                                                          cur_eff, next_eff))

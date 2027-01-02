@@ -48,7 +48,7 @@ namespace {
 int round_to_32(double v) noexcept { return std::max(32, int(std::nearbyint(v / 32.0)) * 32); }
 
 bool has_explicit_knot_list(const model::Options& opts) noexcept {
-  return opts.has_explicit_knots && opts.pack.knots.size() >= 2;
+  return opts.has_explicit_knots && opts.steps == 0 && opts.pack.knots.size() >= 2;
 }
 
 std::vector<float> build_split_full_schedule(const model::Options& opts, const model::StepHead& head, int total) {
@@ -281,6 +281,34 @@ void resolve_latent_upscaler_mode(model::LatentUpscalerSpec& spec, bool has_spat
   }
 }
 
+void check_stage2_lora_compat(const model::Options& opts, std::span<const lora::File> eff_loras,
+                              const std::filesystem::path& overlay) {
+  const auto& lu = opts.latent_upscaler;
+  if (!lu.active() || !lu.has_stage2_loras) return;
+  if (lu.mode == model::LatentUpscaleMode::upscale_only)
+    throw engine::ValidationError(
+        "latent-upscaler: :lora= overrides the stage-2 pass only; add :<S1>+<S2> or :denoise=<d> (or use a "
+        "TaoMate-RefVSR upsampler)",
+        "latent-upscaler");
+  if (!opts.dwd_adapter.empty())
+    throw engine::ValidationError(
+        "latent-upscaler: :lora= cannot be combined with --dwd-adapter (folded adapter cannot be swapped for stage 2)",
+        "latent-upscaler");
+  if (!overlay.empty())
+    throw engine::ValidationError(
+        "latent-upscaler: :lora= cannot be combined with folded DiT adapter overlay '" +
+            parse::utf8_from_path(overlay.filename()) + "'",
+        "latent-upscaler");
+  for (const lora::File& lf : eff_loras) {
+    if (lf.apply == lora::Apply::fold && lf.strength != 0.f)
+      throw engine::ValidationError(
+          "latent-upscaler: :lora= swaps stage-2 LoRAs without reloading the base model; pass :branch on stage-1 "
+          "--lora '" +
+              parse::utf8_from_path(lf.path.filename()) + "'",
+          "latent-upscaler");
+  }
+}
+
 void check_latent_upscaler_guards(const model::Options& parsed, const engine::Options& common, bool probed_lu) {
   const auto& lu = parsed.latent_upscaler;
   if (lu.active() && common.upscaler.has_value())
@@ -366,7 +394,8 @@ void apply_stage2_canvas_lock(std::span<const float> lifted, engine::Canvas& can
   canvas.init_latent = std::move(blended);
 }
 
-TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::StepHead& head) {
+TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::StepHead& head,
+                                     const model::StepHead* stage2_head) {
   const model::LatentUpscalerSpec& spec = opts.latent_upscaler;
   TwoStagePlan p{};
   if (!spec.active()) return p;
@@ -412,25 +441,29 @@ TwoStagePlan plan_two_stage_schedule(const model::Options& opts, const model::St
                                   "latent-upscaler");
   }
 
+  const model::StepHead& s2_head = (spec.has_stage2_loras && stage2_head) ? *stage2_head : head;
+  const float s1_final = (head.kind == model::HeadKind::horizon_basis) ? head.default_final_step_scale : 0.5f;
+  const float s2_final = (s2_head.kind == model::HeadKind::horizon_basis) ? s2_head.default_final_step_scale : 0.5f;
+  const auto build_stage2_tail = [&](float start_sigma) {
+    if (s2 == 1) return std::vector<float>{start_sigma, 0.f};
+    std::vector<float> tail = model::shifted_schedule(
+        s2, opts.pack.shift_video, model::shift_sigma(start_sigma, opts.pack.shift_video, 1.0f), s2_final);
+    tail.front() = start_sigma;
+    return tail;
+  };
   p.stage1_stop_after_step = s1;
   p.split_sigma = sigma_split;
   if (spec.split_sigma > 0.f) {
     p.stage1_knots.assign(full.begin(), full.begin() + s1);
     p.stage1_knots.push_back(sigma_split);
     p.stage1_knots.push_back(0.f);
-    if (s2 == 1) {
-      p.stage2_knots = {sigma_split, 0.f};
-    } else {
-      const float final_scale =
-          (head.kind == model::HeadKind::horizon_basis) ? head.default_final_step_scale : 0.5f;
-      p.stage2_knots = model::shifted_schedule(s2, opts.pack.shift_video,
-                                               model::shift_sigma(sigma_split, opts.pack.shift_video, 1.0f),
-                                               final_scale);
-      p.stage2_knots.front() = sigma_split;
-    }
+    p.stage2_knots = build_stage2_tail(sigma_split);
   } else {
     p.stage1_knots = full;
-    p.stage2_knots.assign(full.begin() + s1, full.end());
+    if (!has_explicit_knot_list(opts) && s2 > 1 && s2_final != s1_final)
+      p.stage2_knots = build_stage2_tail(sigma_split);
+    else
+      p.stage2_knots.assign(full.begin() + s1, full.end());
   }
   p.stage1_steps = count_nfes(opts.pack.sampler, p.stage1_knots, p.stage1_stop_after_step);
   p.stage2_steps = count_nfes(spec.stage2_sampler.value_or(opts.pack.sampler), p.stage2_knots);
@@ -444,13 +477,14 @@ std::vector<engine::ProgressBand> planned_two_stage_bands(const TwoStagePlan& pl
   return engine::compute_progress_bands(std::array<double, 2>{w1, w2});
 }
 
-void check_two_stage_upfront(const model::Options& opts, const model::Model& model, RenderState& s) {
+void check_two_stage_upfront(const model::Options& opts, const model::Model& model, RenderState& s,
+                             const model::StepHead* stage1_head, const model::StepHead* stage2_head) {
   if (std::any_of(opts.guide_clips.begin(), opts.guide_clips.end(), [](const engine::GuideClipSpec& gc) {
         return gc.mode == engine::AnchorMode::mask;
       }))
     throw engine::ValidationError("--extend cannot be combined with --latent-upscaler (use --extend <clip>:soft)",
                                   "extend");
-  s.two_stage = plan_two_stage_schedule(opts, model.weights.head);
+  s.two_stage = plan_two_stage_schedule(opts, stage1_head ? *stage1_head : model.weights.head, stage2_head);
   s.two_stage.skip_stage1_dit = (opts.latent_upscaler.mode == model::LatentUpscaleMode::refvsr && s.canvas.active);
   const auto [w2, h2] = s.canvas.refvsr_framing.active
                             ? std::pair<int, int>{s.canvas.refvsr_framing.stage2_width,
@@ -496,8 +530,9 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
   const engine::Geometry g2 = engine::geometry(eff2, pack2, (drop_kf || s.keyframes.empty()) ? nullptr : &s.keyframes);
   const int steps2 = std::max(1, int(pack2.knots.size()) - 1);
   const plan::Settings attn2 = stage2_attention(opts);
-  const WindowPlanChoice wchoice2 = plan_h3_windows(opts, model, g2, pack2, s.refmod_blocks, attn2, steps2,
-                                                    eff2.cfg_scale, !opts.dwd_adapter.empty(), false);
+  const WindowPlanChoice wchoice2 = plan_h3_windows(
+      opts, model, g2, pack2, s.refmod_blocks, attn2, steps2, eff2.cfg_scale, !opts.dwd_adapter.empty(), false,
+      opts.latent_upscaler.has_stage2_loras ? &opts.latent_upscaler.stage2_loras : nullptr);
   s.two_stage.stage2_windows = wchoice2.plan.is_windowed() ? int(wchoice2.plan.windows.size()) : 1;
   engine::check_render_compat(
       g2, wchoice2.plan,
@@ -541,7 +576,8 @@ void lock_stage2_canvas(const model::Options& opts, model::Model& model, engine:
 
 bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model, engine::Codecs& codecs,
                                 model::Result& stage1_res, cudaStream_t stream, RenderState& s,
-                                engine::RenderResult& out) {
+                                engine::RenderResult& out,
+                                const std::function<void()>& on_before_stage2_pack) {
   if (!s.two_stage.active) return false;
 
   const int t = s.request.video_t;
@@ -551,17 +587,16 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
   const int w2 = s.two_stage.target_width / 16;
 
   const bool standalone_refvsr = s.two_stage.skip_stage1_dit;
+  model.liteca_cache.reset();
+  model.arena.release();
+  if (model.graph_cache) model.graph_cache->clear();
+
   std::vector<float> video_up;
   if (opts.latent_upscaler.same_size) {
-    model.liteca_cache.reset();
     video_up = std::move(stage1_res.video);
     s.upscale_ms = 0.0;
     log("latent_upscaler", std::format("mode=same_size src={}x{} t={} ms=0.0", w1 * 16, h1 * 16, t));
   } else {
-    model.liteca_cache.reset();
-    model.arena.release();
-    if (model.graph_cache) model.graph_cache->clear();
-
     const std::size_t mapped =
         model.heap.mapped() + model.branch_heap.mapped() + model::controlnet::mapped_bytes(model);
     const std::size_t avail_no_evict =
@@ -699,9 +734,12 @@ bool run_latent_upscale_handoff(const model::Options& opts, model::Model& model,
       encode_guide_clips(opts, model, codecs, s, stream, out);
   }
 
+  if (on_before_stage2_pack) on_before_stage2_pack();
   const int steps2 = std::max(1, int(s.eff_pack.knots.size()) - 1);
-  commit_window_plan(s, plan_h3_windows(opts, model, s.geometry, s.eff_pack, s.refmod_blocks, s.eff_attn, steps2,
-                                        s.eff.cfg_scale, !opts.dwd_adapter.empty(), false));
+  commit_window_plan(
+      s, plan_h3_windows(opts, model, s.geometry, s.eff_pack, s.refmod_blocks, s.eff_attn, steps2, s.eff.cfg_scale,
+                         !opts.dwd_adapter.empty(), false,
+                         opts.latent_upscaler.has_stage2_loras ? &opts.latent_upscaler.stage2_loras : nullptr));
   const std::size_t eff_budget = effective_budget_bytes(model, opts.device, opts.vram_budget_bytes);
   pack_request_from_encoded(opts, model, codecs, enc2, s.stage2_has_guide, s.stage2_is_pcrg,
                             s.stage2_gazes ? &*s.stage2_gazes : nullptr, s.stage2_gaze_ms, eff_budget, stream, s, out);

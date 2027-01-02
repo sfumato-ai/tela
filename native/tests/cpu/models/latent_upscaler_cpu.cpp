@@ -12,6 +12,7 @@
 #include "models/h3/config.h"
 #include "models/h3/dit.h"
 #include "models/h3/latent_upscaler.h"
+#include "models/h3/lora_policy.h"
 #include "models/h3/options.h"
 #include "models/h3/pack.h"
 #include "models/h3/pipeline.h"
@@ -32,6 +33,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -1681,6 +1683,399 @@ void test_issue_549_image_model_ref_two_stage_geometry() {
   check_case("up.safetensors:4+2:size=1056x1920", 1056, 1920);
 }
 
+void test_stage2_lora_override_grammar_guards_and_http() {
+  {
+    const auto s = model::parse_latent_upscaler_spec(
+        "latent-upscaler", "none:denoise=0.4:steps=3:sampler=euler:lora=refvsr.safetensors@0.85:lora=detail.safetensors");
+    require(s.same_size && s.has_stage2_loras && s.stage2_loras.size() == 2, "two stage2 branch LoRAs parsed");
+    require(s.stage2_loras[0].path == fs::path("refvsr.safetensors") &&
+                std::abs(s.stage2_loras[0].strength - 0.85f) < 1e-6f && s.stage2_loras[0].apply == lora::Apply::branch,
+            "first stage2 LoRA path/strength/branch");
+    require(s.stage2_loras[1].path == fs::path("detail.safetensors") &&
+                std::abs(s.stage2_loras[1].strength - 1.0f) < 1e-6f && s.stage2_loras[1].apply == lora::Apply::branch,
+            "second stage2 LoRA defaults strength=1.0 and Apply::branch");
+  }
+  {
+    const auto s_none = model::parse_latent_upscaler_spec("latent-upscaler", "none:denoise=0.35:lora=none");
+    require(s_none.has_stage2_loras && s_none.stage2_loras.empty(), ":lora=none sets empty stage2 override");
+    const auto s_off = model::parse_latent_upscaler_spec("latent-upscaler", "up.safetensors:4+2:lora=OFF");
+    require(s_off.has_stage2_loras && s_off.stage2_loras.empty(), ":lora=OFF sets empty stage2 override");
+    const auto s_win = model::parse_latent_upscaler_spec(
+        "latent-upscaler", R"(C:\models\up.safetensors:denoise=0.5:lora=D:\loras\ref.safetensors@0.75)");
+    require(s_win.stage2_loras.size() == 1 && s_win.stage2_loras[0].path.string() == R"(D:\loras\ref.safetensors)" &&
+                std::abs(s_win.stage2_loras[0].strength - 0.75f) < 1e-6f,
+            "Windows drive letter preserved inside :lora= modifier");
+    const auto s_at_dir = model::parse_latent_upscaler_spec(
+        "latent-upscaler", "none:denoise=0.4:lora=/home/user@host/ref.safetensors");
+    require(s_at_dir.stage2_loras.size() == 1 &&
+                s_at_dir.stage2_loras[0].path == fs::path("/home/user@host/ref.safetensors") &&
+                std::abs(s_at_dir.stage2_loras[0].strength - 1.0f) < 1e-6f,
+            "@ inside directory component is not treated as strength suffix");
+  }
+
+  for (std::string_view bad : {
+           "none:lora=ref.safetensors",
+           "none:denoise=0.4:lora=",
+           "none:denoise=0.4:lora=@1.0",
+           "none:denoise=0.4:lora=ref.safetensors@",
+           "none:denoise=0.4:lora=ref.safetensors@nan",
+           "none:denoise=0.4:lora=ref.safetensors@inf",
+           "none:denoise=0.4:lora=ref.safetensors@abc",
+           "none:denoise=0.4:lora=none:lora=ref.safetensors",
+           "none:denoise=0.4:lora=ref.safetensors:lora=none",
+           "none:denoise=0.4:lora=none:lora=off",
+           "none:denoise=0.4:lora=none@0.5",
+           "none:denoise=0.4:lora=off@1.0",
+           "none:denoise=0.4:lora=NONE@0",
+       }) {
+    require(!error_of([&] { (void)model::parse_latent_upscaler_spec("latent-upscaler", bad); }).empty(),
+            std::string("rejected bad :lora= spec: ") + std::string(bad));
+  }
+
+  TempDir td("s2_lora");
+  const fs::path base_p = td.dir / "lbh_base.safetensors";
+  const fs::path sr_p = td.dir / "taomate_sr.safetensors";
+  write_synthetic_upscaler(base_p, Dtype::f32, 64, 16, 5, false, false, false);
+  write_synthetic_upscaler(sr_p, Dtype::f32, 64, 16, 5, false, true, false);
+
+  auto check_err = [](std::initializer_list<std::string_view> pairs, const char* label) {
+    const std::vector<std::string_view> v(pairs);
+    require(!error_of([&] { models::h3::family().validate(engine::parse(v)); }).empty(), label);
+  };
+  auto check_ok = [](std::initializer_list<std::string_view> pairs, const char* label) {
+    const std::vector<std::string_view> v(pairs);
+    require(error_of([&] { models::h3::family().validate(engine::parse(v)); }).empty(), label);
+  };
+
+  const std::string opt_sr_lora = "latent-upscaler=" + sr_p.string() + ":x2:lora=refvsr.safetensors@1.0";
+  const std::string opt_base_lora = "latent-upscaler=" + base_p.string() + ":x2:lora=refvsr.safetensors@1.0";
+  check_ok({opt_sr_lora}, "TaoMate-RefVSR auto-detect allows :x2:lora= without :denoise=");
+  check_ok({opt_sr_lora, "lora=draft.safetensors:1.0:branch"}, "TaoMate-RefVSR :lora= allows stage-1 :branch LoRA");
+  check_ok({"latent-upscaler=none:denoise=0.3:lora=none", "lora=draft.safetensors:1.0:branch"},
+           "same-size refine :lora=none allows stage-1 :branch LoRA");
+  check_ok({"latent-upscaler=up.safetensors:4+2:lora=ref.safetensors@0.5", "steps=6",
+            "lora=draft.safetensors:1.0:branch"},
+           "split mode :lora= allows stage-1 :branch LoRA");
+  check_ok({"latent-upscaler=none:denoise=0.3:lora=none", "lora=a.safetensors:1.0:fold",
+            "lora=a.safetensors:1.0:branch"},
+           "overwritten stage-1 :fold -> :branch accepted with :lora=none");
+  check_err({opt_base_lora}, "non-RefVSR upscale_only rejects :lora=");
+  check_err({"latent-upscaler=up.safetensors:x2:lora=ref.safetensors"}, "upscale_only without checkpoint rejects :lora=");
+  check_err({opt_sr_lora, "lora=draft.safetensors:1.0:fold"}, "stage-1 :fold LoRA rejected with stage-2 :lora=");
+  check_err({"latent-upscaler=none:denoise=0.3:lora=none", "lora=draft.safetensors:1.0"},
+            "default (fold) stage-1 LoRA rejected with stage-2 :lora=none");
+  check_err({"latent-upscaler=none:denoise=0.3:lora=ref.safetensors", "dwd-adapter=dwd.safetensors"},
+            "dwd-adapter rejected with stage-2 :lora=");
+
+  for (std::string_view ok_val : {
+           "none:denoise=0.4:lora=refvsr.safetensors@0.8",
+           "none:denoise=0.4:lora=none",
+           "taomate_upsampler.safetensors:x2:lora=refvsr.safetensors@1.0",
+       }) {
+    cli::RenderSpec http_spec;
+    const nlohmann::json body = {{"prompt", "hi"}, {"latent-upscaler", std::string(ok_val)}};
+    require(error_of([&] {
+              cli::parse_spec_json(body, http_spec, cli::SpecMode::http_upload, &models::h3::family());
+            }).empty(),
+            std::string("HTTP bare_model_id accepts ") + std::string(ok_val));
+  }
+  for (std::string_view bad_val : {
+           "none:denoise=0.4:lora=../secret.safetensors",
+           "none:denoise=0.4:lora=/etc/passwd",
+           R"(none:denoise=0.4:lora=C:\secret.safetensors)",
+           "none:denoise=0.4:lora=sub/ref.safetensors",
+           "none:denoise=0.4:lora=https://example.com/ref.safetensors",
+           "none:denoise=0.4:lora=hf://org/repo/ref.safetensors",
+       }) {
+    cli::RenderSpec http_spec;
+    const nlohmann::json body = {{"prompt", "hi"}, {"latent-upscaler", std::string(bad_val)}};
+    require(!error_of([&] {
+               cli::parse_spec_json(body, http_spec, cli::SpecMode::http_upload, &models::h3::family());
+             }).empty(),
+            std::string("HTTP bare_model_id rejects ") + std::string(bad_val));
+  }
+}
+
+void write_synthetic_h3_ckpt(const fs::path& path, bool unpruned = false) {
+  std::vector<std::vector<std::byte>> backing;
+  std::vector<std::pair<std::string, TensorView>> tensors;
+  auto add = [&](std::string name, std::vector<std::int64_t> shape) {
+    std::size_t elems = 1;
+    for (std::int64_t d : shape) elems *= std::size_t(d);
+    backing.emplace_back(elems * 2u, std::byte{0});
+    tensors.emplace_back(std::move(name),
+                         TensorView{Dtype::bf16, std::move(shape), backing.back().data(), backing.back().size()});
+  };
+  if (unpruned) add("time_embedder.proj_in.weight", {1, 1});
+  else add("adaln_t_table", {model::curve_rows, model::curve_dim});
+  add("audio_patch_proj.weight", {1, 1});
+  add("final_layer.video_out.weight", {model::video_in, 1});
+  add("final_layer.audio_out.weight", {model::audio_in, 1});
+  write_safetensors(path, tensors);
+}
+
+void write_synthetic_h3_lora(const fs::path& path, bool with_overlay = false, bool with_basis = false,
+                             bool with_adaln = false, bool bad_shape = false) {
+  std::vector<std::vector<std::byte>> backing;
+  std::vector<std::pair<std::string, TensorView>> tensors;
+  auto add = [&](std::string name, Dtype dtype, std::vector<std::int64_t> shape) {
+    std::size_t elems = 1;
+    for (std::int64_t d : shape) elems *= std::size_t(d);
+    const std::size_t elem_bytes = dtype == Dtype::f32 ? 4u : 2u;
+    backing.emplace_back(elems * elem_bytes, std::byte{0});
+    tensors.emplace_back(std::move(name),
+                         TensorView{dtype, std::move(shape), backing.back().data(), backing.back().size()});
+  };
+  add("video_patch_proj.lora_A.weight", Dtype::bf16, {2, bad_shape ? 7 : model::video_in});
+  add("video_patch_proj.lora_B.weight", Dtype::bf16, {model::hidden, 2});
+  if (with_overlay) add("blocks.0.norm1.weight", Dtype::bf16, {16});
+  if (with_basis) {
+    add("proj_out.basis_proj.lora_A.weight", Dtype::bf16, {4, model::hidden});
+    add("proj_out.basis_proj.lora_B.weight", Dtype::bf16, {4 * model::video_in, 4});
+    add("audio_proj_out.basis_proj.lora_A.weight", Dtype::bf16, {4, model::hidden});
+    add("audio_proj_out.basis_proj.lora_B.weight", Dtype::bf16, {4 * model::audio_in, 4});
+  }
+  if (with_adaln) add("final_layer.adaln_proj.linear.diff_b", Dtype::f32, {2 * model::hidden});
+  write_safetensors(path, tensors);
+}
+
+void test_stage2_lora_checkpoint_validation_and_plan_configure() {
+  TempDir td("s2_lora_ckpt");
+  const fs::path models_dir = td.dir / "models";
+  fs::create_directories(models_dir / "diffusion_models");
+  fs::create_directories(models_dir / "loras");
+  fs::create_directories(models_dir / "latent_upscale_models");
+
+  const fs::path pruned_ckpt = models_dir / "diffusion_models" / "h3_pruned.safetensors";
+  const fs::path unpruned_ckpt = models_dir / "diffusion_models" / "h3_unpruned.safetensors";
+  write_synthetic_h3_ckpt(pruned_ckpt, false);
+  write_synthetic_h3_ckpt(unpruned_ckpt, true);
+
+  const fs::path draft_lora = models_dir / "loras" / "draft.safetensors";
+  const fs::path ref_lora = models_dir / "loras" / "ref_s2.safetensors";
+  const fs::path overlay_lora = models_dir / "loras" / "overlay.safetensors";
+  const fs::path adaln_lora = models_dir / "loras" / "adaln_s2.safetensors";
+  const fs::path bad_shape_lora = models_dir / "loras" / "bad_shape.safetensors";
+  const fs::path foreign_lora = models_dir / "loras" / "foreign.safetensors";
+  const fs::path corrupt_lora = models_dir / "loras" / "corrupt.safetensors";
+  const fs::path af2_lora = models_dir / "loras" / "af2_branch.safetensors";
+  write_synthetic_h3_lora(draft_lora);
+  write_synthetic_h3_lora(ref_lora);
+  write_synthetic_h3_lora(overlay_lora, true);
+  write_synthetic_h3_lora(adaln_lora, false, false, true);
+  write_synthetic_h3_lora(bad_shape_lora, false, false, false, true);
+  write_synthetic_h3_lora(af2_lora, false, true);
+  {
+    std::vector<std::byte> zeros(32, std::byte{0});
+    const std::vector<std::pair<std::string, TensorView>> foreign = {
+        {"totally_foreign_tensor.weight", TensorView{Dtype::bf16, {4, 4}, zeros.data(), zeros.size()}}};
+    write_safetensors(foreign_lora, foreign);
+  }
+  {
+    std::ofstream out(corrupt_lora, std::ios::binary);
+    out << "not-a-valid-safetensors-header";
+  }
+
+  const std::string opt_models = "models=" + models_dir.string();
+  const std::string opt_ckpt = "checkpoint=" + pruned_ckpt.string();
+  const std::string opt_unpruned = "checkpoint=" + unpruned_ckpt.string();
+
+  auto validate_err = [](std::initializer_list<std::string_view> pairs) {
+    const std::vector<std::string_view> views(pairs);
+    return error_of([&] { models::h3::family().validate(engine::parse(views)); });
+  };
+
+  require(validate_err({opt_models, opt_ckpt, "lora=draft.safetensors:1.0:branch",
+                        "latent-upscaler=none:denoise=0.3:lora=ref_s2.safetensors@0.5:lora=ref_s2.safetensors@0.9"})
+              .empty(),
+          "stage-2 bare LoRA resolves from models/loras/ and deduplicates");
+  require(validate_err({opt_models, opt_ckpt, "lora=draft.safetensors:1.0:fold", "lora=draft.safetensors:1.0:branch",
+                        "latent-upscaler=none:denoise=0.3:lora=none"})
+              .empty(),
+          "checkpoint-backed validate accepts overwritten :fold -> :branch with :lora=none");
+
+  {
+    const std::string err = validate_err({opt_models, opt_ckpt, "latent-upscaler=missing_up.safetensors:x2:lora=ref_s2.safetensors"});
+    require(err.find("not found") != std::string::npos,
+            "missing upsampler with checkpoint reports not found instead of upscale_only, got: " + err);
+  }
+  {
+    const std::string err = validate_err({opt_models, opt_ckpt, "latent-upscaler=none:denoise=0.3:lora=corrupt.safetensors"});
+    require(!err.empty(), "corrupt stage-2 safetensors rejected upfront via lora::open");
+  }
+  {
+    const std::string err = validate_err({opt_models, opt_ckpt, "latent-upscaler=none:denoise=0.3:lora=foreign.safetensors"});
+    require(!err.empty(), "foreign-tensor stage-2 LoRA rejected upfront via lora::open");
+  }
+  {
+    const std::string err = validate_err({opt_models, opt_ckpt, "latent-upscaler=none:denoise=0.3:lora=bad_shape.safetensors"});
+    require(!err.empty(), "shape-mismatched stage-2 LoRA rejected upfront via lora::open");
+  }
+  {
+    const std::string err = validate_err({opt_models, opt_ckpt, "latent-upscaler=none:denoise=0.3:lora=overlay.safetensors"});
+    require(err.find("DiT adapter weight overrides") != std::string::npos,
+            "stage-2 LoRA with DiT overlay rejected upfront via has_dit_overlay_tensors, got: " + err);
+  }
+  {
+    const std::string err = validate_err(
+        {opt_models, opt_ckpt, "lora=overlay.safetensors:0.0:fold", "latent-upscaler=none:denoise=0.3:lora=none"});
+    require(err.find("overlay") != std::string::npos,
+            "zero-strength stage-1 DiT overlay rejected with stage-2 :lora=, got: " + err);
+  }
+  {
+    require(validate_err({opt_models, opt_ckpt, "latent-upscaler=none:denoise=0.3:lora=adaln_s2.safetensors"}).empty(),
+            "pruned checkpoint accepts adaln stage-2 LoRA");
+    const std::string err = validate_err({opt_models, opt_unpruned, "latent-upscaler=none:denoise=0.3:lora=adaln_s2.safetensors"});
+    require(err.find("adaln_proj.linear") != std::string::npos,
+            "unpruned checkpoint rejects adaln stage-2 LoRA upfront, got: " + err);
+  }
+  {
+    const fs::path def_preset = td.dir / "default.txt";
+    std::ofstream(def_preset) << "checkpoint=h3_pruned.safetensors\nlora=draft.safetensors:1.0\n";
+    const std::vector<std::string_view> views = {opt_models, "lora=af2_branch.safetensors:1.0:branch",
+                                                 "latent-upscaler=none:denoise=0.3:lora=none"};
+    const engine::Options auto_opts = engine::parse_with_auto_preset(views, {}, true, def_preset);
+    require(auto_opts.is_auto_preset && auto_opts.auto_preset_lora_count == 1,
+            "default.txt auto-preset loaded implicit folded LoRA");
+    require(error_of([&] { models::h3::family().validate(auto_opts); }).empty(),
+            "AnyFlow2 auto-strips implicit default.txt folded LoRA before stage-2 :lora= compat check");
+  }
+
+  {
+    model::Options cur{};
+    cur.checkpoint = pruned_ckpt;
+    cur.loras = {{.path = draft_lora, .strength = 1.f, .apply = lora::Apply::branch}};
+    cur.latent_upscaler = model::parse_latent_upscaler_spec("latent-upscaler", "none:denoise=0.3:lora=ref_s2.safetensors@0.8");
+    cur.latent_upscaler.stage2_loras[0].path = ref_lora;
+
+    model::Options next = cur;
+    next.latent_upscaler = model::parse_latent_upscaler_spec("latent-upscaler", "none:denoise=0.3:lora=none");
+
+    const gpu::Precision prec{.weights = linear::Format::int8, .linear = linear::Path::base};
+    const std::vector<lora::File> active_stage1 = cur.loras;
+    const models::h3::ConfigureSnapshot snap_same{
+        .configured = true,
+        .is_ready = true,
+        .has_audio = true,
+        .head_kind = model::HeadKind::plain,
+        .precision = prec,
+        .options = &cur,
+        .active_branches = &active_stage1,
+    };
+    const models::h3::ConfigurePlan plan_keep =
+        models::h3::plan_configure(snap_same, next, prec, cur.loras, next.loras);
+    require(plan_keep.weights == models::h3::WeightAction::keep && !plan_keep.reset_cache &&
+                plan_keep.codecs == models::h3::CodecAction::keep,
+            "changing only :lora= requires zero weight reload and keeps cache/codecs");
+
+    const std::vector<lora::File> active_stage2 = {{.path = ref_lora, .strength = 0.8f, .apply = lora::Apply::branch}};
+    models::h3::ConfigureSnapshot snap_stale = snap_same;
+    snap_stale.active_branches = &active_stage2;
+    const models::h3::ConfigurePlan plan_rebranch =
+        models::h3::plan_configure(snap_stale, next, prec, cur.loras, next.loras);
+    require(plan_rebranch.weights == models::h3::WeightAction::rebranch,
+            "active_branches holding previous stage-2 LoRAs triggers WeightAction::rebranch back to stage-1");
+
+    const std::vector<lora::File> active_empty;
+    snap_stale.active_branches = &active_empty;
+    const models::h3::ConfigurePlan plan_recover =
+        models::h3::plan_configure(snap_stale, next, prec, cur.loras, next.loras);
+    require(plan_recover.weights == models::h3::WeightAction::rebranch,
+            "empty active_branches converges via WeightAction::rebranch without full reload");
+
+    model::Options cur_empty = cur;
+    cur_empty.loras.clear();
+    model::Options next_empty = next;
+    next_empty.loras.clear();
+    models::h3::ConfigureSnapshot snap_empty_stale = snap_same;
+    snap_empty_stale.options = &cur_empty;
+    snap_empty_stale.active_branches = &active_stage2;
+    const models::h3::ConfigurePlan plan_clear =
+        models::h3::plan_configure(snap_empty_stale, next_empty, prec, cur_empty.loras, next_empty.loras);
+    require(plan_clear.weights == models::h3::WeightAction::rebranch,
+            "cur=[]/next=[] with stale stage-2 active_branches triggers WeightAction::rebranch to clear");
+
+    std::vector<lora::File> active_sigma = active_stage1;
+    active_sigma[0].sigma = lora::SigmaGate{.lo = 0.5f, .hi = 1.0f};
+    models::h3::ConfigureSnapshot snap_sigma_diff = snap_same;
+    snap_sigma_diff.active_branches = &active_sigma;
+    const models::h3::ConfigurePlan plan_sigma_rebranch =
+        models::h3::plan_configure(snap_sigma_diff, next, prec, cur.loras, next.loras);
+    require(plan_sigma_rebranch.weights == models::h3::WeightAction::rebranch,
+            "same LoRA path/strength with different :sigma= gate triggers WeightAction::rebranch");
+
+    std::vector<lora::File> active_blocks = active_stage1;
+    active_blocks[0].blocks.set(0);
+    models::h3::ConfigureSnapshot snap_blocks_diff = snap_same;
+    snap_blocks_diff.active_branches = &active_blocks;
+    const models::h3::ConfigurePlan plan_blocks_rebranch =
+        models::h3::plan_configure(snap_blocks_diff, next, prec, cur.loras, next.loras);
+    require(plan_blocks_rebranch.weights == models::h3::WeightAction::rebranch,
+            "same LoRA path/strength with different :blocks= gate triggers WeightAction::rebranch");
+
+    auto stub_w = std::make_unique<model::Weights>();
+    stub_w->has_audio = true;
+    const lora::Stack ref_stack = lora::open(
+        std::array{lora::File{.path = ref_lora, .strength = 1.f, .apply = lora::Apply::branch}},
+        model::linears_for(*stub_w).all, model::lora_policy());
+    const std::size_t ref_attach = model::estimate_branch_attach_bytes(*stub_w, ref_stack);
+    require(ref_attach > (std::size_t(64) << 20),
+            "estimate_branch_attach_bytes includes 64 MiB ShadowFoldScratch + shadow-folded weight bytes");
+    const lora::Stack af2_stack = lora::open(
+        std::array{lora::File{.path = af2_lora, .strength = 1.f, .apply = lora::Apply::branch}},
+        model::linears_for(*stub_w).all, model::lora_policy());
+    const lora::Stack adaln_stack = lora::open(
+        std::array{lora::File{.path = adaln_lora, .strength = 1.f, .apply = lora::Apply::branch}},
+        model::linears_for(*stub_w).all, model::lora_policy());
+    require(model::estimate_branch_attach_bytes(*stub_w, af2_stack) > ref_attach,
+            "estimate_branch_attach_bytes adds horizon basis head bytes");
+    require(model::estimate_branch_attach_bytes(*stub_w, adaln_stack) > ref_attach,
+            "estimate_branch_attach_bytes adds shadow-folded adaln bias bytes");
+  }
+
+  {
+    model::StepHead basis_head{};
+    basis_head.kind = model::HeadKind::horizon_basis;
+    basis_head.default_final_step_scale = 0.6f;
+    model::StepHead plain_head{};
+    plain_head.kind = model::HeadKind::plain;
+    plain_head.default_final_step_scale = 0.5f;
+
+    model::Options split_opts = model::parse(std::vector<std::string_view>{
+        "steps=4", "shift=12/3", "latent-upscaler=up.safetensors:2+2:lora=none"});
+    (void)model::apply_head_defaults(split_opts, basis_head, true);
+    split_opts.pack.knots = {1.f, 0.75f, 0.5f, 0.25f, 0.f};
+    const models::h3::TwoStagePlan plan_b2p =
+        models::h3::plan_two_stage_schedule(split_opts, basis_head, &plain_head);
+    const models::h3::TwoStagePlan plan_b2b =
+        models::h3::plan_two_stage_schedule(split_opts, basis_head, &basis_head);
+    require(plan_b2p.stage2_knots.size() == 3 && plan_b2b.stage2_knots.size() == 3, "2+2 split produces 3 stage2 knots");
+    require(std::abs(plan_b2p.stage2_knots[0] - plan_b2b.stage2_knots[0]) < 1e-6f &&
+                std::abs(plan_b2p.stage2_knots[1] - plan_b2b.stage2_knots[1]) > 1e-4f,
+            "post-configure --steps split stage-2 tail uses stage2_head final_step_scale (horizon_basis -> plain)");
+
+    model::Options split_sigma_opts = model::parse(std::vector<std::string_view>{
+        "steps=4", "shift=12/3", "latent-upscaler=up.safetensors:2+2:split=0.7:lora=af2_branch.safetensors"});
+    (void)model::apply_head_defaults(split_sigma_opts, plain_head, true);
+    split_sigma_opts.pack.knots = {1.f, 0.75f, 0.5f, 0.25f, 0.f};
+    const models::h3::TwoStagePlan plan_p2b =
+        models::h3::plan_two_stage_schedule(split_sigma_opts, plain_head, &basis_head);
+    const models::h3::TwoStagePlan plan_p2p =
+        models::h3::plan_two_stage_schedule(split_sigma_opts, plain_head, &plain_head);
+    require(std::abs(plan_p2b.stage2_knots[1] - plan_p2p.stage2_knots[1]) > 1e-4f,
+            "post-configure explicit :split= stage-2 tail uses stage2_head final_step_scale (plain -> horizon_basis)");
+
+    model::Options explicit_knots_opts = model::parse(std::vector<std::string_view>{
+        "knots=1.0,0.8,0.6,0.3,0.0", "latent-upscaler=up.safetensors:2+2:lora=none"});
+    const models::h3::TwoStagePlan plan_explicit =
+        models::h3::plan_two_stage_schedule(explicit_knots_opts, basis_head, &plain_head);
+    require(plan_explicit.stage2_knots.size() == 3 && std::abs(plan_explicit.stage2_knots[0] - 0.6f) < 1e-6f &&
+                std::abs(plan_explicit.stage2_knots[1] - 0.3f) < 1e-6f &&
+                std::abs(plan_explicit.stage2_knots[2]) < 1e-6f,
+            "explicit --knots preserves user stage-2 knots verbatim even when stage2_head swaps");
+  }
+}
+
 }
 
 int main() {
@@ -1698,5 +2093,7 @@ int main() {
   test_stage2_spark_warmup_cartesian_matrix();
   test_video_only_lora_audio_warning();
   test_issue_549_image_model_ref_two_stage_geometry();
+  test_stage2_lora_override_grammar_guards_and_http();
+  test_stage2_lora_checkpoint_validation_and_plan_configure();
   return 0;
 }

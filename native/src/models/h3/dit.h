@@ -389,6 +389,7 @@ void export_self_contained_nvfp4(const std::filesystem::path& checkpoint, const 
                                  const W4A4LoadOptions& opts = {});
 
 void clear_branches(Model& model, bool release_va = false) noexcept;
+std::size_t estimate_branch_attach_bytes(const Weights& w, const lora::Stack& stack);
 void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream);
 
 struct FitEstimate {

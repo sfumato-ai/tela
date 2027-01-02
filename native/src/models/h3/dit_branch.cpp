@@ -183,6 +183,46 @@ void clear_branches(Model& model, bool release_va) noexcept {
   else model.branch_heap.reset_nothrow();
 }
 
+std::size_t estimate_branch_attach_bytes(const Weights& w, const lora::Stack& stack) {
+  const H3Linears h3_lin = linears_for(w);
+  StepHead next_head = w.head;
+  reset_branch_head_state(next_head);
+  const auto branch_basis = resolve_branch_basis(stack, next_head, w.has_audio);
+
+  std::size_t max_sf_values = 0, max_sf_stage = 0, max_sf_factors = 0;
+  std::size_t non_block_bytes = 0;
+  auto add_shadow = [&](const lora::Linear& lin) {
+    const std::size_t fb = lora::factor_bytes(stack, lora::Apply::branch, lin.key);
+    if (fb > 0) {
+      const std::size_t elems = std::size_t(lin.rows) * std::size_t(lin.cols);
+      max_sf_values = std::max(max_sf_values, elems * sizeof(float));
+      max_sf_stage = std::max(max_sf_stage, elems * sizeof(bf16));
+      max_sf_factors = std::max(max_sf_factors, fb);
+      non_block_bytes = vram::sat_add(non_block_bytes, round_up(elems * sizeof(bf16), std::size_t(256)));
+    }
+    if (lora::has_bias_entries(stack, lora::Apply::branch, lin.key))
+      non_block_bytes = vram::sat_add(non_block_bytes, round_up(std::size_t(lin.rows) * sizeof(float), std::size_t(256)));
+  };
+  for (const lora::Linear& lin : h3_lin.block_adalns()) add_shadow(lin);
+  for (const lora::Linear& lin : h3_lin.head_io()) add_shadow(lin);
+
+  for (const lora::Linear& lin : h3_lin.refiner_gemms())
+    non_block_bytes = vram::sat_add(non_block_bytes,
+                                    round_up(lora::factor_bytes(stack, lora::Apply::branch, lin.key), std::size_t(256)));
+  non_block_bytes = vram::sat_add(
+      non_block_bytes, round_up(lora::factor_bytes(stack, lora::Apply::branch, h3_lin.condition().key), std::size_t(256)));
+  if (branch_basis)
+    non_block_bytes = vram::sat_add(non_block_bytes, round_up(basis_head_bytes(*branch_basis, w.has_audio), std::size_t(256)));
+
+  std::size_t scratch_bytes = 0;
+  if (max_sf_factors > 0) {
+    scratch_bytes = vram::sat_add(round_up(max_sf_values, std::size_t(256)), round_up(max_sf_stage, std::size_t(256)));
+    scratch_bytes = vram::sat_add(scratch_bytes, round_up(max_sf_factors, std::size_t(256)));
+    scratch_bytes = vram::sat_add(scratch_bytes, round_up(k_fold_gemm_scratch_bytes, std::size_t(256)));
+  }
+  return vram::sat_add(non_block_bytes, scratch_bytes);
+}
+
 void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream) {
   gpu::DeviceGuard dev_guard(model.heap.device());
   Weights& w = model.weights;
@@ -221,6 +261,7 @@ void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream
   linear_bytes[blk_gemms.size() + ref_gemms.size()] = lora::factor_bytes(stack, lora::Apply::branch, cond_lin.key);
 
   Heap next_heap;
+  next_heap.set_spill_dir(model.branch_heap.spill_dir());
   std::vector<lora::Factors> next_factors;
   HeadIoWeights next_io = w.base_io;
   std::array<const bf16*, block_count> next_adaln{};

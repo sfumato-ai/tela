@@ -474,6 +474,36 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
   throw engine::ValidationError("unknown option '" + norm + "'", norm);
 }
 
+void parse_stage2_lora_modifier(LatentUpscalerSpec& spec, bool& has_none, std::string_view key, std::string_view value,
+                                std::string_view mv) {
+  const std::string low = ascii_lower(trim(mv));
+  if (low == "none" || low == "off") {
+    if (!spec.stage2_loras.empty()) fail(key, value, "cannot combine :lora=none with other :lora= modifiers");
+    if (has_none) fail(key, value, "duplicate :lora=none modifier");
+    has_none = true;
+    spec.has_stage2_loras = true;
+    return;
+  }
+  if (has_none) fail(key, value, "cannot combine :lora=none with other :lora= modifiers");
+  const std::size_t sep = mv.find_last_of("/\\");
+  const std::size_t at = mv.rfind('@');
+  const bool has_strength = (at != std::string_view::npos) && (sep == std::string_view::npos || at > sep);
+  const std::string_view path_sv = trim(has_strength ? mv.substr(0, at) : mv);
+  if (path_sv.empty()) fail(key, value, "missing LoRA name/path in :lora=<name|path>[@<strength>]");
+  const std::string path_low = ascii_lower(path_sv);
+  if (path_low == "none" || path_low == "off")
+    fail(key, value, ":lora=" + path_low + " does not accept an @<strength> suffix");
+  float strength = 1.f;
+  if (has_strength) {
+    const std::string_view strength_sv = trim(mv.substr(at + 1));
+    if (strength_sv.empty()) fail(key, value, "missing strength after '@' in :lora=<name|path>[@<strength>]");
+    strength = number<float>(key, value, strength_sv);
+  }
+  spec.stage2_loras.push_back(
+      {.path = parse::path_from_utf8(path_sv), .strength = strength, .apply = lora::Apply::branch});
+  spec.has_stage2_loras = true;
+}
+
 }
 
 
@@ -551,7 +581,9 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
   if (value.empty())
     fail(key, value,
          "wanted <name|path|off>[:<S1>+<S2>][:split=<sigma>][:size=<WxH>|x<scale>][:denoise=<d>][:steps=<n>]"
-         "[:sampler=<name>], or none:denoise=<d>[:steps=<n>][:sampler=<name>] for a same-size refine");
+         "[:sampler=<name>][:spark-warmup=<0..1>][:lora=<name|path|none>[@<strength>]], or "
+         "none:denoise=<d>[:steps=<n>][:sampler=<name>][:spark-warmup=<0..1>][:lora=<name|path|none>[@<strength>]] "
+         "for a same-size refine");
   const std::vector<std::string_view> tokens = parse::split_colon_modifiers(value);
   const std::string_view head_raw = tokens.empty() ? std::string_view{} : trim(tokens[0]);
   if (head_raw.empty()) fail(key, value, "missing latent upscaler checkpoint before ':'");
@@ -561,7 +593,7 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
   if (head == "none" || head == "off") spec.same_size = true;
   else spec.checkpoint = parse::path_from_utf8(head_raw);
   bool has_split_steps = false, has_split_sigma = false, has_denoise = false, has_scale = false, has_size = false;
-  bool has_steps = false;
+  bool has_steps = false, has_lora_none = false;
 
   for (std::size_t i = 1; i < tokens.size(); ++i) {
     const std::string_view tok = tokens[i];
@@ -572,7 +604,8 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       if (plus != std::string_view::npos) {
         if (spec.same_size)
           fail(key, value,
-               "same-size refine (none) cannot use :<S1>+<S2>; pass :denoise=<d>[:steps=<n>][:sampler=<name>][:spark-warmup=<0..1>]");
+               "same-size refine (none) cannot use :<S1>+<S2>; pass :denoise=<d>[:steps=<n>][:sampler=<name>]"
+               "[:spark-warmup=<0..1>][:lora=<name|path|none>[@<strength>]]");
         if (has_split_steps) fail(key, value, "duplicate <S1>+<S2> modifier");
         if (plus == 0 || plus + 1 == tok.size() || tok.find('+', plus + 1) != std::string_view::npos)
           fail(key, value, "wanted <S1>+<S2> with positive integers (e.g. :2+1 or :3+1)");
@@ -595,7 +628,8 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       }
       fail(key, value,
            "unknown modifier '" + std::string(tok) +
-               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, :denoise=<d>, :steps=<n>, :sampler=<name>, or :spark-warmup=<0..1>)");
+               "' (expected :<S1>+<S2>, :x<scale>, :size=WxH, :split=<sigma>, :denoise=<d>, :steps=<n>, "
+               ":sampler=<name>, :spark-warmup=<0..1>, or :lora=<name|path|none>[@<strength>])");
     }
     if (eq == 0 || eq + 1 == tok.size())
       fail(key, value, "modifier '" + std::string(tok) + "' must have non-empty key and value");
@@ -605,7 +639,8 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
     if (mk == "split") {
       if (spec.same_size)
         fail(key, value,
-             "same-size refine (none) cannot use :split=<sigma>; pass :denoise=<d>[:steps=<n>][:sampler=<name>][:spark-warmup=<0..1>]");
+             "same-size refine (none) cannot use :split=<sigma>; pass :denoise=<d>[:steps=<n>][:sampler=<name>]"
+             "[:spark-warmup=<0..1>][:lora=<name|path|none>[@<strength>]]");
       if (has_split_sigma) fail(key, value, "duplicate split modifier");
       const float s = number<float>(key, value, mv);
       if (!(s > 0.f && s < 1.f)) fail(key, value, "split sigma must be in (0, 1)");
@@ -645,8 +680,10 @@ LatentUpscalerSpec parse_latent_upscaler_spec(std::string_view key, std::string_
       const float w = number<float>(key, value, mv);
       if (!(w >= 0.f && w <= 1.f)) fail(key, value, "spark-warmup must be in [0, 1]");
       spec.stage2_spark_warmup = w;
+    } else if (mk == "lora") {
+      parse_stage2_lora_modifier(spec, has_lora_none, key, value, mv);
     } else {
-      fail(key, value, "unknown modifier '" + mk + "' (expected split, denoise, steps, size, sampler, or spark-warmup)");
+      fail(key, value, "unknown modifier '" + mk + "' (expected split, denoise, steps, size, sampler, spark-warmup, or lora)");
     }
   }
   if (has_split_steps && has_denoise) fail(key, value, "cannot combine :<S1>+<S2> with :denoise=<d>");

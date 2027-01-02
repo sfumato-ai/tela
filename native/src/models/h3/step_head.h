@@ -68,6 +68,7 @@ std::optional<BasisSource> find_basis_source(const lora::Stack& stack, std::opti
 std::optional<BasisSource> resolve_folded_basis(const Safetensors& ckpt, const std::filesystem::path& ckpt_path,
                                                 const lora::Stack& stack, int pdd_steps, bool has_audio);
 std::optional<BasisSource> resolve_branch_basis(const lora::Stack& stack, const StepHead& head, bool has_audio);
+std::size_t basis_head_bytes(const BasisSource& src, bool has_audio);
 void load_basis_head(const BasisSource& src, Heap& dst_heap, bool has_audio, StepHead& head, bool in_main_heap,
                      cudaStream_t stream, PinnedUploader* uploader = nullptr);
 HeadView select_head(const StepHead& head, bool is_audio, const StepInterval& iv, const HeadScratch& scratch,
