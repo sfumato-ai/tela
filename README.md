@@ -55,7 +55,7 @@ Most open-source video and image generation still lives inside Python node graph
 
 What ships in the binary:
 
-- **Native MAGI-2 482B audio-video MoE:** Full 40-layer, 16-head, 256-expert top-8 MoE backbone with Qwen3.5-27B text/vision encoding, Turbo-VAED video decoding, and 44.1 kHz stereo EAR-VAE audio in zero-Python C++20 and CUDA. Runs at **`13.52 s/step`** with [`sfumato-ai/MAGI-2-Dynamic-NVFP4`](https://huggingface.co/sfumato-ai/MAGI-2-Dynamic-NVFP4) and **`16.60 s/step`** with [`sfumato-ai/MAGI-2-UD-EXL3-2.5`](https://huggingface.co/sfumato-ai/MAGI-2-UD-EXL3-2.5) on RTX PRO 6000, finishes full 5 s 482B renders in **`8m 01s`** on a single 24 GB RTX 4090, streams cleanly on 24 GB RTX 3090, and reloads incrementally in **`0.03 s`** inside `tela serve`.
+- **Native MAGI-2 482B audio-video MoE:** Full 40-layer, 16-head, 256-expert top-8 MoE backbone with Qwen3.5-27B text/vision encoding, Turbo-VAED video decoding, and 44.1 kHz stereo EAR-VAE audio in zero-Python C++20 and CUDA. Ships with `280 GB` [`sfumato-ai/MAGI-2-Dynamic-NVFP4`](https://huggingface.co/sfumato-ai/MAGI-2-Dynamic-NVFP4) for Blackwell `sm_120`/`sm_121` and `170 GB` [`sfumato-ai/MAGI-2-UD-EXL3-2.5`](https://huggingface.co/sfumato-ai/MAGI-2-UD-EXL3-2.5) for all GPUs. At `720p` ~1 MP with 8-step UniPC and Spark, renders finish in **`2m 10s`** I2V and **`4m 21s`** 5 s Ref2V on RTX PRO 6000, **`4m 47s`** I2V and **`8m 43s`** 5 s Ref2V on a single 24 GB RTX 4090, and **`17m 00s`** I2V on a 24 GB RTX 3090. Verified down to **`12 GB VRAM / 32 GB RAM`** at `720p · 5.0 s · 25 fps`, with **`0.03 s`** incremental reloads inside `tela serve`.
 - **Faster than ComfyUI 0.45 across every modality:** 2.7×–4.0× faster cold boot and 1.38×–1.60× faster dense **INT8** inference on RTX 4090 with default `--quant dit=int8 --quant text=int8`. Built-in speedups include [Spark](https://arxiv.org/abs/2611.24256) sparse attention, [TeaCache](https://arxiv.org/abs/2411.19108), model-agnostic **LiteCa** step caching (`--step-cache liteca`, **`1.70×–1.88×` DiT** at **`32.6 dB`** parity on multi-step ODE schedules like `--sampler euler`), and [Spectral Tracing](https://arxiv.org/abs/2612.12113) coarse-to-fine DCT diffusion via `--spectral on|speed`.
 - **Zero-spill CUDA and PTX kernels:** [SageAttention](https://arxiv.org/abs/2410.02367) FP8/INT8, [FlashAttention-2](https://arxiv.org/abs/2307.08691), [SpargeAttn](https://arxiv.org/abs/2502.18137) PV-Skip, `W4A8` Tensor Core GEMMs, and native Blackwell `NVFP4`/`NVFP4A8` GEMMs + [SageAttention3](https://arxiv.org/abs/2505.11594)-style micro-scaled NVFP4 attention.
 - **Native Ideogram 4.6 dev (T2I, multi-ref editing & masked inpainting):** Text-to-image, crisp typography, zero-mask editing with `--snapback`, and native pixel-masked inpainting / img2img (`--canvas`, `--mask`, `--denoise`, `--diff-diffusion`, `--facefix`, plus OpenAI `/v1/images/edits`). Runs on RTX 4090 in **`1.02 s`** DiT for masked inpainting, **`2.20 s`** at 1K T2I (`2.33 s` warm `tela serve`), **`4.05 s`** per `--ref` edit, and **`11.98 s`** at native 2K — streaming down to **`3 GB` VRAM**.
@@ -73,7 +73,7 @@ The hero chart above compares `tela` against ComfyUI 0.45 in identical dense mod
 
 ### MAGI-2 482B Audio-Video MoE
 
-`tela` runs the full 482B [MAGI-2](https://huggingface.co/sand-ai/MAGI-2) audio-video MoE diffusion transformer natively in C++20 and CUDA with zero Python. The 40-layer, 16-head, 256-expert top-8 MoE backbone renders 540p and 720p video at 25 fps with synchronized 44.1 kHz stereo audio through EAR-VAE and Turbo-VAED, scaling from 96 GB Blackwell workstations down to consumer 24 GB RTX 4090 and RTX 3090 GPUs via automatic 3-tier VRAM, host RAM, and NVMe streaming.
+`tela` runs the full 482B [MAGI-2](https://huggingface.co/sand-ai/MAGI-2) audio-video MoE diffusion transformer natively in C++20 and CUDA with zero Python. The 40-layer, 16-head, 256-expert top-8 MoE backbone renders 540p and 720p video at 25 fps with synchronized 44.1 kHz stereo audio through EAR-VAE and Turbo-VAED, scaling from 96 GB Blackwell workstations down to consumer 12 GB and 24 GB GPUs via automatic 3-tier VRAM, host RAM, and NVMe streaming.
 
 #### Which Quant to Pick
 
@@ -104,51 +104,56 @@ All runs use canonical `Scene 10`: `512×896`, `25.0 fps`, `5.0 s` for 126 frame
 
 On a single consumer 24 GB RTX 4090, `UD-EXL3-2.5` completes the full `5.04 s` 482B render in **`8m 01s` cold E2E**, `1.32×` and `2m 36s` faster than 4-bit `W4A8-ConvRot` at `10m 36s`, with **`25.07 dB` RGB PSNR** and **`0.7889` SSIM** against the official BF16 oracle, `31.52 GiB` max RSS, and at least `12.96 GiB` free host RAM throughout. On a single consumer 24 GB RTX 3090 with `62 GiB` host RAM, `UD-EXL3-2.5` finishes the same `5.04 s` 482B clip in **`27m 09s` cold E2E** at `22.43 GiB` peak VRAM, `47.96 GiB` max RSS, `11.45 GiB` steady-state free RAM, `0` swaps, `0` OOM, and `0.00 MiB` VRAM leak. In persistent `tela serve` mode on RTX PRO 6000 with `Dynamic-NVFP4`, adding `--ref` on a second request incrementally demotes 2 VRAM blocks from `205` to `203` in **`0.03 s`** with zero full reload, `0 B` host-pin leak, and full weight VRAM release after `POST /free`.
 
+#### Minimum Hardware Floor
+
+All floor measurements run `720×1280` ~1 MP, `5.0 s`, `25.0 fps`, `sfumato-ai/MAGI-2-UD-EXL3-2.5`, `--sampler unipc --steps 8 --spark on`, with full video and audio decode.
+
+| Hardware Tier | Flags | Peak VRAM | Peak Host RAM | Windows | Measured Wall & DiT | Verdict |
+|---|---|---:|---:|---:|---|---|
+| **24 GB VRAM · 32–48 GB RAM** | Default on 4090 · `--ram-budget 44gb` on 62 GB hosts | `22.27 GiB` on 4090 · `21.82 GiB` on 3090 | `29.7 GiB` on 4090 | `1` | `8m 43s` wall on RTX 4090 · `32m 22s` wall on RTX 3090 | Single-window sweet spot |
+| **12 GB VRAM · 32 GB RAM** | `--vram-budget 12gb --ram-budget 32gb` | `11.26 GiB` | `24.90 GiB` · `0` swap | `2` auto | `10m 37s` wall · `617.6 s` DiT on RTX 4090 | Verified clean minimum for `720p · 5.0 s · 25 fps` video and single-pass speech |
+| **8 GB VRAM · 16 GB RAM** | `--vram-budget 8gb --ram-budget 16gb` | `7.47 GiB` | `12.84 GiB` | `4` auto | Fits in memory without OOM | Not recommended for `720p · 5.0 s`; 4-window chaining degrades visual and audio quality |
+
+`12 GB VRAM / 32 GB RAM` is the recommended minimum floor for full `720p · 5.0 s · 25 fps` renders.
+
 #### Example Renders Showcase
 
-Click any preview for the full-resolution MP4 with synchronized 44.1 kHz stereo audio from [`sfumato-ai/tela-showcase/magi2-launch`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/tree/main/magi2-launch).
+All showcase clips run at ~1 MP, `720×1280` or `832×1120`, at `25.0 fps` with `--spark on`, zero TeaCache, and zero LoRA. Blackwell RTX PRO 6000 runs `280 GB` [`sfumato-ai/MAGI-2-Dynamic-NVFP4`](https://huggingface.co/sfumato-ai/MAGI-2-Dynamic-NVFP4) at both the recommended `8-step UniPC` and `16-step Base` schedules. Consumer 24 GB RTX 4090 and RTX 3090 GPUs run `170 GB` [`sfumato-ai/MAGI-2-UD-EXL3-2.5`](https://huggingface.co/sfumato-ai/MAGI-2-UD-EXL3-2.5) at the recommended `8-step UniPC` schedule. Click any preview for the full-resolution MP4 with synchronized 44.1 kHz stereo audio from [`sfumato-ai/tela-showcase/magi2-launch`](https://huggingface.co/datasets/sfumato-ai/tela-showcase/tree/main/magi2-launch).
 
-**Launch Hero · 720p Pure Ref2V · 720×1280 · 25 fps · 5.04 s**
+| Task & Input | PRO 6000 · NVFP4 · 8s UniPC | PRO 6000 · NVFP4 · 16s Base | RTX 4090 · UD-EXL3-2.5 · 8s UniPC | RTX 3090 · UD-EXL3-2.5 · 8s UniPC |
+|:---:|:---:|:---:|:---:|:---:|
+| **Video-Ref2V · La Dama Bridge**<br>`720×1280` · `5.04 s` · `25 fps` · seed `1491`<br>[<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/previews/in_bridge_guide.gif" width="165" alt="La Dama Bridge motion guide input">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/in_bridge_guide.mp4)<br>[Motion guide](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/in_bridge_guide.mp4) + [La Dama sheet](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/in_dama_sheet_final.png) | `720×1280`<br>[<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/previews/vref2v_dama_bridge_1mp_nvfp4_unipc8.gif" width="165" alt="La Dama Bridge PRO 6000 NVFP4 8-step UniPC">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/vref2v_dama_bridge_1mp_nvfp4_unipc8.mp4)<br>**`430.1 s`** DiT · `7m 10s`<br>[MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/vref2v_dama_bridge_1mp_nvfp4_unipc8.mp4) | `720×1280`<br>[<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/previews/vref2v_dama_bridge_1mp_nvfp4_16s.gif" width="165" alt="La Dama Bridge PRO 6000 NVFP4 16-step Base">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/vref2v_dama_bridge_1mp_nvfp4_16s.mp4)<br>`859.6 s` DiT · `14m 20s`<br>[MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/vref2v_dama_bridge_1mp_nvfp4_16s.mp4) | `720×1280`<br>[<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/previews/vref2v_dama_bridge_1mp_4090_exl3_unipc8.gif" width="165" alt="La Dama Bridge RTX 4090 UD-EXL3-2.5 8-step UniPC">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/vref2v_dama_bridge_1mp_4090_exl3_unipc8.mp4)<br>**`795.4 s`** DiT · `13m 41s` wall<br>[MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/vref2v_dama_bridge_1mp_4090_exl3_unipc8.mp4) | `720×1280`<br>[<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/previews/vref2v_dama_bridge_1mp_3090_exl3_unipc8.gif" width="165" alt="La Dama Bridge RTX 3090 UD-EXL3-2.5 8-step UniPC">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/vref2v_dama_bridge_1mp_3090_exl3_unipc8.mp4)<br>**`3,163.8 s`** DiT · `53m 31s` wall<br>[MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/vref2v_dama_bridge_1mp_3090_exl3_unipc8.mp4) |
+| **First-Frame I2V · La Dama Milan Café**<br>`832×1120` · `3.12 s` · `25 fps` · seed `1494`<br>[<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/previews/in_dama_milan_cafe.jpg" width="165" alt="La Dama Milan Cafe first-frame input">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/in_dama_milan_cafe.png)<br>`--first-frame` · [PNG](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/in_dama_milan_cafe.png) | `832×1120`<br>[<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/previews/i2v_dama_milan_cafe_1mp_nvfp4_unipc8.gif" width="165" alt="La Dama Milan Cafe PRO 6000 NVFP4 8-step UniPC">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/i2v_dama_milan_cafe_1mp_nvfp4_unipc8.mp4)<br>**`129.7 s`** DiT · `2m 10s`<br>[MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/i2v_dama_milan_cafe_1mp_nvfp4_unipc8.mp4) | `832×1120`<br>[<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/previews/i2v_dama_milan_cafe_1mp_nvfp4_16s.gif" width="165" alt="La Dama Milan Cafe PRO 6000 NVFP4 16-step Base">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/i2v_dama_milan_cafe_1mp_nvfp4_16s.mp4)<br>`259.2 s` DiT · `4m 19s`<br>[MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/i2v_dama_milan_cafe_1mp_nvfp4_16s.mp4) | `832×1120`<br>[<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/previews/i2v_dama_milan_cafe_1mp_4090_exl3_unipc8.gif" width="165" alt="La Dama Milan Cafe RTX 4090 UD-EXL3-2.5 8-step UniPC">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/i2v_dama_milan_cafe_1mp_4090_exl3_unipc8.mp4)<br>**`266.7 s`** DiT · `4m 47s` wall<br>[MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/i2v_dama_milan_cafe_1mp_4090_exl3_unipc8.mp4) | `832×1120`<br>[<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/previews/i2v_dama_milan_cafe_1mp_3090_exl3_unipc8.gif" width="165" alt="La Dama Milan Cafe RTX 3090 UD-EXL3-2.5 8-step UniPC">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/i2v_dama_milan_cafe_1mp_3090_exl3_unipc8.mp4)<br>**`990.2 s`** DiT · `17m 00s` wall<br>[MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/i2v_dama_milan_cafe_1mp_3090_exl3_unipc8.mp4) |
+| **Character Ref2V · Cara Night Car**<br>`720×1280` · `5.04 s` · `25 fps` · seed `926`<br>[<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/previews/in_cara_camel_coat_sheet.jpg" width="165" alt="Cara camel coat character sheet input">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/in_cara_camel_coat_sheet.jpg)<br>`--ref` sheet · zero first-frame · [JPG](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/in_cara_camel_coat_sheet.jpg) | `720×1280`<br>[<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/previews/ref2v_cara_nightcar_1mp_nvfp4_unipc8.gif" width="165" alt="Cara Night Car PRO 6000 NVFP4 8-step UniPC">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/ref2v_cara_nightcar_1mp_nvfp4_unipc8.mp4)<br>**`260.8 s`** DiT · `4m 21s`<br>[MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/ref2v_cara_nightcar_1mp_nvfp4_unipc8.mp4) | `720×1280`<br>[<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/previews/ref2v_cara_nightcar_1mp_nvfp4_16s.gif" width="165" alt="Cara Night Car PRO 6000 NVFP4 16-step Base">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/ref2v_cara_nightcar_1mp_nvfp4_16s.mp4)<br>`523.4 s` DiT · `8m 43s`<br>[MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/ref2v_cara_nightcar_1mp_nvfp4_16s.mp4) | `720×1280`<br>[<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/previews/ref2v_cara_nightcar_1mp_4090_exl3_unipc8.gif" width="165" alt="Cara Night Car RTX 4090 UD-EXL3-2.5 8-step UniPC">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/ref2v_cara_nightcar_1mp_4090_exl3_unipc8.mp4)<br>**`504.8 s`** DiT · `8m 43s` wall<br>[MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/ref2v_cara_nightcar_1mp_4090_exl3_unipc8.mp4) | `720×1280`<br>[<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/previews/ref2v_cara_nightcar_1mp_3090_exl3_unipc8.gif" width="165" alt="Cara Night Car RTX 3090 UD-EXL3-2.5 8-step UniPC">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/ref2v_cara_nightcar_1mp_3090_exl3_unipc8.mp4)<br>**`1,900.9 s`** DiT · `32m 22s` wall<br>[MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/ref2v_cara_nightcar_1mp_3090_exl3_unipc8.mp4) |
+| **Pure T2V · Car Speech**<br>`720×1280` · `8.0 s` · `25 fps` · seed `42`<br>Text prompt only<br>Zero `--ref` · zero `--first-frame` | `720×1280`<br>[<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/previews/t2v_car_1mp_nvfp4_unipc8.gif" width="165" alt="Car Speech PRO 6000 NVFP4 8-step UniPC">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/t2v_car_1mp_nvfp4_unipc8.mp4)<br>**`480.8 s`** DiT · `8m 01s`<br>[MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/t2v_car_1mp_nvfp4_unipc8.mp4) | `720×1280`<br>[<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/previews/t2v_car_1mp_nvfp4_16s.gif" width="165" alt="Car Speech PRO 6000 NVFP4 16-step Base">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/t2v_car_1mp_nvfp4_16s.mp4)<br>`957.6 s` DiT · `15m 58s`<br>[MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/t2v_car_1mp_nvfp4_16s.mp4) | `720×1280`<br>[<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/previews/t2v_car_1mp_4090_exl3_unipc8.gif" width="165" alt="Car Speech RTX 4090 UD-EXL3-2.5 8-step UniPC">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/t2v_car_1mp_4090_exl3_unipc8.mp4)<br>**`1,686.7 s`** DiT · `28m 30s` wall · 2 windows<br>[MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/t2v_car_1mp_4090_exl3_unipc8.mp4) | — |
 
-| Input Character Sheet | 720p Pure Ref2V Output · Dynamic-NVFP4 |
-|:---:|:---:|
-| <img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/cara_camel_coat_sheet.jpg" width="340" alt="Cara camel-coat character sheet input reference"><br>Single character sheet passed via `--ref` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/magi2_cara_nightcar_selfie_720p_nvfp4.gif" width="220" alt="MAGI-2 720p Pure Ref2V night-car selfie showcase">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/magi2_cara_nightcar_selfie_720p_nvfp4.mp4)<br>*"Now we can run MAGI-2 directly on one GPU, faster than anyone else. And look how realistic I am."*<br>Zero `--first-frame` · `32.71 s/step` on PRO 6000 · [720p MP4 with audio](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/magi2_cara_nightcar_selfie_720p_nvfp4.mp4) |
-
-**Canonical Scene 10 · `512×896` · 25 fps · 4 GPUs & Quants**
-
-| BF16 Oracle · PRO 6000 | Dynamic-NVFP4 · PRO 6000 | UD-EXL3-2.5 · PRO 6000 | UD-EXL3-2.5 · Single RTX 4090 |
-|:---:|:---:|:---:|:---:|
-| [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/scene10_bf16_oracle.gif" width="175" alt="MAGI-2 Scene 10 BF16 Oracle">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/scene10_bf16_oracle.mp4)<br>**BF16 Oracle** · `43.05 s/step`<br>`965 GB` · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/scene10_bf16_oracle.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/scene10_dynamic_nvfp4_pro6000.gif" width="175" alt="MAGI-2 Scene 10 Dynamic-NVFP4 PRO 6000">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/scene10_dynamic_nvfp4_pro6000.mp4)<br>**Dynamic-NVFP4** · **`13.52 s/step`**<br>**`3.18×`** vs BF16 · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/scene10_dynamic_nvfp4_pro6000.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/scene10_ud_exl3_pro6000.gif" width="175" alt="MAGI-2 Scene 10 UD-EXL3-2.5 PRO 6000">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/scene10_ud_exl3_pro6000.mp4)<br>**UD-EXL3-2.5** · **`16.60 s/step`**<br>**`2.59×`** vs BF16 · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/scene10_ud_exl3_pro6000.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/scene10_ud_exl3_rtx4090.gif" width="175" alt="MAGI-2 Scene 10 UD-EXL3-2.5 RTX 4090">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/scene10_ud_exl3_rtx4090.mp4)<br>**UD-EXL3-2.5** · **`28.51 s/step`**<br>**`8m 01s`** cold E2E · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/scene10_ud_exl3_rtx4090.mp4) |
-
-**720p Pure T2V · Multi-Accent Speech · Identical Seeds**
-
-| Quant & Speed | British · London Café | Australian · Sydney Coast Walk | Italian-English · Evening Apartment |
-|---|:---:|:---:|:---:|
-| **Dynamic-NVFP4**<br>`280 GB` · **`16.27 s/step`** | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/t2v_british_cafe_720p_nvfp4.gif" width="175" alt="MAGI-2 720p British London Cafe Dynamic-NVFP4">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/t2v_british_cafe_720p_nvfp4.mp4)<br>British English · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/t2v_british_cafe_720p_nvfp4.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/t2v_australian_coast_720p_nvfp4.gif" width="175" alt="MAGI-2 720p Australian Sydney Coast Walk Dynamic-NVFP4">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/t2v_australian_coast_720p_nvfp4.mp4)<br>Australian English · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/t2v_australian_coast_720p_nvfp4.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/t2v_italian_apartment_720p_nvfp4.gif" width="175" alt="MAGI-2 720p Italian-English Evening Apartment Dynamic-NVFP4">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/t2v_italian_apartment_720p_nvfp4.mp4)<br>Italian-English · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/t2v_italian_apartment_720p_nvfp4.mp4) |
-| **UD-EXL3-2.5**<br>`170 GB` · `2.556 bpw` | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/t2v_british_cafe_720p_exl3.gif" width="175" alt="MAGI-2 720p British London Cafe UD-EXL3-2.5">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/t2v_british_cafe_720p_exl3.mp4)<br>British English · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/t2v_british_cafe_720p_exl3.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/t2v_australian_coast_720p_exl3.gif" width="175" alt="MAGI-2 720p Australian Sydney Coast Walk UD-EXL3-2.5">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/t2v_australian_coast_720p_exl3.mp4)<br>Australian English · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/t2v_australian_coast_720p_exl3.mp4) | [<img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/t2v_italian_apartment_720p_exl3.gif" width="175" alt="MAGI-2 720p Italian-English Evening Apartment UD-EXL3-2.5">](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/t2v_italian_apartment_720p_exl3.mp4)<br>Italian-English · [MP4](https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/t2v_italian_apartment_720p_exl3.mp4) |
-
-Across all three 720p multi-accent T2V scenes on identical seeds, `UD-EXL3-2.5` holds `|ΔdBFS| = 0.1–0.3 dB` audio loudness parity against `Dynamic-NVFP4`.
+<p align="center">
+  <a href="https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/magi2_cli_preview_4090.mp4">
+    <img src="https://huggingface.co/datasets/sfumato-ai/tela-showcase/resolve/main/magi2-launch/previews/magi2_cli_preview_4090.gif" width="560" alt="Real-time MAGI-2 CLI terminal preview HUD on RTX 4090">
+  </a><br>
+  <em>Real-time <code>--preview on</code> truecolor terminal HUD during a 482B <code>UD-EXL3-2.5</code> render on RTX 4090 · <a href="https://huggingface.co/datasets/sfumato-ai/tela-showcase/blob/main/magi2-launch/magi2_cli_preview_4090.mp4">MP4</a></em>
+</p>
 
 #### MAGI-2 Quickstart Commands
 
-See [`docs/MAGI2_PROMPT_GUIDE.md`](docs/MAGI2_PROMPT_GUIDE.md) for the exact SandAI structured JSON prompt format, reference slot names such as `figure_1`, `video_1`, and `audio_1`, and all 540p and 720p presets.
+See [`docs/MAGI2_PROMPT_GUIDE.md`](docs/MAGI2_PROMPT_GUIDE.md) for the exact SandAI structured JSON prompt format, reference slot names such as `figure_1`, `video_1`, and `audio_1`, and all 540p and 720p presets. Compiled C++ defaults remain `540p`, `--sampler euler --steps 16 --spark off`, so pass `--resolution 720p --sampler unipc --steps 8 --spark on` explicitly.
 
 ```bash
 # 1. Download weights: pick Dynamic-NVFP4 for Blackwell or UD-EXL3-2.5 for all GPUs
 export MAGI2_DIR="${TELA_MODELS:-$HOME/.tela/models}/magi2"
 mkdir -p "$MAGI2_DIR"
 
-# Option A: Blackwell sm_120 / sm_121 (280 GB, fastest native FP4)
+# Option A: Blackwell sm_120 / sm_121 — 280 GB, fastest native FP4
 huggingface-cli download sfumato-ai/MAGI-2-Dynamic-NVFP4 --local-dir "$MAGI2_DIR/ckpt"
 
-# Option B: All GPUs — RTX 3090 / 4090 / 5090 / PRO 6000 (170 GB, smallest download)
+# Option B: All GPUs — RTX 3090 / 4090 / 5090 / PRO 6000, 170 GB, smallest download
 huggingface-cli download sfumato-ai/MAGI-2-UD-EXL3-2.5 --local-dir "$MAGI2_DIR/ckpt"
 
 # Companion encoders and decoders: Qwen3.5-27B tokenizer, Turbo-VAED, Wan2.2 VAE, EAR-VAE
 huggingface-cli download Qwen/Qwen3.5-27B tokenizer.json config.json --local-dir "$MAGI2_DIR/qwen35-meta"
 huggingface-cli download sand-ai/MAGI-2-TurboVAED model.safetensors config.json --local-dir "$MAGI2_DIR/turbo-vaed"
 huggingface-cli download Comfy-Org/Wan_2.2_ComfyUI_Repackaged split_files/vae/wan2.2_vae.safetensors --local-dir "$MAGI2_DIR/wan22-vae"
-# Also place qwen3.5_27b_w4a8_int.safetensors (or unsloth/Qwen3.5-27B-GGUF Q4_K_M for T2V)
+# Also place qwen3.5_27b_w4a8_int.safetensors — or unsloth/Qwen3.5-27B-GGUF Q4_K_M + mmproj-BF16.gguf —
 # and ear_vae_44k.safetensors under "$MAGI2_DIR/".
 
 export MAGI2_COMMON=(
@@ -161,46 +166,52 @@ export MAGI2_COMMON=(
   --audio-latent-stats "$MAGI2_DIR/ckpt/audio_latent_stats.safetensors"
 )
 
-# 2. Text-to-Video with official SandAI JSON prompt (540p or 720p, 9:16 or 16:9)
+# 2. Pure Text-to-Video at 720p with 8-step UniPC and Spark
 tela render "${MAGI2_COMMON[@]}" \
   --prompt @scene.json \
-  --resolution 720p --aspect-ratio 16:9 --fps 25.0 --seconds 5.0 \
-  --steps 16 --shift 7 --audio-shift 3 --spark on --seed 42 \
+  --resolution 720p --aspect-ratio 9:16 --fps 25.0 --seconds 5.0 \
+  --sampler unipc --steps 8 --shift 7 --audio-shift 3 --spark on --seed 42 \
   -o magi2_t2v_720p.mp4
 
-# 3. Reference-to-Video with character sheet (reference as figure_1 in scene.json)
+# 3. Character Reference-to-Video using figure_1 in scene_ref2v.json
 tela render "${MAGI2_COMMON[@]}" \
   --ref character_sheet.png --prompt @scene_ref2v.json \
   --resolution 720p --aspect-ratio 9:16 --fps 25.0 --seconds 5.0 \
-  --steps 16 --shift 7 --audio-shift 3 --spark on --seed 42 \
+  --sampler unipc --steps 8 --shift 7 --audio-shift 3 --spark on --seed 926 \
   -o magi2_ref2v_720p.mp4
 
-# 4. Image-to-Video pinning frame 0
+# 4. Motion-Guided Video-to-Video transferring figure_1 onto guide.mp4
+tela render "${MAGI2_COMMON[@]}" \
+  --ref character_sheet.png --ref guide.mp4 --audio forced --prompt @scene_vref2v.json \
+  --resolution 720p --aspect-ratio 9:16 --fps 25.0 --seconds 5.0 \
+  --sampler unipc --steps 8 --shift 7 --audio-shift 3 --spark on --seed 1491 \
+  -o magi2_vref2v_720p.mp4
+
+# 5. First-Frame Image-to-Video pinning frame 0
 tela render "${MAGI2_COMMON[@]}" \
   --first-frame start.png --prompt @scene_i2v.json \
-  --resolution 540p --aspect-ratio 9:16 --fps 25.0 --seconds 5.0 \
-  --steps 16 --shift 7 --audio-shift 3 --spark on --seed 42 \
-  -o magi2_i2v.mp4
+  --resolution 720p --aspect-ratio 3:4 --fps 25.0 --seconds 3.12 \
+  --sampler unipc --steps 8 --shift 7 --audio-shift 3 --spark on --seed 1494 \
+  -o magi2_i2v_720p.mp4
 
-# 5. Fast 6-step preview with DMD2 LoRA
+# 6a. Low-VRAM 12 GB GPU / 32 GB host RAM floor with UD-EXL3-2.5
 tela render "${MAGI2_COMMON[@]}" \
-  --lora magi2_dmd2_v4_4-6step_WIP_g0120.safetensors:1.0 \
-  --ref character_sheet.png --prompt @scene_ref2v.json \
-  --resolution 540p --aspect-ratio 9:16 --fps 25.0 --seconds 5.0 \
-  --steps 6 --shift 7 --audio-shift 3 --spark on --seed 42 \
-  -o magi2_dmd2_6step.mp4
+  --vram-budget 12gb --ram-budget 32gb --prompt @scene.json \
+  --resolution 720p --aspect-ratio 9:16 --fps 25.0 --seconds 5.0 \
+  --sampler unipc --steps 8 --shift 7 --audio-shift 3 --spark on --seed 42 \
+  -o magi2_12gb_720p.mp4
 
-# 6. Consumer 24 GB GPU (RTX 4090 / RTX 3090) with UD-EXL3-2.5 and automatic 3-tier streaming
+# 6b. Consumer 24 GB GPU on a 62 GB host RAM machine with UD-EXL3-2.5
 tela render "${MAGI2_COMMON[@]}" \
-  --ram-budget 48gb --prompt @scene.json \
-  --resolution 540p --aspect-ratio 9:16 --fps 25.0 --seconds 5.0 \
-  --steps 16 --shift 7 --audio-shift 3 --spark on --seed 42 \
-  -o magi2_24gb.mp4
+  --ram-budget 44gb --prompt @scene.json \
+  --resolution 720p --aspect-ratio 9:16 --fps 25.0 --seconds 5.0 \
+  --sampler unipc --steps 8 --shift 7 --audio-shift 3 --spark on --seed 42 \
+  -o magi2_24gb_720p.mp4
 
 # 7. Persistent HTTP server with 0.03 s warm incremental reload and zero-leak /free
 tela serve "${MAGI2_COMMON[@]}" \
-  --resolution 540p --aspect-ratio 9:16 --fps 25.0 --seconds 5.0 \
-  --steps 16 --shift 7 --audio-shift 3 --spark on \
+  --resolution 720p --aspect-ratio 9:16 --fps 25.0 --seconds 5.0 \
+  --sampler unipc --steps 8 --shift 7 --audio-shift 3 --spark on \
   --listen 127.0.0.1:8765
 
 # Reclaim all VRAM and host pins cleanly when idle
