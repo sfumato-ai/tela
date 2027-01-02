@@ -23,6 +23,8 @@
 #include <functional>
 #include <limits>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace engine = tela::engine;
@@ -1680,7 +1682,7 @@ TEST_NOINLINE void test_quant_parsing() {
   require(preset_error("quant=vae-video-enc=fp16\nquant=attn-dense=int8\n").empty(), "quant works in preset files");
 }
 
-void test_stop_preview_options() {
+TEST_NOINLINE void test_stop_preview_options() {
   const engine::Family* h3 = nullptr;
   for (const engine::Family& f : engine::families()) {
     if (std::string_view(f.name) == "h3") h3 = &f;
@@ -1729,6 +1731,108 @@ void test_stop_preview_options() {
             "model::parse rejects incompatible stop-after-step combination");
     require(!check::error_of([&] { (void)model::parse(engine::parse(bad_combo)); }).empty(),
             "engine::Options -> model::parse rejects incompatible stop-after-step combination");
+  }
+}
+
+TEST_NOINLINE void test_duplicate_lora_resolution(
+    const fs::path& pika_file, const fs::path& pika_link, bool has_symlink, const fs::path& def_preset,
+    std::span<const tela::parse::ModelRoot> roots,
+    const std::function<std::string(const std::function<void()>&)>& capture_stderr,
+    const std::function<std::size_t(std::string_view, std::string_view)>& count_substr) {
+  {
+    const std::string abs_arg = "lora=" + pika_file.string() + ":1.5:branch";
+    const std::vector<std::string_view> args = {
+        "checkpoint=base.safetensors",
+        "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.5",
+        abs_arg,
+    };
+    const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
+    model::Options m = model::parse(eng, false);
+    const std::string err = capture_stderr([&] { engine::resolve_loras(m, roots, true); });
+    const std::string want_warn =
+        "warning: duplicate LoRA 'pika_h3_flex_ref2va_v1_bf16.safetensors' skipped (already loaded); "
+        "to increase strength use --lora pika_h3_flex_ref2va_v1_bf16.safetensors:<strength>, e.g. :2.0";
+    require(m.loras.size() == 1 && m.loras[0].strength == 1.5f && m.loras[0].apply == lora::Apply::branch &&
+                count_substr(err, want_warn) == 1,
+            "duplicate explicit LoRA keeps last entry and emits exact warning once, got:\n" + err);
+  }
+
+  {
+    const std::vector<std::string_view> gated_args = {
+        "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.8:branch:sigma=0.76..1.0:blocks=0..41",
+    };
+    const engine::Options eng_gated = engine::parse_with_auto_preset(gated_args, {}, true, def_preset);
+    model::Options m_gated = model::parse(eng_gated, false);
+    const std::string err_gated = capture_stderr([&] { engine::resolve_loras(m_gated, roots, true); });
+    require(m_gated.loras.size() == 1 && m_gated.auto_preset_lora_count == 0 &&
+                std::fabs(m_gated.loras[0].strength - 0.8f) < 1e-6f &&
+                std::fabs(m_gated.loras[0].sigma.lo - 0.76f) < 1e-6f &&
+                m_gated.loras[0].blocks.active &&
+                err_gated.find("warning: duplicate LoRA") == std::string::npos,
+            "auto-preset Pika superseded by explicit sigma+blocks override without double-stacking");
+
+    const std::vector<std::string_view> split_args = {
+        "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.8:branch:sigma=0.76..1.0:blocks=0..41",
+        "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.3:branch:sigma=0.0..0.75:blocks=0..41",
+    };
+    const engine::Options eng_split = engine::parse_with_auto_preset(split_args, {}, true, def_preset);
+    model::Options m_split = model::parse(eng_split, false);
+    const std::string err_split = capture_stderr([&] { engine::resolve_loras(m_split, roots, true); });
+    require(m_split.loras.size() == 2 && m_split.auto_preset_lora_count == 0 &&
+                err_split.find("warning: duplicate LoRA") == std::string::npos,
+            "auto-preset Pika superseded cleanly by two explicit sigma regimes (not 3)");
+  }
+
+  if (has_symlink) {
+    const std::string abs_arg = "lora=" + pika_file.string() + ":0.8";
+    const std::string sym_arg = "lora=" + pika_link.string() + ":2.0";
+    const std::vector<std::string_view> args = {
+        "checkpoint=base.safetensors",
+        "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.4",
+        abs_arg,
+        sym_arg,
+    };
+    const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
+    model::Options m = model::parse(eng, false);
+    const std::string err = capture_stderr([&] { engine::resolve_loras(m, roots, true); });
+    require(m.loras.size() == 1 && m.loras[0].strength == 2.0f &&
+                count_substr(err, "warning: duplicate LoRA") == 1,
+            "3x duplicate LoRA (bare + abs + symlink) keeps last and emits warning once");
+  }
+
+  {
+    const std::vector<std::string_view> args = {
+        "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.6",
+        "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1.4",
+    };
+    const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
+    model::Options m = model::parse(eng, false);
+    const std::string err = capture_stderr([&] { engine::resolve_loras(m, roots, true); });
+    require(m.loras.size() == 1 && m.loras[0].strength == 1.4f && m.auto_preset_lora_count == 0 &&
+                count_substr(err, "warning: duplicate LoRA") == 1,
+            "auto-preset + 2 explicit Pika keeps last explicit and warns once");
+  }
+
+  {
+    const std::vector<std::string_view> auto_style = {"lora=style.safetensors:0.4"};
+    const engine::Options eng1 = engine::parse_with_auto_preset(auto_style, {}, true, def_preset);
+    model::Options m1 = model::parse(eng1, false);
+    const std::string err1 = capture_stderr([&] { engine::resolve_loras(m1, roots, true); });
+    require(m1.loras.size() == 2 && m1.auto_preset_lora_count == 1 &&
+                err1.find("warning: duplicate LoRA") == std::string::npos,
+            "auto-preset + distinct style LoRA preserves both with zero warning");
+
+    const std::vector<std::string_view> two_explicit = {
+        "checkpoint=base.safetensors",
+        "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1.0",
+        "lora=style.safetensors:0.4",
+    };
+    const engine::Options eng2 = engine::parse_with_auto_preset(two_explicit, {}, true, def_preset);
+    model::Options m2 = model::parse(eng2, false);
+    const std::string err2 = capture_stderr([&] { engine::resolve_loras(m2, roots, true); });
+    require(m2.loras.size() == 2 && m2.auto_preset_lora_count == 0 && m2.loras[0].strength == 1.0f &&
+                m2.loras[1].strength == 0.4f && err2.find("warning: duplicate LoRA") == std::string::npos,
+            "two distinct explicit LoRAs preserved untouched with zero warning");
   }
 }
 
@@ -1825,28 +1929,31 @@ int main(int argc, char** argv) {
             "step-cache=reuse keeps explicit reuse_blocks");
     require(parse({"step-cache=reuse", "step-cache=off"}).attention.reuse_blocks == 0,
             "step-cache=off resets reuse_blocks to 0");
-    require(base.text_precision == tela::text_encoder::WeightPrecision::int8 &&
-                !base.has_explicit_text_precision &&
-                parse({"quant=text=int4"}).text_precision == tela::text_encoder::WeightPrecision::w4a8 &&
-                parse({"quant=text=int4"}).text_encoder == model::k_text_w4a8_file &&
-                parse({"quant=text=w4a8"}).text_precision == tela::text_encoder::WeightPrecision::w4a8 &&
-                parse({"quant=text=w4a8"}).text_encoder == model::k_text_w4a8_file &&
-                parse({"quant=text=w4a16"}).text_precision == tela::text_encoder::WeightPrecision::int4 &&
-                parse({"quant=text=w4a16"}).text_encoder == model::k_text_int8_file &&
-                parse({"quant=text=nvfp4"}).text_precision == tela::text_encoder::WeightPrecision::nvfp4 &&
-                parse({"quant=text=nvfp4"}).text_encoder == model::k_text_nvfp4_file &&
-                parse({"quant=text=nvfp4a8"}).text_precision == tela::text_encoder::WeightPrecision::nvfp4a8 &&
-                parse({"quant=text=nvfp4a8"}).text_encoder == model::k_text_nvfp4_file &&
-                parse({"quant=text=bf16"}).text_precision == tela::text_encoder::WeightPrecision::bf16 &&
-                parse({"quant=text=bf16"}).text_encoder == model::k_text_bf16_file &&
-                !parse({"quant=text=nvfp4", "quant=text=auto"}).has_explicit_text_precision &&
-                parse({"text-encoder=custom.safetensors", "quant=text=int4"}).text_encoder == "custom.safetensors" &&
-                parse({"text-encoder=custom.safetensors", "quant=text=w4a8"}).text_encoder == "custom.safetensors" &&
-                parse({"text-encoder=custom.safetensors", "quant=text=w4a16"}).text_encoder == "custom.safetensors" &&
-                parse({"text-encoder=custom.safetensors", "quant=text=nvfp4"}).text_encoder == "custom.safetensors" &&
-                parse({"quant=text=int4", "quant=text=int8"}).text_precision == tela::text_encoder::WeightPrecision::int8 &&
-                parse({"quant=text=w4a16", "quant=text=int8"}).text_precision == tela::text_encoder::WeightPrecision::int8,
-            "quant=text=auto|int8|int4|w4a8|w4a16|nvfp4|nvfp4a8|bf16 toggles text precision and default checkpoint");
+    require(base.text_precision == tela::text_encoder::WeightPrecision::int8 && !base.has_explicit_text_precision,
+            "default text precision is int8 without explicit override");
+    for (const auto& [arg, want_prec, want_ckpt] :
+         std::initializer_list<std::tuple<const char*, tela::text_encoder::WeightPrecision, std::string_view>>{
+             {"quant=text=int4", tela::text_encoder::WeightPrecision::w4a8, model::k_text_w4a8_file},
+             {"quant=text=w4a8", tela::text_encoder::WeightPrecision::w4a8, model::k_text_w4a8_file},
+             {"quant=text=w4a16", tela::text_encoder::WeightPrecision::int4, model::k_text_int8_file},
+             {"quant=text=nvfp4", tela::text_encoder::WeightPrecision::nvfp4, model::k_text_nvfp4_file},
+             {"quant=text=nvfp4a8", tela::text_encoder::WeightPrecision::nvfp4a8, model::k_text_nvfp4_file},
+             {"quant=text=bf16", tela::text_encoder::WeightPrecision::bf16, model::k_text_bf16_file},
+         }) {
+      const model::Options tq = parse({arg});
+      require(tq.text_precision == want_prec && tq.text_encoder == want_ckpt,
+              std::string(arg) + " toggles text precision and default checkpoint");
+    }
+    require(!parse({"quant=text=nvfp4", "quant=text=auto"}).has_explicit_text_precision,
+            "quant=text=auto clears explicit text precision");
+    for (const char* qarg : {"quant=text=int4", "quant=text=w4a8", "quant=text=w4a16", "quant=text=nvfp4"}) {
+      require(parse({"text-encoder=custom.safetensors", qarg}).text_encoder == "custom.safetensors",
+              std::string("explicit text-encoder survives ") + qarg);
+    }
+    require(parse({"quant=text=int4", "quant=text=int8"}).text_precision == tela::text_encoder::WeightPrecision::int8,
+            "quant=text=int8 overrides int4");
+    require(parse({"quant=text=w4a16", "quant=text=int8"}).text_precision == tela::text_encoder::WeightPrecision::int8,
+            "quant=text=int8 overrides w4a16");
     test_text_int4_ux();
     test_ref_tokens_window_audio(base);
 
@@ -2697,15 +2804,20 @@ int main(int argc, char** argv) {
         require(tela::parse::default_gpu_limit() == 100, "TELA_GPU_LIMIT=auto resolves to 100");
 
         require(parse({}).attention.ref_cache == plan::RefCache::off, "ref-cache defaults to off");
-        require(parse({"ref-cache=dna"}).attention.ref_cache == plan::RefCache::on &&
-                    parse({"ref_cache=on"}).attention.ref_cache == plan::RefCache::on &&
-                    parse({"ref-cache=auto"}).attention.ref_cache == plan::RefCache::auto_ &&
-                    parse({"ref-cache=off"}).attention.ref_cache == plan::RefCache::off &&
-                    parse({"ref-cache=dna:0,3"}).attention.ref_cache == plan::RefCache::steps &&
-                    parse({"ref-cache=dna:0,3"}).attention.ref_cache_mask == ((1ULL << 0) | (1ULL << 3)) &&
-                    parse({"ref-cache=0,6,12"}).attention.ref_cache == plan::RefCache::steps &&
-                    parse({"ref-cache=0,6,12"}).attention.ref_cache_mask == ((1ULL << 0) | (1ULL << 6) | (1ULL << 12)),
-                "ref-cache parses off, auto, dna, on, dna:<steps>, and bare <steps>");
+        for (const auto& [arg, want_mode, want_mask] :
+             std::initializer_list<std::tuple<const char*, plan::RefCache, std::uint64_t>>{
+                 {"ref-cache=dna", plan::RefCache::on, 0ULL},
+                 {"ref_cache=on", plan::RefCache::on, 0ULL},
+                 {"ref-cache=auto", plan::RefCache::auto_, 0ULL},
+                 {"ref-cache=off", plan::RefCache::off, 0ULL},
+                 {"ref-cache=dna:0,3", plan::RefCache::steps, (1ULL << 0) | (1ULL << 3)},
+                 {"ref-cache=0,6,12", plan::RefCache::steps, (1ULL << 0) | (1ULL << 6) | (1ULL << 12)},
+             }) {
+          const model::Options rc = parse({arg});
+          require(rc.attention.ref_cache == want_mode &&
+                      (want_mode != plan::RefCache::steps || rc.attention.ref_cache_mask == want_mask),
+                  std::string(arg) + " parses ref-cache mode and mask");
+        }
         for (const char* bad_rc : {"ref-cache=bogus", "ref-cache=dna:", "ref-cache=dna:0,,3",
                                    "ref-cache=dna:-1", "ref-cache=dna:64", "ref-cache=off:0"})
           expect_rejected(bad_rc, "ref-cache");
@@ -3280,12 +3392,19 @@ int main(int argc, char** argv) {
                 "--help lists remake/pins/keyframe-until/gpu-limit without short-edge");
 
         require(base.gpu_limit == 100 && !base.has_explicit_gpu_limit, "gpu-limit defaults to 100");
-        require(parse({"gpu-limit=50"}).gpu_limit == 50 && parse({"gpu-limit=60%"}).gpu_limit == 60 &&
-                    parse({"gpu_limit=10"}).gpu_limit == 10 && parse({"gpu-limit=10%"}).gpu_limit == 10 &&
-                    parse({"gpu-limit=100"}).gpu_limit == 100 && parse({"gpu-limit=100%"}).gpu_limit == 100 &&
-                    parse({"gpu-limit=off"}).gpu_limit == 100 && parse({"gpu-limit=AUTO"}).gpu_limit == 100 &&
-                    parse({"gpu-limit=60"}).has_explicit_gpu_limit,
-                "gpu-limit parses 10..100[%], off, and auto");
+        for (const auto& [arg, want_lim] : std::initializer_list<std::pair<const char*, int>>{
+                 {"gpu-limit=50", 50},
+                 {"gpu-limit=60%", 60},
+                 {"gpu_limit=10", 10},
+                 {"gpu-limit=10%", 10},
+                 {"gpu-limit=100", 100},
+                 {"gpu-limit=100%", 100},
+                 {"gpu-limit=off", 100},
+                 {"gpu-limit=AUTO", 100},
+             }) {
+          require(parse({arg}).gpu_limit == want_lim, std::string(arg) + " parses gpu-limit");
+        }
+        require(parse({"gpu-limit=60"}).has_explicit_gpu_limit, "gpu-limit=60 marks explicit");
         const model::Options gl_reset = parse({"reset=on"}, parse({"gpu-limit=50"}));
         require(gl_reset.gpu_limit == 100 && !gl_reset.has_explicit_gpu_limit, "reset=on clears gpu_limit");
         for (const char* bad_gl : {"gpu-limit=", "gpu-limit=9", "gpu-limit=9%", "gpu-limit=0", "gpu-limit=-10",
@@ -3480,101 +3599,7 @@ int main(int argc, char** argv) {
             }
           }
 
-          {
-            const std::string abs_arg = "lora=" + pika_file.string() + ":1.5:branch";
-            const std::vector<std::string_view> args = {
-                "checkpoint=base.safetensors",
-                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.5",
-                abs_arg,
-            };
-            const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
-            model::Options m = model::parse(eng, false);
-            const std::string err = capture_stderr([&] { engine::resolve_loras(m, roots, true); });
-            const std::string want_warn =
-                "warning: duplicate LoRA 'pika_h3_flex_ref2va_v1_bf16.safetensors' skipped (already loaded); "
-                "to increase strength use --lora pika_h3_flex_ref2va_v1_bf16.safetensors:<strength>, e.g. :2.0";
-            require(m.loras.size() == 1 && m.loras[0].strength == 1.5f && m.loras[0].apply == lora::Apply::branch &&
-                        count_substr(err, want_warn) == 1,
-                    "duplicate explicit LoRA keeps last entry and emits exact warning once, got:\n" + err);
-          }
-
-          {
-            const std::vector<std::string_view> gated_args = {
-                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.8:branch:sigma=0.76..1.0:blocks=0..41",
-            };
-            const engine::Options eng_gated = engine::parse_with_auto_preset(gated_args, {}, true, def_preset);
-            model::Options m_gated = model::parse(eng_gated, false);
-            const std::string err_gated = capture_stderr([&] { engine::resolve_loras(m_gated, roots, true); });
-            require(m_gated.loras.size() == 1 && m_gated.auto_preset_lora_count == 0 &&
-                        std::fabs(m_gated.loras[0].strength - 0.8f) < 1e-6f &&
-                        std::fabs(m_gated.loras[0].sigma.lo - 0.76f) < 1e-6f &&
-                        m_gated.loras[0].blocks.active &&
-                        err_gated.find("warning: duplicate LoRA") == std::string::npos,
-                    "auto-preset Pika superseded by explicit sigma+blocks override without double-stacking");
-
-            const std::vector<std::string_view> split_args = {
-                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.8:branch:sigma=0.76..1.0:blocks=0..41",
-                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.3:branch:sigma=0.0..0.75:blocks=0..41",
-            };
-            const engine::Options eng_split = engine::parse_with_auto_preset(split_args, {}, true, def_preset);
-            model::Options m_split = model::parse(eng_split, false);
-            const std::string err_split = capture_stderr([&] { engine::resolve_loras(m_split, roots, true); });
-            require(m_split.loras.size() == 2 && m_split.auto_preset_lora_count == 0 &&
-                        err_split.find("warning: duplicate LoRA") == std::string::npos,
-                    "auto-preset Pika superseded cleanly by two explicit sigma regimes (not 3)");
-          }
-
-          if (!sym_ec) {
-            const std::string abs_arg = "lora=" + pika_file.string() + ":0.8";
-            const std::string sym_arg = "lora=" + pika_link.string() + ":2.0";
-            const std::vector<std::string_view> args = {
-                "checkpoint=base.safetensors",
-                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.4",
-                abs_arg,
-                sym_arg,
-            };
-            const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
-            model::Options m = model::parse(eng, false);
-            const std::string err = capture_stderr([&] { engine::resolve_loras(m, roots, true); });
-            require(m.loras.size() == 1 && m.loras[0].strength == 2.0f &&
-                        count_substr(err, "warning: duplicate LoRA") == 1,
-                    "3x duplicate LoRA (bare + abs + symlink) keeps last and emits warning once");
-          }
-
-          {
-            const std::vector<std::string_view> args = {
-                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:0.6",
-                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1.4",
-            };
-            const engine::Options eng = engine::parse_with_auto_preset(args, {}, true, def_preset);
-            model::Options m = model::parse(eng, false);
-            const std::string err = capture_stderr([&] { engine::resolve_loras(m, roots, true); });
-            require(m.loras.size() == 1 && m.loras[0].strength == 1.4f && m.auto_preset_lora_count == 0 &&
-                        count_substr(err, "warning: duplicate LoRA") == 1,
-                    "auto-preset + 2 explicit Pika keeps last explicit and warns once");
-          }
-
-          {
-            const std::vector<std::string_view> auto_style = {"lora=style.safetensors:0.4"};
-            const engine::Options eng1 = engine::parse_with_auto_preset(auto_style, {}, true, def_preset);
-            model::Options m1 = model::parse(eng1, false);
-            const std::string err1 = capture_stderr([&] { engine::resolve_loras(m1, roots, true); });
-            require(m1.loras.size() == 2 && m1.auto_preset_lora_count == 1 &&
-                        err1.find("warning: duplicate LoRA") == std::string::npos,
-                    "auto-preset + distinct style LoRA preserves both with zero warning");
-
-            const std::vector<std::string_view> two_explicit = {
-                "checkpoint=base.safetensors",
-                "lora=pika_h3_flex_ref2va_v1_bf16.safetensors:1.0",
-                "lora=style.safetensors:0.4",
-            };
-            const engine::Options eng2 = engine::parse_with_auto_preset(two_explicit, {}, true, def_preset);
-            model::Options m2 = model::parse(eng2, false);
-            const std::string err2 = capture_stderr([&] { engine::resolve_loras(m2, roots, true); });
-            require(m2.loras.size() == 2 && m2.auto_preset_lora_count == 0 && m2.loras[0].strength == 1.0f &&
-                        m2.loras[1].strength == 0.4f && err2.find("warning: duplicate LoRA") == std::string::npos,
-                    "two distinct explicit LoRAs preserved untouched with zero warning");
-          }
+          test_duplicate_lora_resolution(pika_file, pika_link, !sym_ec, def_preset, roots, capture_stderr, count_substr);
 
           test_multi_audio_and_dry_run(scratch, h3_bin, custom_preset);
           test_doctor_diagnostics(scratch, h3_bin, argc, argv);

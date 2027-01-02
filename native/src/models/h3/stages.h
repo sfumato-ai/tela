@@ -109,6 +109,10 @@ struct Canvas {
   std::vector<float> mask;
   std::vector<float> audio_latent;
   std::vector<float> audio_state;
+  std::vector<float> video_xt;
+  std::vector<float> video_eps;
+  int step_index = -1;
+  float sigma = -1.f;
   int t = 0, h = 0, w = 0;
   int audio_t = 0;
   bool empty() const noexcept { return latent.empty(); }
@@ -179,6 +183,7 @@ struct PackSettings {
   bool is_facefix = false;
   bool is_lock_video = false;
   model::GuidanceConfig guidance;
+  model::edit::EditPlan edit;
   std::vector<float> dial_shift;
 
   bool is_prompt_sheet(std::size_t i) const noexcept {

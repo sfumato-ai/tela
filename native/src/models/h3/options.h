@@ -100,6 +100,9 @@ struct Options : engine::Options {
   int stop_after_step = 0;
   bool stop_preview = false;
   std::filesystem::path save_request;
+  std::filesystem::path save_step_state;
+  std::string prompt_source;
+  std::vector<int> preview_steps;
   std::filesystem::path plato_key;
   std::filesystem::path first_frame;
   std::filesystem::path last_frame;

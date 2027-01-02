@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <limits>
 #include <numbers>
@@ -111,6 +112,16 @@ void validate_data(const Data& d, std::string_view tag) {
     if (!std::ranges::all_of(d.audio_state, [](float v) { return std::isfinite(v); }))
       fail(tag, "'audio_state' contains non-finite values");
   }
+  if (!d.video_xt.empty()) {
+    if (d.video_xt.size() != vcount) fail(tag, "'video_xt' element count mismatch");
+    if (!std::ranges::all_of(d.video_xt, [](float v) { return std::isfinite(v); }))
+      fail(tag, "'video_xt' contains non-finite values");
+  }
+  if (!d.video_eps.empty()) {
+    if (d.video_eps.size() != vcount) fail(tag, "'video_eps' element count mismatch");
+    if (!std::ranges::all_of(d.video_eps, [](float v) { return std::isfinite(v); }))
+      fail(tag, "'video_eps' contains non-finite values");
+  }
   if (d.audio.empty() && d.audio_state.empty() && d.info.audio_t != 0)
     fail(tag, "'audio_t' is non-zero with empty audio tensors");
 }
@@ -198,6 +209,31 @@ Info probe(const Safetensors& st, std::string_view tag) {
     info.audio_t = st_t;
     info.has_audio_state = true;
   }
+  for (const char* opt_v : {"video_xt", "video_eps"}) {
+    if (!st.has(opt_v)) continue;
+    const TensorView& tv = st.at(opt_v);
+    if (!is_float_dtype(tv.dtype)) fail(tag, std::format("needs F32, F16 or BF16 '{}' values", opt_v));
+    if (tv.shape != vinfo.shape)
+      fail(tag, std::format("'{}' shape {} does not match 'video' shape {}", opt_v, format_shape(tv.shape),
+                            format_shape(vinfo.shape)));
+    info.has_step_state = true;
+  }
+  if (st.has("step_index")) {
+    const TensorView& sv = st.at("step_index");
+    if (sv.dtype != Dtype::i64 || !sv.shape.empty() || sv.bytes != sizeof(std::int64_t) || sv.data == nullptr)
+      fail(tag, "'step_index' must be scalar I64");
+    std::int64_t step_i64 = -1;
+    std::memcpy(&step_i64, sv.data, sizeof(step_i64));
+    info.step_index = int(step_i64);
+    info.has_step_state = true;
+  }
+  if (st.has("sigma")) {
+    const TensorView& sg = st.at("sigma");
+    if (!is_float_dtype(sg.dtype) || !sg.shape.empty()) fail(tag, "'sigma' must be scalar float");
+    info.sigma = read_as<float>(st, "sigma").front();
+    if (!std::isfinite(info.sigma)) fail(tag, "'sigma' must be finite");
+    info.has_step_state = true;
+  }
   return info;
 }
 
@@ -219,6 +255,8 @@ Data read(const Safetensors& st, std::string_view tag) {
     const std::size_t scount = checked_audio_count(out.info.audio_t, tag);
     out.audio_state = read_checked_floats(st, "audio_state", scount, tag);
   }
+  if (st.has("video_xt")) out.video_xt = read_checked_floats(st, "video_xt", vcount, tag);
+  if (st.has("video_eps")) out.video_eps = read_checked_floats(st, "video_eps", vcount, tag);
   return out;
 }
 
@@ -247,6 +285,28 @@ void write(const std::filesystem::path& path, const Data& data, std::string_view
                                                    reinterpret_cast<const std::byte*>(data.audio_state.data()),
                                                    data.audio_state.size() * sizeof(float)});
   }
+  if (!data.video_xt.empty()) {
+    tensors.emplace_back("video_xt", TensorView{Dtype::f32,
+                                                {model::latent_channels, data.info.t, data.info.h, data.info.w},
+                                                reinterpret_cast<const std::byte*>(data.video_xt.data()),
+                                                data.video_xt.size() * sizeof(float)});
+  }
+  if (!data.video_eps.empty()) {
+    tensors.emplace_back("video_eps", TensorView{Dtype::f32,
+                                                 {model::latent_channels, data.info.t, data.info.h, data.info.w},
+                                                 reinterpret_cast<const std::byte*>(data.video_eps.data()),
+                                                 data.video_eps.size() * sizeof(float)});
+  }
+  const std::int64_t step_val = std::int64_t(data.info.step_index);
+  if (data.info.step_index >= 0) {
+    tensors.emplace_back(
+        "step_index", TensorView{Dtype::i64, {}, reinterpret_cast<const std::byte*>(&step_val), sizeof(step_val)});
+  }
+  const float sigma_val = data.info.sigma;
+  if (data.info.sigma >= 0.f && std::isfinite(data.info.sigma)) {
+    tensors.emplace_back(
+        "sigma", TensorView{Dtype::f32, {}, reinterpret_cast<const std::byte*>(&sigma_val), sizeof(sigma_val)});
+  }
   std::vector<std::pair<std::string, std::string>> meta = {{"format", "tela_av_latent_v1"}};
   if (!family.empty()) meta.emplace_back("family", std::string(family));
   if (!metadata_json.empty()) meta.emplace_back("tela", std::string(metadata_json));
@@ -257,6 +317,8 @@ SlicePlan plan_slice(const Info& src, int requested_frames, bool from_tail, bool
   validate_info(src, tag);
   if (src.has_audio_state)
     fail(tag, "cannot slice incomplete early-stop latent containing 'audio_state'; finish denoising or use --canvas --resume-step");
+  if (src.has_step_state)
+    fail(tag, "cannot slice incomplete early-stop latent containing step state ('video_xt'); finish denoising or use --canvas --resume-step");
   if (requested_frames < 0) fail(tag, "requested frame count must be non-negative");
   const int raw_frames = requested_frames > 0 ? std::min(src.frames, requested_frames) : src.frames;
   const int snapped = engine::snap_guide_frames(raw_frames);

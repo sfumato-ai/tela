@@ -172,3 +172,22 @@ Unicode data (`utf8proc_data.c`):
 Copyright (c) 1991-2007 Unicode, Inc. All rights reserved. Distributed under
 the Terms of Use in http://www.unicode.org/copyright.html. See full text in
 native/third_party/utf8proc/LICENSE.md.
+
+--------------------------------------------------------------------------------
+8. FreeDirector Reference Algorithms (Apache License 2.0)
+--------------------------------------------------------------------------------
+Location in source tree: native/src/models/h3/edit_ops.{h,cpp},
+  native/src/models/h3/dit_edit.{h,cpp},
+  native/src/models/h3/kernels/edit_ops.{h,cu}
+Upstream: https://github.com/FlashML-org/FreeDirector
+
+The latent-space editing primitives (`Blend` with `HELD_T=0.999` and margin ramp,
+`CoarseLock`, `FlowEdit` + hybrid redraw, chunk-aware `background_fill`, and
+multi-ring exemplar `knn_fill`) are clean-room C++20/CUDA reimplementations
+inspired by FreeDirector (Copyright (c) FlashML-org, Apache License 2.0):
+  https://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software distributed
+under the License is distributed on an "AS IS" BASIS, WITHOUT WARRANTIES OR
+CONDITIONS OF ANY KIND, either express or implied. See the License for the
+specific language governing permissions and limitations under the License.

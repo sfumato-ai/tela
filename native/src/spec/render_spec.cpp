@@ -1112,6 +1112,9 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
     const std::string low = ascii_lower(value);
     if (def->http == engine::HttpMode::deny)
       throw BadRequest("option '" + key + "' is not allowed over HTTP", param, 400, "invalid_value");
+    if (key == "edit" && parse::trim(value).starts_with('@'))
+      throw BadRequest("'@file' edit plans are not allowed over HTTP; pass inline JSON or shorthand", param, 400,
+                       "invalid_value");
     if (def->http == engine::HttpMode::bare_model_id) {
       const bool is_disable = (low == "none" || low == "off");
       if (is_disable && !def->allow_disable)

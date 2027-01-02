@@ -224,6 +224,14 @@ Candid 35mm documentary portrait of the young woman from <Picture 1>, keeping he
     --control /abs/depth.mp4 --ref /abs/sheet.png --frames 73 --size 640x1120 \
     --prompt @/abs/prompt.txt -o /abs/out_controlnet.mp4
   ```
+- **Latent editing (`--edit`, `--prompt-source`, `--preview-steps`, `--save-step-state`):** Single-pass H3 latent editing supporting inversion-free FlowEdit (`--edit flowedit[:redraw=<0..1>][:start=<k>][:seed=<n>] --prompt-source "..."`), `HELD_T=0.999` masked blend with unpin cutoff + ramped margin + `CoarseLock` (`--edit branch:blend-until=6:margin=2:ramp:coarse-lock=3:blur=2`), inline JSON / CLI-only `@plan.json` latent surgery (`move`, `remove`, `mirror`, `retime`, `renoise`, `zoom` with chunk-aware `background_fill` and multi-ring `knn_fill`), selective TAEH3 `--preview-steps 2,3`, and exact `--save-step-state <path.safetensors>` trajectory handoff for `--resume-step`:
+  ```bash
+  tela render --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+    --quant dit=int8 --quant text=int8 --spark on --lora none \
+    --canvas /abs/src.mp4 --mask /abs/mask.png --sampler euler --steps 8 --seed 42 \
+    --edit flowedit:redraw=0.0:start=1 --prompt-source "woman in yellow jacket" \
+    --prompt "woman in crimson leather jacket" -o /abs/flowedit.mp4
+  ```
 - **Composable guidance (`--guidance` & `--slg`):** Single-pass guidance stages for undistilled base H3 (rejected on windowed renders). `--guidance` requires `--cfg > 1.0` and reduces video and audio streams independently — pass comma-separated stages `zero-star[:zero-init]` or `apg[:eta[:norm_thresh[:momentum]]]`, `tcfg`, and `norm=<strength>[:pre|:post]` (`off`/`linear` resets). `--slg` skips DiT blocks `0..49` (`<blocks>[:scale=<f>][:range=<a..b>][:rescale=<0..1>]`, defaults `scale=3.0`, `range=0.01..0.15`, `rescale=0.0`; `off`/`none` disables; incompatible with `--controlnet`):
   ```bash
   tela render --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \

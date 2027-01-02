@@ -204,9 +204,11 @@ std::span<const Sheet> encoded_sheets(const Encoded& e) {
 }
 
 void set_cfg_fields(model::Request& r, const Encoded& e, float cfg_scale) {
-  if (cfg_scale > 1.0f) {
-    if (e.prompt_neg.states.empty() || e.prompt_neg.tags.empty())
+  if (cfg_scale > 1.0f || r.edit.is_flowedit()) {
+    if (e.prompt_neg.states.empty() || e.prompt_neg.tags.empty()) {
+      if (r.edit.is_flowedit()) fail("pack: FlowEdit requires an encoded source prompt (--prompt-source)");
       fail("pack: --cfg > 1.0 requires an encoded negative prompt (--prompt-neg)");
+    }
     r.text_uncond = e.prompt_neg.states;
     r.layout_uncond = build_uncond_layout(r.layout, e.prompt_neg);
     if (r.layout_no_kf.rows > 0) r.layout_uncond_no_kf = build_uncond_layout(r.layout_no_kf, e.prompt_neg);
@@ -721,14 +723,70 @@ void init_request_noise(model::Request& r, const Encoded& e, const Geometry& g, 
                       (settings.diff_diffusion == DiffDiffusion::auto_ && inpaint::has_soft_mask(r.mask_video)));
   const bool resume_audio_state =
       settings.resume_step > 0 && eff_audio == AudioMode::generate && !e.canvas.audio_state.empty();
+  const bool resume_video_state = settings.resume_step > 0 && !e.canvas.video_xt.empty();
+  if (resume_video_state && !e.canvas.video_eps.empty() && e.canvas.video_eps.size() == video_floats)
+    r.noise_video = e.canvas.video_eps;
   const std::vector<float>& video_init =
       (!e.canvas.empty() && !e.canvas.init_latent.empty()) ? e.canvas.init_latent : r.clean_video;
-  r.video = noise_scaling(r.sigmas.front(), r.noise_video, video_init);
+  r.video = resume_video_state ? e.canvas.video_xt : noise_scaling(r.sigmas.front(), r.noise_video, video_init);
   if (audio_floats > 0)
     r.audio = resume_audio_state ? e.canvas.audio_state : noise_scaling(r.sigmas.front(), r.noise_audio, r.clean_audio);
 
   r.sampler = settings.sampler;
   r.guidance = settings.guidance;
+  r.edit = settings.edit;
+  if (r.edit.has_sampler_edit()) {
+    model::edit::validate_plan(r.edit, int(r.sigmas.size()) - 1);
+    const std::size_t hw = std::size_t(r.video_h) * std::size_t(r.video_w);
+    const std::size_t thw = std::size_t(r.video_t) * hw;
+    if (!r.edit.ops.empty() && !e.canvas.empty() && thw > 0) {
+      std::vector<std::uint8_t> bin_mask(thw, 1u);
+      if (!r.mask_video.empty()) {
+        for (std::size_t i = 0; i < thw; ++i) bin_mask[i] = r.mask_video[i] > 0.5f ? 1u : 0u;
+      }
+      const float sigma0 = r.sigmas.front();
+      for (std::size_t oi = 0; oi < r.edit.ops.size(); ++oi) {
+        const model::edit::EditOp& op = r.edit.ops[oi];
+        const std::vector<float> fresh =
+            normal(video_floats, op.seed ^ seed, std::uint32_t(step_noise_stream + 1000u + oi));
+        if (op.kind == model::edit::OpKind::move || op.kind == model::edit::OpKind::zoom) {
+          model::edit::EditOp eff_op = op;
+          if (op.kind == model::edit::OpKind::zoom) eff_op.dx = eff_op.dy = 0.f;
+          const model::edit::MoveResult mr = model::edit::apply_move_op_cpu(
+              r.video, r.noise_video, r.clean_video, sigma0, bin_mask, {}, eff_op, latent_channels, r.video_t,
+              r.video_h, r.video_w, fresh, r.edit_state.plate_clean, r.edit_state.plate_noise,
+              r.edit_state.plate_mask);
+          for (std::size_t i = 0; i < thw; ++i)
+            bin_mask[i] = (mr.moved_mask[i] != 0u || mr.vacated_mask[i] != 0u) ? 1u : 0u;
+        } else if (op.kind == model::edit::OpKind::remove) {
+          (void)model::edit::apply_remove_op_cpu(r.video, r.noise_video, r.clean_video, sigma0, bin_mask, op,
+                                                 latent_channels, r.video_t, r.video_h, r.video_w, fresh,
+                                                 r.edit_state.plate_clean, r.edit_state.plate_noise,
+                                                 r.edit_state.plate_mask);
+        } else if (op.kind == model::edit::OpKind::mirror) {
+          model::edit::apply_mirror_op_cpu(r.video, r.noise_video, bin_mask, op, latent_channels, r.video_t, r.video_h,
+                                           r.video_w);
+        } else if (op.kind == model::edit::OpKind::retime) {
+          model::edit::apply_retime_op_cpu(r.video, r.noise_video, bin_mask, op, latent_channels, r.video_t, r.video_h,
+                                           r.video_w);
+        } else if (op.kind == model::edit::OpKind::renoise) {
+          model::edit::apply_renoise_op_cpu(r.video, r.noise_video, sigma0, bin_mask, op, latent_channels, r.video_t,
+                                            r.video_h, r.video_w, fresh);
+        }
+      }
+      r.mask_video.assign(video_floats, 0.f);
+      for (int ch = 0; ch < latent_channels; ++ch) {
+        for (std::size_t i = 0; i < thw; ++i)
+          r.mask_video[std::size_t(ch) * thw + i] = bin_mask[i] != 0u ? 1.f : 0.f;
+      }
+    }
+    if (r.edit.margin.active() && !r.mask_video.empty() && thw > 0) {
+      std::vector<float> sp_mask(thw, 0.f);
+      for (std::size_t i = 0; i < thw; ++i) sp_mask[i] = r.mask_video[i];
+      r.edit_state.margin_band =
+          model::edit::compute_margin_band(sp_mask, r.video_t, r.video_h, r.video_w, r.edit.margin.width);
+    }
+  }
   const int noises = model::noise_count(settings.sampler, r.sigmas);
   const int audio_noise_offset = resume_audio_state ? settings.resume_step : 0;
   for (int i = 0; i < noises; ++i) {

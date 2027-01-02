@@ -23,6 +23,9 @@ struct Info {
   int frames = 0;
   int audio_t = 0;
   bool has_audio_state = false;
+  bool has_step_state = false;
+  int step_index = -1;
+  float sigma = -1.f;
 
   int width() const noexcept { return w * model::latent_pixels; }
   int height() const noexcept { return h * model::latent_pixels; }
@@ -33,6 +36,8 @@ struct Data {
   std::vector<float> video;
   std::vector<float> audio;
   std::vector<float> audio_state;
+  std::vector<float> video_xt;
+  std::vector<float> video_eps;
 };
 
 struct SlicePlan {

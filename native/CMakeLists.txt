@@ -612,6 +612,7 @@ add_library(tela_h3_dit STATIC
   src/models/h3/step_head.cpp
   src/models/h3/dit.cpp
   src/models/h3/dit_branch.cpp
+  src/models/h3/dit_edit.cpp
   src/models/h3/dit_graph.cpp
   src/models/h3/dit_liteca.cpp
   src/models/h3/dit_quantize.cpp
@@ -620,7 +621,9 @@ add_library(tela_h3_dit STATIC
   src/models/h3/dit_spectral.cpp
   src/models/h3/dit_windowed.cpp
   src/models/h3/dwd_head.cpp
+  src/models/h3/edit_ops.cpp
   src/models/h3/kernels/dit_embed.cu
+  src/models/h3/kernels/edit_ops.cu
   src/models/h3/kernels/liteca_gate.cu
   src/models/h3/kernels/dwd_kernels.cu
 )
@@ -1119,6 +1122,7 @@ if(TELA_TESTS)
   tela_add_test(cpu engine_inpaint tests/cpu/engine/engine_inpaint.cpp tela_engine)
   tela_add_test(cpu h3_av_latent tests/cpu/models/h3_av_latent.cpp tela_cli_support)
   add_dependencies(test_h3_av_latent tela-cli)
+  tela_add_test(cpu h3_edit_ops tests/cpu/models/h3_edit_ops.cpp tela_cli_support)
   tela_add_test(cpu h3_encode_evict_deferral tests/cpu/models/h3_encode_evict_deferral.cpp tela_h3_pipeline tela_qwen3vl RUN_SERIAL)
   tela_add_test(cpu engine_interactions tests/cpu/engine/engine_interactions.cpp tela_cli_support MT RUN_SERIAL)
   tela_add_test(cpu nvenc_fallback_and_concurrency tests/cpu/engine/nvenc_fallback_and_concurrency.cpp tela_engine_util MT RUN_SERIAL)
@@ -1333,6 +1337,7 @@ if(TELA_TESTS)
   tela_add_test(l0 dit_graph_hash_mutates_every_field tests/l0/dit_graph_hash_mutates_every_field.cpp tela_h3_dit SANITIZER_LIFECYCLE)
   tela_add_test(l0 model_sampler tests/l0/model_sampler.cpp tela_h3_dit SANITIZER_KERNEL)
   tela_add_test(l0 h3_prefix_noise_aug_gpu tests/l0/h3_prefix_noise_aug.cpp tela_h3_dit SANITIZER_KERNEL)
+  tela_add_test(l0 h3_edit_kernels tests/l0/h3_edit_kernels.cpp tela_h3_dit SANITIZER_KERNEL)
   tela_add_test(l0 h3_tae_gpu tests/l0/h3_tae_gpu.cpp tela_h3_video_vae SANITIZER_KERNEL)
   tela_add_test(l0 preview_defer_sync tests/l0/preview_defer_sync.cpp tela_cli_support SANITIZER_LIFECYCLE)
   tela_add_test(l0 plan_cache_war tests/l0/plan_cache_war.cu tela_plan SANITIZER_KERNEL)

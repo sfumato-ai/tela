@@ -42,6 +42,10 @@ CanvasState read_latent_canvas(const model::Options& opts, const tela_inputs& ef
   next.encoded.latent = std::move(lat.video);
   next.encoded.audio_latent = std::move(lat.audio);
   next.encoded.audio_state = std::move(lat.audio_state);
+  next.encoded.video_xt = std::move(lat.video_xt);
+  next.encoded.video_eps = std::move(lat.video_eps);
+  next.encoded.step_index = lat.info.step_index;
+  next.encoded.sigma = lat.info.sigma;
   next.encoded.t = lat.info.t;
   next.encoded.h = lat.info.h;
   next.encoded.w = lat.info.w;

@@ -520,7 +520,11 @@ class PipelineObserver final : public model::StepObserver {
       relay_.tae = relay_.try_upgrade_tae(relay_.upgrade_ctx);
       if (relay_.tae) relay_.try_upgrade_tae = nullptr;
     }
-    if (relay_.tae && event.video_x0 && event.video_t > 0 && event.video_h > 0 && event.video_w > 0) {
+    const bool want_preview_step =
+        relay_.preview_steps.empty() ||
+        std::binary_search(relay_.preview_steps.begin(), relay_.preview_steps.end(), event.step);
+    if (want_preview_step && relay_.tae && event.video_x0 && event.video_t > 0 && event.video_h > 0 &&
+        event.video_w > 0) {
       try {
         const tae::DecodeOptions opts{.allow_cuda_graph = relay_.tae_allow_graph,
                                       .max_vram_bytes = relay_.tae_vram_budget};
@@ -1360,6 +1364,7 @@ class H3Pipeline final : public engine::Pipeline {
         s.relay.tae_view = &preview_tae_view_;
         s.relay.tae_view_mu = &preview_mu_;
         s.relay.tae_fps = options_.preview_vae.fps;
+        s.relay.preview_steps = options_.preview_steps;
         s.relay.tae_allow_graph = options_.cuda_graph != plan::CudaGraph::off;
         s.relay.tae_vram_budget = tae_headroom;
         if (tae_dec != nullptr) {
@@ -1400,6 +1405,31 @@ class H3Pipeline final : public engine::Pipeline {
             : model::render(model_, s.request, s.eff_attn, stream);
     out.sample_ms = since_ms(mark);
     if (model_.is_oneshot && model_.heap.used() == 0) is_ready_ = false;
+    if (!options_.save_step_state.empty() && !s.wplan.is_windowed()) {
+      models::h3::av_latent::Data state;
+      state.info.t = s.request.video_t;
+      state.info.h = s.request.video_h;
+      state.info.w = s.request.video_w;
+      state.info.frames = vae::Decoder::output_frames(s.request.video_t);
+      state.info.audio_t = (!dit_res.audio.empty() && s.request.audio_t > 0) ? s.request.audio_t : 0;
+      state.info.has_audio_state = !dit_res.audio_state.empty();
+      state.info.has_step_state = !dit_res.video_xt.empty();
+      state.info.step_index = dit_res.stopped_step;
+      state.info.sigma = dit_res.stopped_sigma;
+      state.video = dit_res.video;
+      if (state.info.audio_t > 0) {
+        state.audio = dit_res.audio;
+        if (s.request.audio_scale != 1.f && s.request.audio_scale != 0.f) {
+          const float inv = 1.f / s.request.audio_scale;
+          for (float& v : state.audio) v *= inv;
+        }
+        state.audio_state = dit_res.audio_state;
+      }
+      state.video_xt = dit_res.video_xt;
+      state.video_eps = dit_res.video_eps;
+      models::h3::av_latent::write(options_.save_step_state, state, "h3");
+      log("edit", "saved step state " + parse::utf8_from_path(options_.save_step_state));
+    }
     if (hessian_cap) {
       gpu::sync_download(stream);
       hessian_cap->finalize(stream);

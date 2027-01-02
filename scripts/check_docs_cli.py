@@ -45,7 +45,7 @@ MEDIA_VALUE_FLAGS = frozenset(
     )
 )
 VIDEO_DEFAULT_FLAGS = frozenset(("dub", "extend", "guide"))
-OUTPUT_PATH_FLAGS = frozenset(("o", "output", "out", "stop-preview", "preview-out"))
+OUTPUT_PATH_FLAGS = frozenset(("o", "output", "out", "stop-preview", "preview-out", "save-step-state"))
 DIR_PATH_FLAGS = frozenset(("models", "work-dir", "spill-dir", "resume-dir", "capture-hessians", "hessians"))
 BUILTIN_PRESETS = frozenset(("default", "anyflow2-ref2va", "anyflow2-t2va", "viggle-remake", "ideogram4.6"))
 SHORT_FLAGS = {"-o": "output", "-i": "input", "-h": "help", "-V": "version"}

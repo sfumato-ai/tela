@@ -15,12 +15,14 @@
 #include "kernels/attn/chunked.h"
 #include "models/common/sampler.h"
 #include "gpu/memory_plan.h"
+#include "models/h3/dit_edit.h"
 #include "models/h3/dit_graph.h"
 #include "models/h3/dit_liteca.h"
 #include "models/h3/dit_spectral.h"
 #include "models/common/spectral_kernels.h"
 #include "models/h3/kernels/dit_embed.h"
 #include "models/h3/kernels/dwd_kernels.h"
+#include "models/h3/kernels/edit_ops.h"
 #include "plan/cache.h"
 
 #include <algorithm>
@@ -108,8 +110,9 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
   std::vector<std::int32_t> audio_head_t(b.audio_head_t ? std::size_t(eval_count) * b.audio_head_stride : 0, 0);
   for (int idx = 0; idx < eval_count; ++idx) {
     const EvalPoint& ev = evals[std::size_t(idx)];
-    const Modulation mod =
-        assign_modulation(request, ev.sigma, diff_threshold_for_step(request.sigmas, ev.step, request.diff_diffusion));
+    const bool unpin = request.edit.blend_until > 0 && ev.step >= request.edit.blend_until;
+    const Modulation mod = assign_modulation(
+        request, ev.sigma, diff_threshold_for_step(request.sigmas, ev.step, request.diff_diffusion), unpin);
     std::copy(mod.timesteps.begin(), mod.timesteps.end(), t.begin() + std::size_t(idx) * b.timesteps);
     std::copy(mod.ranges.begin(), mod.ranges.end(), ranges.begin() + std::size_t(idx) * b.range_count);
     if (b.row_mod)
@@ -407,8 +410,9 @@ std::size_t measure_cfg_arena(const Request& u_req, const plan::Settings& attent
   range_count_out = 0;
   bool use_row_mod = false;
   for (const EvalPoint& ev : evals) {
-    const Modulation mod =
-        assign_modulation(u_req, ev.sigma, diff_threshold_for_step(u_req.sigmas, ev.step, u_req.diff_diffusion));
+    const bool unpin = u_req.edit.blend_until > 0 && ev.step >= u_req.edit.blend_until;
+    const Modulation mod = assign_modulation(
+        u_req, ev.sigma, diff_threshold_for_step(u_req.sigmas, ev.step, u_req.diff_diffusion), unpin);
     range_count_out = std::max(range_count_out, int(mod.ranges.size()));
     use_row_mod = use_row_mod || mod.use_row_mod;
   }
@@ -425,7 +429,7 @@ std::size_t measure_cfg_arena(const Request& u_req, const plan::Settings& attent
 
 std::size_t cfg_vram_bytes(const Request& request, const plan::Settings& attention,
                            std::span<const EvalPoint> evals, std::size_t floats) {
-  if (!request.has_cfg()) return 0;
+  if (!request.needs_cfg_state()) return 0;
   Request u_req = request;
   u_req.layout = request.layout_uncond;
   u_req.layout_no_kf = request.layout_uncond_no_kf;
@@ -466,8 +470,9 @@ void prepare_cfg_state(Model& model, const Request& request, const plan::Setting
   std::vector<std::int32_t> u_row_mod(cfg.row_mod ? std::size_t(eval_count) * cfg.row_mod_stride : 0, 0);
   for (int idx = 0; idx < eval_count; ++idx) {
     const EvalPoint& ev = evals[std::size_t(idx)];
-    const Modulation mod =
-        assign_modulation(cfg.req, ev.sigma, diff_threshold_for_step(cfg.req.sigmas, ev.step, cfg.req.diff_diffusion));
+    const bool unpin = cfg.req.edit.blend_until > 0 && ev.step >= cfg.req.edit.blend_until;
+    const Modulation mod = assign_modulation(
+        cfg.req, ev.sigma, diff_threshold_for_step(cfg.req.sigmas, ev.step, cfg.req.diff_diffusion), unpin);
     std::copy(mod.ranges.begin(), mod.ranges.end(), u_ranges.begin() + std::size_t(idx) * cfg.range_count);
     if (cfg.row_mod)
       std::copy(mod.row_mod.begin(), mod.row_mod.end(), u_row_mod.begin() + std::size_t(idx) * cfg.row_mod_stride);
@@ -755,7 +760,7 @@ DitShape make_dit_shape(const Request& request, std::span<const EvalPoint> evals
     throw std::runtime_error("request: the video latent's h and w must be even");
   DitShape s;
   s.spectral = coarse::footprint(request);
-  s.has_cfg = request.has_cfg();
+  s.has_cfg = request.needs_cfg_state();
   s.rows = max_over_layouts(request, s.has_cfg, [](const layout::Layout& l) { return l.rows; });
   s.text = s.has_cfg ? std::max(detail::text_rows(request), int(request.text_uncond.size() / text_dim))
                      : detail::text_rows(request);
@@ -775,8 +780,9 @@ DitShape make_dit_shape(const Request& request, std::span<const EvalPoint> evals
   bool has_video_head_t = request.force_video_head_t;
   bool has_audio_head_t = request.force_audio_head_t;
   for (const EvalPoint& ev : evals) {
-    const Modulation mod =
-        assign_modulation(request, ev.sigma, diff_threshold_for_step(request.sigmas, ev.step, request.diff_diffusion));
+    const bool unpin = request.edit.blend_until > 0 && ev.step >= request.edit.blend_until;
+    const Modulation mod = assign_modulation(
+        request, ev.sigma, diff_threshold_for_step(request.sigmas, ev.step, request.diff_diffusion), unpin);
     s.timesteps = std::max(s.timesteps, int(mod.timesteps.size()));
     s.range_count = std::max(s.range_count, int(mod.ranges.size()));
     s.use_row_mod = s.use_row_mod || mod.use_row_mod;
@@ -790,8 +796,9 @@ DitShape make_dit_shape(const Request& request, std::span<const EvalPoint> evals
     u_req.layout = request.layout_uncond;
     u_req.layout_no_kf = request.layout_uncond_no_kf;
     for (const EvalPoint& ev : evals) {
-      const Modulation u_mod =
-          assign_modulation(u_req, ev.sigma, diff_threshold_for_step(u_req.sigmas, ev.step, u_req.diff_diffusion));
+      const bool unpin = u_req.edit.blend_until > 0 && ev.step >= u_req.edit.blend_until;
+      const Modulation u_mod = assign_modulation(
+          u_req, ev.sigma, diff_threshold_for_step(u_req.sigmas, ev.step, u_req.diff_diffusion), unpin);
       s.step_ranges_cap = std::max(s.step_ranges_cap, int(u_mod.ranges.size()));
       s.use_row_mod = s.use_row_mod || u_mod.use_row_mod;
     }
@@ -1155,7 +1162,16 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
       [&](const plan::Settings& ma) {
         return cfg_vram_bytes(request, ma, evals, shape.floats) +
                dwd_capture_bytes(request.layout, !request.dwd_adapter.empty()) +
-               guidance::workspace_bytes(request.guidance, shape.floats, shape.has_cfg);
+               guidance::workspace_bytes(request.guidance, shape.floats, shape.has_cfg) +
+               edit::vram_bytes(request.edit, shape.video_floats, shape.floats, request.edit_state.has_plate(),
+                                request.edit_state.has_margin() || request.edit.margin.active(),
+                                request.edit_state.has_gpu_knn()
+                                    ? (edit::kernels::knn_scratch_bytes(latent_channels, request.video_h,
+                                                                        request.video_w) +
+                                       2u * std::size_t(request.video_t) * std::size_t(request.video_h) *
+                                           std::size_t(request.video_w) +
+                                       1024u)
+                                    : 0u);
       });
 
   int chosen_idx = plan.picked.index;
@@ -1365,20 +1381,39 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
   const bool has_sigma = lora::has_sigma_gate(model.weights.branch_factors);
   std::uint64_t prev_regime = has_sigma ? lora::sigma_regime_hash(model.weights.branch_factors, evals[0].sigma) : 0;
   bool prev_no_kf = request.use_no_kf_layout(evals[0].sigma);
+  EditState edit_state;
+  edit_state.init(request, b.latents.clean, b.latents.video_floats, floats, stream);
+  if (edit_state.is_flowedit()) {
+    if (!request.has_dual_prompt())
+      throw std::runtime_error("edit: flowedit requires a source prompt (--prompt-source)");
+    CUDA_CHECK(cudaMemcpyAsync(b.denoised, b.latents.clean, floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+    if (edit_state.has_hybrid_redraw())
+      CUDA_CHECK(cudaMemcpyAsync(edit_state.x_redraw(), b.x, floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+  }
+  bool prev_unpinned = edit_state.is_unpinned(evals[0].step);
   auto eval_model = [&](int eval_idx, const EvalPoint& ev, const float* x_src, bool allow_dwd) {
     trace.refresh(ev.step, stream);
+    bool regime_changed = false;
     if (has_sigma) {
       const std::uint64_t cur_regime = lora::sigma_regime_hash(model.weights.branch_factors, ev.sigma);
       if (cur_regime != prev_regime) {
-        cache.have_prev = false;
-        cache.have_prev2 = false;
-        cache.have_metric = false;
-        cache.consec_skips = 0;
-        b.qkv_stats_valid.fill(false);
-        if (model.plan.reblock_cache) model.plan.reblock_cache->invalidate(stream);
-        if (has_cfg && cfg.plan.reblock_cache) cfg.plan.reblock_cache->invalidate(stream);
+        regime_changed = true;
         prev_regime = cur_regime;
       }
+    }
+    const bool unpin_now = edit_state.is_unpinned(ev.step);
+    if (unpin_now != prev_unpinned) {
+      regime_changed = true;
+      prev_unpinned = unpin_now;
+    }
+    if (regime_changed) {
+      cache.have_prev = false;
+      cache.have_prev2 = false;
+      cache.have_metric = false;
+      cache.consec_skips = 0;
+      b.qkv_stats_valid.fill(false);
+      if (model.plan.reblock_cache) model.plan.reblock_cache->invalidate(stream);
+      if (has_cfg && cfg.plan.reblock_cache) cfg.plan.reblock_cache->invalidate(stream);
     }
     const bool cur_no_kf = request.use_no_kf_layout(ev.sigma);
     if (cur_no_kf != prev_no_kf) {
@@ -1391,12 +1426,16 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       b.qkv_stats_valid.fill(false);
       prev_no_kf = cur_no_kf;
     }
-    detail::mask_input_at(request, b.latents, ev, x_src, b.x_in, stream);
+    if (unpin_now) {
+      CUDA_CHECK(cudaMemcpyAsync(b.x_in, x_src, floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+    } else {
+      detail::mask_input_at(request, b.latents, ev, x_src, b.x_in, stream);
+    }
     const DwdCapture* cap_ptr = (allow_dwd && has_dwd && dwd_video_rows > 0) ? &dwd_capture : nullptr;
     std::optional<LiteCaPass> lc_cond;
     if (liteca.active()) lc_cond = liteca.pass_for(0, ev.step, request.active_layout(ev.sigma));
     evaluate_with_capture(model, request, eval_idx, eval_count, ev, attention, b.x_in, b.denoised, cap_ptr, stream, 0,
-                          trace.view(0), lc_cond ? &*lc_cond : nullptr);
+                          trace.view(0), lc_cond ? &*lc_cond : nullptr, unpin_now);
     const bool slg_now = request.guidance.slg_active(ev.sigma, request.shift_video);
     if (has_cfg) {
       {
@@ -1404,7 +1443,7 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
         std::optional<LiteCaPass> lc_uncond;
         if (liteca.active()) lc_uncond = liteca.pass_for(1, ev.step, cfg.req.active_layout(ev.sigma));
         evaluate_with_capture(model, cfg.req, eval_idx, eval_count, ev, attention, b.x_in, cfg.denoised, nullptr, stream,
-                              0, trace.view(1), lc_uncond ? &*lc_uncond : nullptr);
+                              0, trace.view(1), lc_uncond ? &*lc_uncond : nullptr, unpin_now);
       }
       if (request.guidance.needs_cfg()) {
         float* save_dst = (request.guidance.cfg_norm_strength > 0.f || slg_now) ? guidance_saved_cond : nullptr;
@@ -1426,16 +1465,56 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       slg_attn.reblock_reuse = false;
       const QkvBranchGuard branch_guard(b, k_slg_qkv_branch);
       evaluate_with_capture(model, request, eval_idx, eval_count, ev, slg_attn, b.x_in, slg_dst, nullptr, stream,
-                            request.guidance.slg_block_mask);
+                            request.guidance.slg_block_mask, nullptr, nullptr, unpin_now);
       for (const guidance::StreamLayout& st : guidance_streams) {
         guidance::slg_combine(guidance_saved_cond, slg_dst, b.denoised, request.guidance.slg_scale,
                               request.guidance.slg_rescale, st.offset, st.count, guidance_ws.scratch, stream);
       }
     }
-    mask_output(request, b.latents, ev.step, b.denoised, stream);
+    if (!unpin_now) mask_output(request, b.latents, ev.step, b.denoised, stream);
+    edit_state.on_denoised_x0(ev.step, b.denoised, b.latents.mask, request.video_t, request.video_h, request.video_w,
+                              stream);
   };
 
   auto run_one_step = [&](int step, int eval_idx, bool sub, bool skip) {
+    if (edit_state.is_flowedit()) {
+      const EvalPoint& ev = evals[std::size_t(eval_idx)];
+      if (step < request.edit.start_step) return;
+      edit::kernels::philox_normal(edit_state.eps_buf(), b.latents.video_floats, request.edit.flowedit.seed,
+                                   std::uint64_t(step), stream);
+      edit::kernels::flowedit_prepare_zs(b.latents.clean, edit_state.eps_buf(), edit_state.d_buf(), ev.sigma,
+                                         b.latents.video_floats, floats, edit_state.zs_buf(), b.x_in, stream);
+      evaluate_with_capture(model, request, eval_idx, eval_count, ev, attention, b.x_in, b.denoised, nullptr, stream,
+                            0, nullptr, nullptr, true);
+      {
+        CfgSwapGuard guard(model, cfg);
+        evaluate_with_capture(model, cfg.req, eval_idx, eval_count, ev, attention, edit_state.zs_buf(), cfg.denoised,
+                              nullptr, stream, 0, nullptr, nullptr, true);
+      }
+      edit::kernels::flowedit_update_d(b.denoised, cfg.denoised, b.latents.mask, ev.sigma, ev.sigma_next,
+                                       b.latents.video_floats, edit_state.d_buf(), stream);
+      if (edit_state.has_hybrid_redraw()) {
+        evaluate_with_capture(model, request, eval_idx, eval_count, ev, attention, edit_state.x_redraw(), b.denoised,
+                              nullptr, stream, 0, nullptr, nullptr, edit_state.is_unpinned(step));
+        step_sampler_staged(request, b.latents, step, b.denoised, nullptr, nullptr, b.x, stream, &noise_stage);
+        const float r_ratio = ev.sigma > 0.f ? (ev.sigma_next / ev.sigma) : 0.f;
+        edit::kernels::flowedit_hybrid_blend(b.x, b.latents.clean, edit_state.d_buf(), b.latents.mask, r_ratio,
+                                             request.edit.flowedit.redraw_strength, b.latents.video_floats,
+                                             edit_state.x_redraw(), stream);
+        CUDA_CHECK(cudaMemcpyAsync(b.x, edit_state.x_redraw(), floats * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+      } else {
+        edit::kernels::flowedit_compose_x0(b.latents.clean, edit_state.d_buf(), b.latents.video_floats, b.denoised,
+                                           stream);
+        CUDA_CHECK(cudaMemcpyAsync(b.x, b.denoised, b.latents.video_floats * sizeof(float), cudaMemcpyDeviceToDevice,
+                                   stream));
+        if (floats > b.latents.video_floats) {
+          CUDA_CHECK(cudaMemcpyAsync(b.x + b.latents.video_floats, b.latents.clean + b.latents.video_floats,
+                                     (floats - b.latents.video_floats) * sizeof(float), cudaMemcpyDeviceToDevice,
+                                     stream));
+        }
+      }
+      return;
+    }
     if (skip) {
       cache.run_cached_step(attention, request, b, hist, step, &noise_stage, stream);
       return;
@@ -1459,6 +1538,8 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       if (!stop_here && step + 1 < run_steps) cache.snapshot(b, stream);
       step_sampler_staged(request, b.latents, step, b.denoised, hist.d1(step), hist.d2(step), b.x, stream, &noise_stage);
     }
+    edit_state.on_step_after_euler(step, request.sigmas[std::size_t(step) + 1], b.latents, b.x, request.video_t,
+                                   request.video_h, request.video_w, stream);
     cache.consec_skips = 0;
   };
 
@@ -1585,6 +1666,7 @@ const char* liteca_disable_reason(const StepCacheCheck& check) noexcept {
   if (stage_count(check.sampler) > 1) return "multi_stage_sampler";
   if (needs_step_noise(check.sampler)) return "stochastic_sampler";
   if (check.has_slg) return "slg";
+  if (check.has_edit) return "edit_mode";
   if (check.has_dwd || check.has_early_stop) return "dwd_or_early_stop";
   if (check.has_control) return "controlnet";
   if (check.has_heterogeneous_mask) return "heterogeneous_mask";
@@ -1646,6 +1728,7 @@ plan::Settings effective_step_attention(const Request& request, const plan::Sett
       .has_control = !request.control_latent.empty(),
       .has_spectral = request.spectral.active(),
       .has_slg = request.guidance.has_slg(),
+      .has_edit = request.edit.has_sampler_edit(),
       .has_keyframe_until = request.layout_no_kf.rows > 0,
       .has_heterogeneous_mask = has_heterogeneous_va_mask(request),
       .has_sigma_lora = has_sigma_lora,
@@ -1722,24 +1805,25 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
   const int text = detail::text_rows(request);
   const std::vector<EvalPoint> evals = eval_schedule(request.sampler, request.sigmas);
   const bool has_cfg = request.has_cfg();
-  const int text_u = has_cfg ? int(request.text_uncond.size() / text_dim) : 0;
+  const bool need_cfg_state = request.needs_cfg_state();
+  const int text_u = need_cfg_state ? int(request.text_uncond.size() / text_dim) : 0;
   const bool has_dwd = !request.dwd_adapter.empty() && request.stop_after_step == 0;
 
   CfgState cfg;
-  CfgGraphGuard cfg_graph_guard{model, has_cfg};
+  CfgGraphGuard cfg_graph_guard{model, need_cfg_state};
   Buffers& b = model.buffers;
   b.qkv_stats_valid.fill(false);
   b.qkv_cfg_branch = 0;
   upload_request_inputs(model, request, stream);
   detail::init_render_tables(model, request, eff_attn, stream);
-  if (has_cfg) prepare_cfg_state(model, request, eff_attn, evals, text_u, b.latents.floats, cfg, stream);
+  if (need_cfg_state) prepare_cfg_state(model, request, eff_attn, evals, text_u, b.latents.floats, cfg, stream);
 
   const std::size_t video_floats = b.latents.video_floats, floats = b.latents.floats;
   Result result;
   TimerEvents timer;
   result.refiner_ms = timer.elapsed_ms(stream, [&] {
     run_refiner(model, b.text_states, text, b.text, stream);
-    if (has_cfg) {
+    if (need_cfg_state) {
       if (text_u != text) detail::init_text_tables(model, text_u, stream);
       CUDA_CHECK(cudaMemcpyAsync(b.text_states, request.text_uncond.data(),
                                  request.text_uncond.size() * sizeof(__nv_bfloat16), cudaMemcpyHostToDevice, stream));
@@ -1753,9 +1837,17 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
                    stream);
 
   const float* out_src = (request.stop_after_step > 0) ? b.denoised : b.x;
+  const bool capture_step_state = request.stop_after_step > 0 || !request.edit.save_step_state.empty();
   result.video.resize(video_floats);
   result.audio.resize(floats - video_floats);
   if (request.stop_after_step > 0 && floats > video_floats) result.audio_state.resize(floats - video_floats);
+  if (capture_step_state) {
+    result.video_xt.resize(video_floats);
+    result.video_eps = request.noise_video;
+    result.stopped_step = int(result.step_ms.size());
+    if (result.stopped_step >= 0 && std::size_t(result.stopped_step) < request.sigmas.size())
+      result.stopped_sigma = request.sigmas[std::size_t(result.stopped_step)];
+  }
   {
     gpu::StreamSyncGuard d2h_guard{stream};
     CUDA_CHECK(cudaMemcpyAsync(result.video.data(), out_src, video_floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -1763,6 +1855,8 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
       CUDA_CHECK(cudaMemcpyAsync(result.audio.data(), out_src + video_floats, result.audio.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     if (!result.audio_state.empty())
       CUDA_CHECK(cudaMemcpyAsync(result.audio_state.data(), b.x + video_floats, result.audio_state.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    if (!result.video_xt.empty())
+      CUDA_CHECK(cudaMemcpyAsync(result.video_xt.data(), b.x, video_floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
     plan::sync(model.plan);
     if (model.ref_lora) model.ref_lora->sync();
     gpu::sync_download(stream);
