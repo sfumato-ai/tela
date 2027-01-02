@@ -142,7 +142,7 @@ jobs:
         with:
           add-toolchain-ppa: "true"
           cuda-ubuntu-repo: ubuntu2204
-          packages: ninja-build g++-13 gcc-13 cuda-nvcc-${{ matrix.cuda_pkg }} cuda-cuobjdump-${{ matrix.cuda_pkg }} cuda-nvdisasm-${{ matrix.cuda_pkg }} cuda-cudart-dev-${{ matrix.cuda_pkg }} libcublas-dev-${{ matrix.cuda_pkg }} cuda-nvml-dev-${{ matrix.cuda_pkg }}
+          packages: ninja-build g++-13 gcc-13 cuda-nvcc-${{ matrix.cuda_pkg }} cuda-cuobjdump-${{ matrix.cuda_pkg }} cuda-nvdisasm-${{ matrix.cuda_pkg }} cuda-cudart-dev-${{ matrix.cuda_pkg }} libcublas-dev-${{ matrix.cuda_pkg }} cuda-nvml-dev-${{ matrix.cuda_pkg }}${{ matrix.check_sm75 == 'true' && ' ffmpeg' || '' }}
 
       - name: Configure Linux CUDA ${{ matrix.cuda_ver }} toolchain env
         shell: bash
