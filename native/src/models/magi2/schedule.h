@@ -110,8 +110,8 @@ inline LatentLengths latent_lengths(double seconds, double fps, int stride = k_v
   if (!std::isfinite(seconds) || seconds <= 0.0) {
     throw std::invalid_argument("magi2 schedule: duration must be positive and finite");
   }
-  if (fps != 12.5 && fps != 25.0) {
-    throw std::invalid_argument("magi2 schedule: fps must be 12.5 or 25.0");
+  if (fps != 12.5 && fps != 16.0 && fps != 20.0 && fps != 25.0) {
+    throw std::invalid_argument("magi2 schedule: fps must be 12.5, 16.0, 20.0, or 25.0");
   }
   if (stride <= 0) {
     throw std::invalid_argument("magi2 schedule: stride must be positive");
