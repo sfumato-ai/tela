@@ -403,7 +403,13 @@ std::vector<std::pair<int, std::string>> read_preset_lines(std::string_view valu
 bool apply_option(Options& opts, std::string_view norm, std::string_view value, RepeatState& seen) {
   if (norm == "checkpoint") { set_path(opts.checkpoint, norm, value); return true; }
   if (norm == "models") { set_path(opts.models, norm, value); opts.has_explicit_models = true; return true; }
-  if (norm == "text-encoder") { set_path(opts.text_encoder, norm, value); opts.has_explicit_text_encoder = true; return true; }
+  if (norm == "text-encoder") {
+    set_path(opts.text_encoder, norm, value);
+    opts.has_explicit_text_encoder = true;
+    opts.text_quant.clear();
+    opts.has_explicit_text_quant = false;
+    return true;
+  }
   if (norm == "tokenizer") { set_path(opts.tokenizer, norm, value); return true; }
   if (norm == "act-scales") { set_path(opts.act_scales, norm, value); return true; }
   if (norm == "hessians") { set_path(opts.hessians, norm, value); return true; }
@@ -542,13 +548,15 @@ std::span<const OptionDef> option_defs() noexcept {
       {"preset", OptionKind::host_path, HttpMode::deny},
       {"checkpoint", OptionKind::model_asset, HttpMode::bare_model_id, OptionRole::none, "diffusion_models"},
       {"models", OptionKind::host_path, HttpMode::deny},
-      {"text-encoder", OptionKind::model_asset, HttpMode::deny, OptionRole::none, "text_encoders"},
+      {"text-encoder", OptionKind::model_asset, HttpMode::bare_model_id, OptionRole::none, "text_encoders"},
       {"tokenizer", OptionKind::model_asset, HttpMode::deny, OptionRole::none, "text_encoders"},
       {"act-scales", OptionKind::host_path, HttpMode::deny},
       {"hessians", OptionKind::host_path, HttpMode::deny},
       {"capture-hessians", OptionKind::host_path, HttpMode::deny},
-      {"lora", OptionKind::model_asset, HttpMode::bare_model_id, OptionRole::none, "loras", true},
-      {"dial", OptionKind::model_asset, HttpMode::bare_model_id, OptionRole::none, "dials", true, false, true},
+      {.key = "lora", .kind = OptionKind::model_asset, .http = HttpMode::bare_model_id, .model_subdir = "loras",
+       .repeatable = true, .allow_disable = true},
+      {.key = "dial", .kind = OptionKind::model_asset, .http = HttpMode::bare_model_id, .model_subdir = "dials",
+       .repeatable = true, .allow_colon_suffix = true, .allow_disable = true},
       {"spectral", OptionKind::flag, HttpMode::allow},
       {"format", OptionKind::text, HttpMode::deny},
       {"quantize-profile", OptionKind::text, HttpMode::deny},
@@ -573,10 +581,10 @@ std::span<const OptionDef> option_defs() noexcept {
       {"steps", OptionKind::integer, HttpMode::allow},
       {"megapixels", OptionKind::number, HttpMode::allow},
       {"cuda-graph", OptionKind::text, HttpMode::deny},
-      {"upscaler", OptionKind::model_asset, HttpMode::bare_model_id, OptionRole::none, "diffusion_models", false,
-       false, true},
-      {"controlnet", OptionKind::model_asset, HttpMode::bare_model_id, OptionRole::none, "model_patches", false,
-       false, true},
+      {.key = "upscaler", .kind = OptionKind::model_asset, .http = HttpMode::bare_model_id,
+       .model_subdir = "diffusion_models", .allow_colon_suffix = true, .allow_disable = true},
+      {.key = "controlnet", .kind = OptionKind::model_asset, .http = HttpMode::bare_model_id,
+       .model_subdir = "model_patches", .allow_colon_suffix = true, .allow_disable = true},
       {"control", OptionKind::media_input, HttpMode::upload_only},
       {"prompt-refs", OptionKind::text, HttpMode::deny},
   };

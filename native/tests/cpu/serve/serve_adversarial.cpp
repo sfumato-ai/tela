@@ -1,7 +1,9 @@
 #include "common/serve_fixture.h"
 #include "common/test_support.h"
 #include "core/os.h"
+#include "engine/options.h"
 #include "serve/http.h"
+#include "spec/render_spec.h"
 
 #include <nlohmann/json.hpp>
 
@@ -298,14 +300,197 @@ int test_eight_thread_live_race_tsan(const fs::path& work_dir) {
   return k_threads * k_rounds;
 }
 
+int test_text_encoder_http_policy(const fs::path& work_dir) {
+  namespace cli = tela::cli;
+  namespace engine = tela::engine;
+  int cells = 0;
+
+  const engine::OptionDef* def = engine::find_option("text-encoder", nullptr);
+  require(def != nullptr && def->kind == engine::OptionKind::model_asset &&
+              def->http == engine::HttpMode::bare_model_id && def->model_subdir != nullptr &&
+              std::string_view(def->model_subdir) == "text_encoders" && !def->repeatable &&
+              !def->allow_colon_suffix && !def->allow_disable,
+          "text-encoder must be registered as bare_model_id in text_encoders without disable");
+  ++cells;
+
+  const std::string bare_text_encoder = "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors";
+  {
+    cli::RenderSpec spec;
+    cli::parse_spec_json(nlohmann::json{{"prompt", "hi"}, {"text_encoder", bare_text_encoder}}, spec,
+                         cli::SpecMode::http_upload);
+    require(spec.options.size() == 1 && spec.options[0] == "text-encoder=" + bare_text_encoder,
+            "HTTP JSON text_encoder populates spec.options");
+
+    cli::ServeOptionConfig option_config;
+    cli::partition_startup_options(std::vector<std::string>{"checkpoint=/m/h3.safetensors", "quant=text=int8"},
+                                   option_config);
+    option_config.startup_checkpoint = "/m/h3.safetensors";
+    option_config.startup_family = "h3";
+    const std::vector<std::string> effective =
+        cli::build_effective_options(option_config, option_config.startup_checkpoint, "h3", spec.options);
+    std::vector<std::string_view> views(effective.begin(), effective.end());
+    const engine::Options parsed = engine::parse(views);
+    require(parsed.text_encoder == fs::path(bare_text_encoder) && parsed.has_explicit_text_encoder &&
+                !parsed.has_explicit_text_quant,
+            "HTTP text_encoder propagates into opts.text_encoder + has_explicit_text_encoder and clears startup quant=text");
+    ++cells;
+  }
+  {
+    cli::RenderSpec spec;
+    cli::parse_spec_json(
+        nlohmann::json{{"prompt", "hi"}, {"options", nlohmann::json::array({"text-encoder=" + bare_text_encoder})}},
+        spec, cli::SpecMode::http_upload);
+    require(spec.options.size() == 1 && spec.options[0] == "text-encoder=" + bare_text_encoder,
+            "HTTP JSON options[] text-encoder populates spec.options");
+    ++cells;
+  }
+
+  for (const char* bad : {"../foo.safetensors", "/etc/passwd", "sub/foo.safetensors", "C:\\foo.safetensors",
+                          "C:foo.safetensors", "foo.safetensors:1.0", "", "   ", ".", "..", "foo\nbar.safetensors",
+                          "  qwen3vl.safetensors  ", "none", "off", "NONE", "Off", "  none  "}) {
+    bool threw = false;
+    try {
+      cli::RenderSpec bad_spec;
+      cli::apply_spec_field(bad_spec, "text-encoder", bad, cli::SpecMode::http_upload);
+    } catch (const cli::BadRequest& e) {
+      threw = e.status == 400 && e.code.has_value() && *e.code == "invalid_value";
+    }
+    require(threw, std::string("HTTP text-encoder=") + bad + " must be rejected with 400 invalid_value");
+    ++cells;
+  }
+  for (const char* bad : {"none", "off", "NONE", "  off  "}) {
+    bool threw = false;
+    try {
+      cli::RenderSpec bad_spec;
+      cli::apply_spec_field(bad_spec, "checkpoint", bad, cli::SpecMode::http_upload);
+    } catch (const cli::BadRequest& e) {
+      threw = e.status == 400 && e.code.has_value() && *e.code == "invalid_value";
+    }
+    require(threw, std::string("HTTP checkpoint=") + bad + " must be rejected with 400 invalid_value");
+    ++cells;
+  }
+  for (const auto& [key, bad] : std::array<std::pair<const char*, const char*>, 3>{{
+           {"lora", "none\n"},
+           {"lora", "  none  "},
+           {"upscaler", "off\r\n"},
+       }}) {
+    bool threw = false;
+    try {
+      cli::RenderSpec bad_spec;
+      cli::apply_spec_field(bad_spec, key, bad, cli::SpecMode::http_upload);
+    } catch (const cli::BadRequest& e) {
+      threw = e.status == 400 && e.code.has_value() && *e.code == "invalid_value";
+    }
+    require(threw, std::string("HTTP ") + key + "=" + bad + " must be rejected with 400 invalid_value");
+    ++cells;
+  }
+  for (const auto& [key, value] : std::array<std::pair<const char*, const char*>, 4>{{
+           {"lora", "none"},
+           {"dial", "off"},
+           {"upscaler", "off"},
+           {"controlnet", "off"},
+       }}) {
+    cli::RenderSpec spec;
+    cli::apply_spec_field(spec, key, value, cli::SpecMode::http_upload);
+    require(spec.options.size() == 1 && spec.options[0] == std::string(key) + "=" + value,
+            std::string("HTTP ") + key + "=" + value + " must be accepted");
+    ++cells;
+  }
+
+  std::mutex capture_mutex;
+  std::vector<cli::RenderSpec> captured;
+  serve::RenderBackend backend;
+  backend.gpu_name = "RTX-TextEnc";
+  backend.default_model = "h3_mini";
+  backend.vram_info = [] { return serve::VramInfo{16000, 24000}; };
+  backend.free_vram = [] { return serve::VramInfo{22000, 24000}; };
+  backend.list_models = [] {
+    return nlohmann::json{
+        {"object", "list"},
+        {"data", nlohmann::json::array({{{"id", "h3_mini"}, {"object", "model"}, {"owned_by", "tela"}}})},
+    };
+  };
+  backend.render = [&](const cli::RenderSpec& spec, const serve::RenderContext&) {
+    {
+      std::lock_guard<std::mutex> lk(capture_mutex);
+      captured.push_back(spec);
+    }
+    write_bytes(spec.out, "OK_BYTES");
+    return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.1, false, 1, 16, 16, 0, 0};
+  };
+
+  serve::ServerOptions server_config;
+  server_config.host = "127.0.0.1";
+  server_config.port = 0;
+  server_config.work_dir = work_dir;
+  server_config.max_body_mb = 1;
+  server_config.initially_ready = true;
+
+  serve::Server server(std::move(backend), server_config);
+  server.start();
+  const int port = server.port();
+
+  const ClientResponse image_ok = tela::serve_test::post(
+      port, "/v1/images/generations",
+      nlohmann::json{{"prompt", "portrait"}, {"text_encoder", bare_text_encoder}}.dump());
+  require(image_ok.status == 200, "POST /v1/images/generations accepts bare text_encoder, got " + image_ok.body);
+  ++cells;
+
+  const ClientResponse video_ok = tela::serve_test::post(
+      port, "/v1/videos",
+      nlohmann::json{{"prompt", "clip"},
+                     {"options", nlohmann::json::array({"text-encoder=qwen3.5_27b_w4a8_int.safetensors"})}}
+          .dump());
+  require(video_ok.status == 202, "POST /v1/videos accepts bare text-encoder in options[], got " + video_ok.body);
+  const std::string video_id = nlohmann::json::parse(video_ok.body)["id"].get<std::string>();
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  bool video_done = false;
+  while (std::chrono::steady_clock::now() < deadline && !video_done) {
+    const ClientResponse poll = tela::serve_test::get(port, "/v1/videos/" + video_id);
+    if (poll.status == 200 && nlohmann::json::parse(poll.body)["status"] == "completed") video_done = true;
+    else std::this_thread::yield();
+  }
+  require(video_done, "video job with bare text-encoder completed");
+  ++cells;
+
+  {
+    std::lock_guard<std::mutex> lk(capture_mutex);
+    require(captured.size() == 2 &&
+                cli::find_option_value(captured[0].options, "text-encoder") == bare_text_encoder &&
+                cli::find_option_value(captured[1].options, "text-encoder") == "qwen3.5_27b_w4a8_int.safetensors",
+            "HTTP server forwards bare text-encoder into RenderSpec.options");
+  }
+
+  for (const char* bad : {"../foo.safetensors", "/etc/passwd", "sub/foo.safetensors", "C:\\foo.safetensors", "",
+                          "  qwen3vl.safetensors  ", "none", "off"}) {
+    const ClientResponse image_bad = tela::serve_test::post(
+        port, "/v1/images/generations",
+        nlohmann::json{{"prompt", "portrait"}, {"text_encoder", bad}}.dump());
+    require(image_bad.status == 400 && nlohmann::json::parse(image_bad.body)["error"]["code"] == "invalid_value",
+            std::string("POST /v1/images/generations rejects text_encoder=") + bad + " with 400 invalid_value");
+    const ClientResponse video_bad = tela::serve_test::post(
+        port, "/v1/videos",
+        nlohmann::json{{"prompt", "clip"}, {"options", nlohmann::json::array({std::string("text-encoder=") + bad})}}
+            .dump());
+    require(video_bad.status == 400 && nlohmann::json::parse(video_bad.body)["error"]["code"] == "invalid_value",
+            std::string("POST /v1/videos rejects options text-encoder=") + bad + " with 400 invalid_value");
+    cells += 2;
+  }
+
+  server.stop();
+  return cells;
+}
+
 }  // namespace
 
 int main() {
   return check::run("serve_adversarial", [] {
     const check::ScratchDir tmp("serve_adversarial");
     const int c_routes = test_adversarial_routes_matrix(tmp.dir / "routes");
+    const int c_text_encoder = test_text_encoder_http_policy(tmp.dir / "text_encoder");
     const int c_race = test_eight_thread_live_race_tsan(tmp.dir / "race");
-    const int total = c_routes + c_race;
-    std::printf("PASS serve_adversarial: %d cells (routes=%d race_8t=%d)\n", total, c_routes, c_race);
+    const int total = c_routes + c_text_encoder + c_race;
+    std::printf("PASS serve_adversarial: %d cells (routes=%d text_encoder=%d race_8t=%d)\n", total, c_routes,
+                c_text_encoder, c_race);
   });
 }

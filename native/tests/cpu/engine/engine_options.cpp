@@ -1315,6 +1315,28 @@ TEST_NOINLINE void test_text_int4_ux() {
   require(w4_with_w4a16.text_precision == tela::text_encoder::WeightPrecision::w4a8 &&
               w4_with_w4a16.text_encoder == w4_file,
           "explicit prebuilt w4a8 file with quant=text=w4a16 resolves to w4a8 instead of CPU repack");
+
+  model::Options te_after_int8 = parse({"quant=text=int8", "text-encoder=" + std::string(model::k_text_w4a8_file)});
+  require(te_after_int8.has_explicit_text_encoder && !te_after_int8.has_explicit_text_precision &&
+              !te_after_int8.has_explicit_text_quant,
+          "explicit text-encoder after quant=text=int8 clears prior text quant override");
+  model::resolve_text_encoder(te_after_int8, std::span(&root, 1), false, false);
+  require(te_after_int8.text_encoder == w4_file &&
+              te_after_int8.text_precision == tela::text_encoder::WeightPrecision::w4a8,
+          "explicit bare text-encoder after quant=text=int8 resolves in text_encoders/ and auto-detects w4a8");
+
+  const std::string bare_w4_opt = "text-encoder=" + std::string(model::k_text_w4a8_file);
+  const std::array<std::string_view, 2> replay_pairs = {"quant=text=int8", bare_w4_opt};
+  const model::Options replayed = model::parse(tela::engine::parse(replay_pairs));
+  require(replayed.has_explicit_text_encoder && !replayed.has_explicit_text_precision &&
+              replayed.text_encoder == model::k_text_w4a8_file,
+          "engine::parse history replay preserves text-encoder clearing prior quant=text=int8");
+  const std::array<std::string_view, 3> trailing_pairs = {"quant=text=int8", explicit_i8_arg, "quant=text=w4a16"};
+  const model::Options trailing_quant = model::parse(tela::engine::parse(trailing_pairs));
+  require(trailing_quant.has_explicit_text_encoder && trailing_quant.has_explicit_text_precision &&
+              trailing_quant.text_precision == tela::text_encoder::WeightPrecision::int4 &&
+              trailing_quant.text_encoder == i8_file,
+          "trailing quant=text=w4a16 after text-encoder re-enables explicit text precision");
 }
 
 TEST_NOINLINE void test_spectral_trace() {

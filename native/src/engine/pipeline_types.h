@@ -62,6 +62,7 @@ struct OptionDef {
   bool allow_at_file = false;
   bool allow_colon_suffix = false;
   bool allow_latent_upload = false;
+  bool allow_disable = false;
 };
 
 struct ResidencyStatus {

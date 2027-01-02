@@ -123,12 +123,15 @@ bool is_numeric_range_value(std::string_view text) noexcept {
 }
 
 bool is_bare_asset(std::string_view value, bool allow_colon_suffix) noexcept {
+  for (unsigned char ch : value)
+    if (ch < 0x20u || ch == 0x7Fu) return false;
   if (parse::has_drive_prefix(value) || value.find('/') != std::string_view::npos ||
       value.find('\\') != std::string_view::npos)
     return false;
   const std::size_t first_colon = value.find(':');
+  if (!allow_colon_suffix && first_colon != std::string_view::npos) return false;
   const std::string_view base = allow_colon_suffix ? value.substr(0, first_colon) : value;
-  if (base.empty() || base.find("..") != std::string_view::npos ||
+  if (base.empty() || parse::trim(base) != base || base.find("..") != std::string_view::npos ||
       !parse::is_bare_filename(parse::path_from_utf8(base)))
     return false;
   if (allow_colon_suffix && first_colon != std::string_view::npos) {
@@ -1109,9 +1112,15 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
     const std::string low = ascii_lower(value);
     if (def->http == engine::HttpMode::deny)
       throw BadRequest("option '" + key + "' is not allowed over HTTP", param, 400, "invalid_value");
-    if (def->http == engine::HttpMode::bare_model_id && low != "none" && low != "off" &&
-        !is_bare_asset(value, def->repeatable || def->allow_colon_suffix))
-      throw BadRequest("'" + param + "' must be a bare model identifier without path separators", param, 400, "invalid_value");
+    if (def->http == engine::HttpMode::bare_model_id) {
+      const bool is_disable = (low == "none" || low == "off");
+      if (is_disable && !def->allow_disable)
+        throw BadRequest("'" + param + "' does not accept '" + std::string(value) + "' over HTTP", param, 400,
+                         "invalid_value");
+      if (!is_disable && !is_bare_asset(value, def->repeatable || def->allow_colon_suffix))
+        throw BadRequest("'" + param + "' must be a bare model identifier without path separators", param, 400,
+                         "invalid_value");
+    }
     if (def->http == engine::HttpMode::upload_only && !trusted_upload_path && low != "off" && low != "none" &&
         !(res.allow_local_paths && !value.starts_with("data:"))) {
       const auto& field = def->allow_latent_upload && value.starts_with("data:") ? key : param;

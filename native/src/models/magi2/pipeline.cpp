@@ -91,8 +91,8 @@ constexpr std::array<engine::OptionDef, 47> k_family_options = {{
     {"audio", engine::OptionKind::text, engine::HttpMode::allow},
     {"pins", engine::OptionKind::text, engine::HttpMode::allow},
     {"ref", engine::OptionKind::text, engine::HttpMode::allow},
-    {"refmod", engine::OptionKind::model_asset, engine::HttpMode::bare_model_id, engine::OptionRole::none, "refmods",
-     true},
+    {.key = "refmod", .kind = engine::OptionKind::model_asset, .http = engine::HttpMode::bare_model_id,
+     .model_subdir = "refmods", .repeatable = true, .allow_disable = true},
     {"knots", engine::OptionKind::text, engine::HttpMode::allow},
     {"denoise", engine::OptionKind::number, engine::HttpMode::allow},
     {"guidance", engine::OptionKind::text, engine::HttpMode::allow},
@@ -670,7 +670,11 @@ class Magi2Pipeline final : public engine::Pipeline {
     plan.device = opts.device;
     plan.ckpt_path = opts.checkpoint;
     plan.models_dir = opts.has_explicit_models ? opts.models : fs::path{};
-    plan.text_encoder_path = opts.text_encoder;
+    const auto roots = parse::model_search_roots(plan.models_dir);
+    plan.text_encoder_path =
+        opts.text_encoder.empty()
+            ? fs::path{}
+            : parse::resolve_model(opts.text_encoder, "text_encoders", roots, "text-encoder", true, true);
     plan.tokenizer_path = opts.tokenizer;
     plan.capture_hessians = opts.capture_hessians;
     plan.preview_mode = opts.preview;

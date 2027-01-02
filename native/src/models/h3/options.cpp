@@ -452,6 +452,9 @@ void apply_h3_pair(Options& options, std::string_view pair, ParseState& state) {
     } else if (norm == "checkpoint" && !prev_ckpt.empty() && options.checkpoint != prev_ckpt && !state.has_knots) {
       options.pack.knots.clear();
       if (options.steps == 0) options.has_explicit_knots = false;
+    } else if (norm == "text-encoder") {
+      options.has_explicit_text_precision = false;
+      options.text_precision = text_encoder::WeightPrecision::int8;
     } else if (norm == "quant" && !pushed_extra && ascii_lower(value).starts_with("text="))
       apply_text_quant(options, value, options.text_quant);
     else if (norm == "sampler")
@@ -483,9 +486,11 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"video-vae-decode", K::model_asset, H::deny, R::none, "vae"},
       {"image-vae", K::model_asset, H::deny, R::none, "vae"},
       {"audio-vae", K::model_asset, H::deny, R::none, "vae"},
-      {"refmod", K::model_asset, H::bare_model_id, R::none, "refmods", true},
+      {.key = "refmod", .kind = K::model_asset, .http = H::bare_model_id, .model_subdir = "refmods",
+       .repeatable = true, .allow_disable = true},
       {"dwd-adapter", K::model_asset, H::deny, R::none, "diffusion_models"},
-      {"latent-upscaler", K::model_asset, H::bare_model_id, R::none, "latent_upscale_models", false, false, true},
+      {.key = "latent-upscaler", .kind = K::model_asset, .http = H::bare_model_id,
+       .model_subdir = "latent_upscale_models", .allow_colon_suffix = true, .allow_disable = true},
       {"stop-after-step", K::integer, H::deny, R::latent_only},
       {"stop-preview", K::flag, H::deny, R::latent_only},
       {"save-request", K::host_path, H::deny},
