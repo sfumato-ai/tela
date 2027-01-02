@@ -400,6 +400,55 @@ void test_int8_and_step_head_mutations(const gpu::Facts& facts, cudaStream_t str
     dit.model.weights.head.video_basis.scale = 2.0f;
     run_mutation_check(dit.model, req, attn_on, attn_off, basis_r1, stream, "StepHead::video_basis.scale", true);
   }
+  {
+    int dummy = 0;
+    auto noop_eager = [](void*, bool) {};
+    auto check_rb_miss = [&](const char* label, auto&& mutate) {
+      mutate();
+      perf::RunScope scope;
+      dispatch_dit_blocks(dit.model, req, 0, 2, 1.0f, attn_on, stream, +noop_eager, &dummy);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      require(perf::state().snapshot().graph.captures == 1,
+              std::string("RegionBiasGraphKey missed mutation on ") + label);
+    };
+    const auto base_ptr = reinterpret_cast<std::uintptr_t>(dit.model.weights.blocks[0].qkv.codes);
+    auto& rb = dit.model.buffers.rb_plan;
+    rb.text_rows = 4;
+    rb.video_begin = 4;
+    rb.video_rows = 4;
+    rb.active_text_count = 2;
+    rb.text_bias_log2 = reinterpret_cast<const float*>(base_ptr + 256);
+    rb.text_col_to_slot = reinterpret_cast<const std::int32_t*>(base_ptr + 512);
+    rb.bias_table_log2 = reinterpret_cast<const float*>(base_ptr + 768);
+    dit.model.buffers.rb_layer_mask = 0x3ull;
+    {
+      perf::RunScope scope;
+      dispatch_dit_blocks(dit.model, req, 0, 2, 1.0f, attn_on, stream, +noop_eager, &dummy);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      require(perf::state().snapshot().graph.captures == 0,
+              "first active rb_plan call warms attn_region_bias WarmShapeKey");
+    }
+    check_rb_miss("rb_plan.initial_capture", [] {});
+    check_rb_miss("rb_plan.text_rows", [&] { rb.text_rows = 3; });
+    check_rb_miss("rb_plan.video_begin", [&] { rb.video_begin = 5; });
+    check_rb_miss("rb_plan.video_rows", [&] { rb.video_rows = 3; });
+    check_rb_miss("rb_plan.active_text_count", [&] { rb.active_text_count = 1; });
+    check_rb_miss("rb_plan.text_bias_log2", [&] { rb.text_bias_log2 = reinterpret_cast<const float*>(base_ptr + 320); });
+    check_rb_miss("rb_plan.text_col_to_slot",
+                  [&] { rb.text_col_to_slot = reinterpret_cast<const std::int32_t*>(base_ptr + 576); });
+    check_rb_miss("rb_plan.bias_table_log2",
+                  [&] { rb.bias_table_log2 = reinterpret_cast<const float*>(base_ptr + 832); });
+    check_rb_miss("rb_layer_mask", [&] { dit.model.buffers.rb_layer_mask = 0x7ull; });
+
+    rb.record_mass = reinterpret_cast<float*>(base_ptr + 1024);
+    rb.record_col_to_rec = reinterpret_cast<const std::int32_t*>(base_ptr + 1280);
+    rb.num_records = 1;
+    const GraphGate rec_gate = check_graph_gate(dit.model, req, 0, 2, 1.0f, attn_on, stream);
+    require(!rec_gate.eligible && rec_gate.reason == k_off_region_bias,
+            "rb_plan.has_record() gates CUDA graphs off cleanly");
+    rb = {};
+    dit.model.buffers.rb_layer_mask = 0;
+  }
   if (dit.model.graph_cache) dit.model.graph_cache->clear(stream, true);
 }
 

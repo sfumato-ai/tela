@@ -19,11 +19,27 @@ struct WarmShapeKey {
   int swiglu_chunk = 0;
   bool swiglu_quant = true;
   bool liteca_accum = false;
+  bool attn_region_bias = false;
   linear::Format weights = linear::Format::int8;
   linear::Path linear = linear::Path::base;
   attn::Path dense = attn::Path::mma_int8;
   attn::Path sparse = attn::Path::mma_int8;
   bool operator==(const WarmShapeKey&) const = default;
+};
+
+struct RegionBiasGraphKey {
+  int text_rows = 0;
+  int video_begin = 0;
+  int video_rows = 0;
+  int active_text_count = 0;
+  int num_records = 0;
+  std::uintptr_t text_bias_log2 = 0;
+  std::uintptr_t text_col_to_slot = 0;
+  std::uintptr_t bias_table_log2 = 0;
+  std::uintptr_t record_mass = 0;
+  std::uintptr_t record_col_to_rec = 0;
+  std::uint64_t layer_mask = 0;
+  bool operator==(const RegionBiasGraphKey&) const = default;
 };
 
 struct GraphKey {
@@ -68,6 +84,7 @@ struct GraphKey {
   std::uintptr_t liteca_w_ptr = 0;
   std::uintptr_t liteca_accum_ptr = 0;
   std::uint64_t liteca_active_hash = 0;
+  RegionBiasGraphKey region_bias;
   std::uint64_t weights_hash = 0;
   bool operator==(const GraphKey&) const = default;
 };

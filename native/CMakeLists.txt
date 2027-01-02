@@ -617,6 +617,7 @@ add_library(tela_h3_dit STATIC
   src/models/h3/layout.cpp
   src/models/h3/lora_policy.cpp
   src/models/h3/ref_lora.cpp
+  src/models/h3/region_bias.cpp
   src/models/h3/step_head.cpp
   src/models/h3/dit.cpp
   src/models/h3/dit_branch.cpp
@@ -1128,6 +1129,7 @@ if(TELA_TESTS)
   tela_add_test(cpu engine_inpaint tests/cpu/engine/engine_inpaint.cpp tela_engine)
   tela_add_test(cpu h3_av_latent tests/cpu/models/h3_av_latent.cpp tela_cli_support)
   add_dependencies(test_h3_av_latent tela-cli)
+  tela_add_test(cpu h3_region_bias tests/cpu/models/h3_region_bias.cpp tela_cli_support)
   tela_add_test(cpu h3_encode_evict_deferral tests/cpu/models/h3_encode_evict_deferral.cpp tela_h3_pipeline tela_qwen3vl RUN_SERIAL)
   tela_add_test(cpu engine_interactions tests/cpu/engine/engine_interactions.cpp tela_cli_support MT RUN_SERIAL)
   tela_add_test(cpu nvenc_fallback_and_concurrency tests/cpu/engine/nvenc_fallback_and_concurrency.cpp tela_engine_util MT RUN_SERIAL)
@@ -1341,6 +1343,7 @@ if(TELA_TESTS)
   tela_add_test(l0 model_branch_heap tests/l0/model_branch_heap.cpp tela_h3_dit SANITIZER_LIFECYCLE)
   tela_add_test(l0 model_cuda_graph tests/l0/model_cuda_graph.cpp tela_h3_dit SANITIZER_LIFECYCLE)
   tela_add_test(l0 dit_graph_hash_mutates_every_field tests/l0/dit_graph_hash_mutates_every_field.cpp tela_h3_dit SANITIZER_LIFECYCLE)
+  tela_add_test(l0 kernels_region_bias tests/l0/kernels_region_bias.cu tela_kernels SANITIZER_KERNEL)
   tela_add_test(l0 model_sampler tests/l0/model_sampler.cpp tela_h3_dit SANITIZER_KERNEL)
   tela_add_test(l0 h3_prefix_noise_aug_gpu tests/l0/h3_prefix_noise_aug.cpp tela_h3_dit SANITIZER_KERNEL)
   tela_add_test(l0 h3_tae_gpu tests/l0/h3_tae_gpu.cpp tela_h3_video_vae SANITIZER_KERNEL)

@@ -234,6 +234,12 @@ Candid 35mm documentary portrait of the young woman from <Picture 1>, keeping he
     --prompt @/abs/t2v_prompt.txt --prompt-neg "blurry, deformed, low quality, jitter, artifacts" \
     -o /abs/t2v_guided.mp4
   ```
+- **Region-Bias Attention Steering (`--region-bias`):** Repeatable split-key LSE-exact text-to-video logit steering (`<phrase>[:<mask.png>][:in=<f>][:out=<f>][:steps=0..4][:layers=0..41][:record]`, `off`/`none` clears). Active only on selected `(step, block)` pairs (unmodified blocks/steps stay on the quantized `AttnFP4`/`FP8`/`INT8`/`Spark` path), with optional on-device cross-attention mass recording (`:record`). Over `tela serve`, pass masked rules via the `region_bias` JSON array so mask uploads resolve through upload-only media handling; incompatible with `--window-frames` and `--spectral`:
+  ```bash
+  tela render --canvas /abs/src.mp4 --mask /abs/subject_mask.png \
+    --region-bias "crimson umbrella:/abs/subject_mask.png:in=2.5:out=-2.0:steps=0..4" \
+    --prompt "A woman holding a crimson umbrella on a rainy street." -o /abs/out_region_bias.mp4
+  ```
 - **Spectral Tracing with `--spectral`:** Coarse-to-fine latent resolution (`off | on[:<delta>[:<min_scale>]|:<schedule>] | speed[:<delta>[:<min_scale>]|:<schedule>]`) for single-stage samplers `lcm`, `euler`, `piflow`, `res_multistep`, and `dpmpp_2m`. `--spectral on` starts the generated video at `0.65` latent scale and grows to full size online while keeping `--ref` images and guide videos full-res on every step (bare `--spectral` equals `on`). `--spectral speed` additionally shrinks dense `--ref` latents via amplitude-preserving orthonormal 2D-DCT with aligned RoPE on coarse steps when dense references are `>= 10%` of total tokens (zero overhead on T2V / `--first-frame` I2V), then restores full resolution for all detail steps (`−7.2%` to `−9.7%` faster than `on`, `−26%` to `−29%` vs `off` on RTX 3090, `+0 B` VRAM, `0.0 dB` audio drift). Both `on` and `speed` accept optional `:<delta>[:<min_scale>]` or explicit `:<schedule>` stages such as `on:0.65@0,1.0@2` or `speed:0.65@0,1.0@2`. Rejected with `--window-frames`, `--remake`, `--dub`, `--extend`, `--canvas`, `--mask`, `--facefix`, `--controlnet`, `--latent-upscaler`, `--keyframe-until > 0`, `--denoise < 1`, `--stop-after-step`, `--resume-step`, `--guidance` stages, and `--slg`:
   ```bash
   tela render --sampler euler --steps 28 --size 1536x2048 --frames 1 --spectral on \

@@ -14,6 +14,7 @@
 #include "core/perf.h"
 #include "kernels/attn/attn.h"
 #include "kernels/attn/chunked.h"
+#include "kernels/attn/region_bias.h"
 #include "kernels/attn/reuse.h"
 #include "models/h3/kernels/dit_embed.h"
 #include "nn/ctx.h"
@@ -415,6 +416,44 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
   {
     perf::Range nvtx_lin("linear");
     qkv_lin.forward_slice(ac, norm1, h, 0, rows.active_rows, qkv_full.slice(0, rows.active_rows), qkv_hooks);
+  }
+  if (b.rb_active_for(at.block)) {
+    TELA_CHECK(rows.active_rows == at.layout->rows,
+               "region-bias requires full active rows (reuse and ref-cache must be disabled)");
+    perf::Range nvtx_attn("attention");
+    attn::norm_rope_qk(
+        {.q = qkv_full.data,
+         .k = qkv_full.data + k_inner,
+         .q_norm = block.q_norm,
+         .k_norm = block.k_norm,
+         .rope = b.rope,
+         .q_row_stride = 3LL * k_inner,
+         .k_row_stride = 3LL * k_inner,
+         .head_stride = head_dim,
+         .eps = eps,
+         .q_rows = at.layout->rows,
+         .k_rows = at.layout->rows,
+         .heads = heads,
+         .head_dim = head_dim},
+        stream);
+    attn::region_bias(
+        {.q = qkv_full.data,
+         .k = qkv_full.data + k_inner,
+         .v = qkv_full.data + 2 * k_inner,
+         .out = b.attn,
+         .q_row_stride = 3LL * k_inner,
+         .kv_row_stride = 3LL * k_inner,
+         .head_stride = head_dim,
+         .out_row_stride = k_inner,
+         .q_rows = at.layout->rows,
+         .kv_rows = at.layout->rows,
+         .q_heads = heads,
+         .kv_heads = heads,
+         .head_dim = head_dim,
+         .scale = 0.f,
+         .plan = b.rb_plan},
+        stream);
+    return;
   }
   auto attn_ws = ac.alloc_ws(b.attn_ws_bytes);
   attn::Args args{.qkv = qkv_full.data, .q_norm = block.q_norm, .k_norm = block.k_norm, .rope = b.rope, .eps = eps,

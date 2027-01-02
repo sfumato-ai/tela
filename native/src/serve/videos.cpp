@@ -263,6 +263,58 @@ void Server::on_videos_create(const HttpRequest& req, std::string_view remix_fro
             parsed.has_preview = true;
             j.erase("preview");
         }
+        if (j.contains("region_bias") && j["region_bias"].is_array()) {
+            for (const auto& item : j["region_bias"]) {
+                if (!item.is_object())
+                    throw cli::BadRequest("'region_bias' entries must be objects", "region_bias");
+                if (!item.contains("phrase") || !item["phrase"].is_string() ||
+                    parse::trim(item["phrase"].get<std::string>()).empty())
+                    throw cli::BadRequest("'region_bias[].phrase' must be a non-empty string", "region_bias");
+                std::string spec = item["phrase"].get<std::string>();
+                bool has_mask = false;
+                if (item.contains("mask") && !item["mask"].is_null()) {
+                    if (!item["mask"].is_string() || item["mask"].get<std::string>().empty())
+                        throw cli::BadRequest("'region_bias[].mask' must be a non-empty string", "region_bias");
+                    spec += ":mask=" + resolver.resolve_media("region_bias.mask", item["mask"].get<std::string>(), ".png");
+                    has_mask = true;
+                }
+                if (item.contains("inside") && !item["inside"].is_null()) {
+                    if (!item["inside"].is_number())
+                        throw cli::BadRequest("'region_bias[].inside' must be a number", "region_bias");
+                    spec += ":in=" + std::to_string(item["inside"].get<double>());
+                }
+                if (item.contains("outside") && !item["outside"].is_null()) {
+                    if (!item["outside"].is_number())
+                        throw cli::BadRequest("'region_bias[].outside' must be a number", "region_bias");
+                    spec += ":out=" + std::to_string(item["outside"].get<double>());
+                }
+                auto append_index_list = [&](const char* field, const char* mod) {
+                    if (!item.contains(field) || item[field].is_null()) return;
+                    const auto& arr = item[field];
+                    if (!arr.is_array() || arr.empty())
+                        throw cli::BadRequest(std::string("'region_bias[].") + field + "' must be a non-empty array",
+                                              "region_bias");
+                    spec += std::string(":") + mod + "=";
+                    for (std::size_t idx = 0; idx < arr.size(); ++idx) {
+                        if (!arr[idx].is_number_integer())
+                            throw cli::BadRequest(std::string("'region_bias[].") + field + "' entries must be integers",
+                                                  "region_bias");
+                        if (idx > 0) spec.push_back(',');
+                        spec += std::to_string(arr[idx].get<std::int64_t>());
+                    }
+                };
+                append_index_list("steps", "steps");
+                append_index_list("layers", "layers");
+                if (item.contains("record") && !item["record"].is_null()) {
+                    if (!item["record"].is_boolean())
+                        throw cli::BadRequest("'region_bias[].record' must be a boolean", "region_bias");
+                    if (item["record"].get<bool>()) spec += ":record";
+                }
+                cli::apply_spec_field(job.render_spec, "region-bias", spec, cli::SpecMode::http_upload, parsed.family,
+                                      &resolver, has_mask);
+            }
+            j.erase("region_bias");
+        }
         extract_typed_refs_and_inpaint_mask(j, job.render_spec, resolver, parsed.mask_path,
                                             parsed.mask_suffix);
         extract_json_geometry(j, parsed.size_val, parsed.width_val, parsed.height_val);
