@@ -297,11 +297,6 @@ __device__ __forceinline__ void zero_pool_pad(const Buffers& b, int h, int d, in
   }
 }
 
-__device__ __forceinline__ float sink_sigmoid_log2(float lse_log2, float eff_sink_log2) {
-  const float diff = lse_log2 - eff_sink_log2;
-  if (diff >= 0.f) return 1.0f / (1.0f + exp2f(-diff));
-  const float e = exp2f(diff);
-  return e / (1.0f + e);
-}
+using ptx::sink_sigmoid_log2;
 
 }
