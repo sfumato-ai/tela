@@ -77,10 +77,33 @@ std::vector<std::uint16_t> to_bf16_padded(const std::vector<float>& src, int sr,
   return out;
 }
 
+bool try_matrix_shape(const TensorView& v, int slice_axis0, std::int64_t& rows, std::int64_t& cols) noexcept {
+  if (slice_axis0 < 0) {
+    if (v.shape.size() == 2 && v.shape[0] >= 1 && v.shape[1] >= 1) {
+      rows = v.shape[0];
+      cols = v.shape[1];
+      return true;
+    }
+    if (v.shape.size() == 3 && v.shape[0] == 1 && v.shape[1] >= 1 && v.shape[2] >= 1) {
+      rows = v.shape[1];
+      cols = v.shape[2];
+      return true;
+    }
+    return false;
+  }
+  if (v.shape.size() == 3 && v.shape[0] >= 1 && slice_axis0 < v.shape[0] && v.shape[1] >= 1 && v.shape[2] >= 1) {
+    rows = v.shape[1];
+    cols = v.shape[2];
+    return true;
+  }
+  return false;
+}
+
 std::vector<std::uint16_t> read_bf16_2d(const Safetensors& map, const std::string& name, const TensorView& view,
                                         int dr, int dc, bool swap_halves, int slice_axis0 = -1) {
-  const std::size_t sr = static_cast<std::size_t>(slice_axis0 >= 0 ? view.shape[1] : view.shape[0]);
-  const std::size_t sc = static_cast<std::size_t>(slice_axis0 >= 0 ? view.shape[2] : view.shape[1]);
+  const bool has_axis0 = view.shape.size() == 3;
+  const std::size_t sr = static_cast<std::size_t>(has_axis0 ? view.shape[1] : view.shape[0]);
+  const std::size_t sc = static_cast<std::size_t>(has_axis0 ? view.shape[2] : view.shape[1]);
   std::vector<std::uint16_t> out(std::size_t(dr) * std::size_t(dc), bf16::from_f32(0.f));
   if (slice_axis0 >= 0) {
     const std::size_t plane_elems = sr * sc;
@@ -206,22 +229,22 @@ void check_2d_dtype(const std::string& where, const std::string& name, const Ten
 
 void check_matrix_dtype(const std::string& where, const std::string& name, const TensorView& v, int slice_axis0,
                         int& out_rows, int& out_cols) {
-  if (slice_axis0 < 0) {
-    check_2d_dtype(where, name, v);
-    out_rows = int(v.shape[0]);
-    out_cols = int(v.shape[1]);
-    return;
-  }
   if (!is_adapter_dtype(v.dtype))
     throw std::runtime_error(where + "tensor '" + name + "' has unsupported dtype " + dtype_name(v.dtype));
+  std::int64_t rows = 0, cols = 0;
+  if (try_matrix_shape(v, slice_axis0, rows, cols)) {
+    out_rows = int(rows);
+    out_cols = int(cols);
+    return;
+  }
+  if (slice_axis0 < 0)
+    throw std::runtime_error(where + "tensor '" + name + "' has shape " + format_shape(v.shape) +
+                             ", expected 2-D or [1, rows, cols]");
   if (v.shape.size() != 3 || v.shape[0] < 1 || v.shape[1] < 1 || v.shape[2] < 1)
     throw std::runtime_error(where + "tensor '" + name + "' has shape " + format_shape(v.shape) +
                              ", expected 3-D for slice_axis0=" + std::to_string(slice_axis0));
-  if (slice_axis0 >= v.shape[0])
-    throw std::runtime_error(where + "slice_axis0 " + std::to_string(slice_axis0) + " out of range for tensor '" +
-                             name + "' with shape " + format_shape(v.shape));
-  out_rows = int(v.shape[1]);
-  out_cols = int(v.shape[2]);
+  throw std::runtime_error(where + "slice_axis0 " + std::to_string(slice_axis0) + " out of range for tensor '" +
+                           name + "' with shape " + format_shape(v.shape));
 }
 
 void check_tucker_1x1(const std::string& where, const std::string& name, const TensorView& v) {
@@ -291,27 +314,27 @@ void record_skip(FileStats& st, const std::string& name, const TensorView& v) {
 
 bool matches_skip_in_cols(const Safetensors& map, const StemGroup& g, int skip_in_cols) {
   if (skip_in_cols <= 0) return false;
-  auto dim1 = [&](KeyRole r) -> std::int64_t {
+  auto matrix_cols = [&](KeyRole r) -> std::int64_t {
+    if (!g.has(r)) return 0;
+    std::int64_t rows = 0, cols = 0;
+    return try_matrix_shape(map.at(g.at(r)), g.target.slice_axis0, rows, cols) ? cols : 0;
+  };
+  auto dim1_2d = [&](KeyRole r) -> std::int64_t {
     if (!g.has(r)) return 0;
     const TensorView& v = map.at(g.at(r));
-    if (g.target.slice_axis0 >= 0) {
-      return (v.shape.size() == 3 && g.target.slice_axis0 < v.shape[0] && v.shape[1] >= 1 && v.shape[2] >= 1)
-                 ? v.shape[2]
-                 : 0;
-    }
     return (v.shape.size() == 2 && v.shape[0] >= 1 && v.shape[1] >= 1) ? v.shape[1] : 0;
   };
-  if (g.has(KeyRole::lora_down) && g.has(KeyRole::lora_up)) return dim1(KeyRole::lora_down) == skip_in_cols;
-  if (g.has(KeyRole::diff)) return dim1(KeyRole::diff) == skip_in_cols;
+  if (g.has(KeyRole::lora_down) && g.has(KeyRole::lora_up)) return matrix_cols(KeyRole::lora_down) == skip_in_cols;
+  if (g.has(KeyRole::diff)) return matrix_cols(KeyRole::diff) == skip_in_cols;
   if (g.has(KeyRole::hada_w1_a) && g.has(KeyRole::hada_w1_b) && g.has(KeyRole::hada_w2_a) &&
       g.has(KeyRole::hada_w2_b) && g.has(KeyRole::hada_t1) == g.has(KeyRole::hada_t2))
-    return dim1(KeyRole::hada_w1_b) == skip_in_cols && dim1(KeyRole::hada_w2_b) == skip_in_cols;
+    return dim1_2d(KeyRole::hada_w1_b) == skip_in_cols && dim1_2d(KeyRole::hada_w2_b) == skip_in_cols;
   auto kron_cols = [&](KeyRole dir, KeyRole dec_a, KeyRole dec_b, bool extra_dec = false) -> std::int64_t {
     const bool has_dir = g.has(dir);
     const bool has_dec = g.has(dec_a) || g.has(dec_b) || extra_dec;
     if (has_dir == has_dec) return 0;
-    if (has_dir) return dim1(dir);
-    return (g.has(dec_a) && g.has(dec_b)) ? dim1(dec_b) : 0;
+    if (has_dir) return dim1_2d(dir);
+    return (g.has(dec_a) && g.has(dec_b)) ? dim1_2d(dec_b) : 0;
   };
   const std::int64_t c1 = kron_cols(KeyRole::lokr_w1, KeyRole::lokr_w1_a, KeyRole::lokr_w1_b);
   const std::int64_t c2 = kron_cols(KeyRole::lokr_w2, KeyRole::lokr_w2_a, KeyRole::lokr_w2_b, g.has(KeyRole::lokr_t2));
@@ -482,8 +505,8 @@ void parse_loha_entry(const std::string& where, const Safetensors& map, const St
 
 std::vector<std::uint16_t> build_lora_a(const Safetensors& map, const Entry& e, int pad_rank) {
   if (e.t2.empty()) return read_bf16_2d(map, e.t0, map.at(e.t0), pad_rank, e.in_cols, false, e.slice_axis0);
-  const TensorView &va = map.at(e.t0), &vm = map.at(e.t2);
-  const auto eff = matmul_f32(read_f32_flat(map, e.t2).data(), int(vm.shape[0]), int(va.shape[0]),
+  const TensorView& vm = map.at(e.t2);
+  const auto eff = matmul_f32(read_f32_flat(map, e.t2).data(), int(vm.shape[0]), int(vm.shape[1]),
                               read_f32_flat(map, e.t0).data(), e.in_cols, false);
   return to_bf16_padded(eff, int(vm.shape[0]), e.in_cols, pad_rank, e.in_cols, false, e.t0);
 }
@@ -607,16 +630,18 @@ std::vector<RawFactorSlot> emit_factor_slots(const Stack& stack, Apply apply, st
                        int slice_axis0 = -1) {
     const TensorView& v = map.at(name);
     const std::size_t bytes = std::size_t(dr) * std::size_t(dc) * sizeof(std::uint16_t);
-    if (v.dtype == Dtype::bf16 && !swap_halves) {
-      if (slice_axis0 < 0 && v.shape[0] == dr && v.shape[1] == dc) return emit_raw(map, v, bytes);
-      if (slice_axis0 >= 0 && v.shape[1] == dr && v.shape[2] == dc) {
-        TensorView sub{.dtype = v.dtype,
-                       .shape = {v.shape[1], v.shape[2]},
-                       .data = v.data + std::size_t(slice_axis0) * bytes,
-                       .bytes = bytes,
-                       .shard = v.shard};
-        return emit_raw(map, sub, bytes);
-      }
+    const bool has_axis0 = v.shape.size() == 3;
+    const std::int64_t sr = has_axis0 ? v.shape[1] : v.shape[0];
+    const std::int64_t sc = has_axis0 ? v.shape[2] : v.shape[1];
+    if (v.dtype == Dtype::bf16 && !swap_halves && sr == dr && sc == dc) {
+      if (!has_axis0) return emit_raw(map, v, bytes);
+      const std::size_t plane_off = slice_axis0 >= 0 ? std::size_t(slice_axis0) * bytes : 0;
+      TensorView sub{.dtype = v.dtype,
+                     .shape = {v.shape[1], v.shape[2]},
+                     .data = v.data + plane_off,
+                     .bytes = bytes,
+                     .shard = v.shard};
+      return emit_raw(map, sub, bytes);
     }
     return emit_bf16(read_bf16_2d(map, name, v, dr, dc, swap_halves, slice_axis0));
   };

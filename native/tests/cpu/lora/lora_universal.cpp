@@ -10,6 +10,7 @@
 #include "models/h3/adaln_prune.h"
 #include "models/h3/dit.h"
 #include "models/h3/lora_policy.h"
+#include "models/magi2/names.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -1162,6 +1163,338 @@ void test_sigma_and_block_gating(const fs::path& dir, int& cases) {
   }
 }
 
+void test_leading_singleton_3d_lora(const fs::path& dir, int& cases) {
+  Rng rng(1010);
+
+  auto verify_bit_exact = [&](const lora::Stack& s2d, const lora::Stack& s3d, lora::Apply apply,
+                              std::string_view key, int rows, int cols, double strength) {
+    require(lora::factor_bytes(s2d, apply, key) == lora::factor_bytes(s3d, apply, key),
+            "singleton 3-D factor_bytes parity");
+    const lora::HostFactors h2d = lora::read_host(s2d, apply, key);
+    const lora::HostFactors h3d = lora::read_host(s3d, apply, key);
+    require(h2d.items.size() == 1 && h3d.items.size() == 1, "singleton 3-D single factor item");
+    require(h2d.storage == h3d.storage, "singleton 3-D factor storage bit-exact vs 2-D");
+    const lora::Factors r2 =
+        lora::rebase(h2d.items[0], reinterpret_cast<std::uintptr_t>(h2d.storage.data()), 0);
+    const lora::Factors r3 =
+        lora::rebase(h3d.items[0], reinterpret_cast<std::uintptr_t>(h3d.storage.data()), 0);
+    require(lora::hash(r2) == lora::hash(r3), "singleton 3-D rebased factor hash matches 2-D");
+    if (h2d.items[0].kind == lora::AdapterKind::lora) {
+      const int rank = h2d.items[0].lora.rank;
+      const auto a2 = lora_oracle::bf16_to_f64({h2d.items[0].lora.a, std::size_t(rank) * std::size_t(cols)});
+      const auto b2 = lora_oracle::bf16_to_f64({h2d.items[0].lora.b, std::size_t(rows) * std::size_t(rank)});
+      const auto a3 = lora_oracle::bf16_to_f64({h3d.items[0].lora.a, std::size_t(rank) * std::size_t(cols)});
+      const auto b3 = lora_oracle::bf16_to_f64({h3d.items[0].lora.b, std::size_t(rows) * std::size_t(rank)});
+      const auto d2 = lora_oracle::matmul(b2, rows, rank, a2, cols);
+      const auto d3 = lora_oracle::matmul(b3, rows, rank, a3, cols);
+      std::vector<double> w2(std::size_t(rows) * std::size_t(cols), 0.125);
+      std::vector<double> w3 = w2;
+      lora_oracle::apply_fold_f64(w2, rows, cols, d2, rows, 0, h2d.items[0].scale, h2d.items[0].alpha_scale, strength);
+      lora_oracle::apply_fold_f64(w3, rows, cols, d3, rows, 0, h3d.items[0].scale, h3d.items[0].alpha_scale, strength);
+      require(w2 == w3, "singleton 3-D folded weights bit-exact vs 2-D");
+    }
+  };
+
+  {
+    constexpr int M = 24, K = 16;
+    const std::vector<lora::Linear> lins{{"blocks.0.attn.out_proj", M, K}};
+    for (int rank : {4, 8}) {
+      for (int dt = 0; dt < 3; ++dt) {
+        const auto a = lora_oracle::rand_f32(rng, std::size_t(rank) * std::size_t(K), 0.35f);
+        const auto b = lora_oracle::rand_f32(rng, std::size_t(M) * std::size_t(rank), 0.35f);
+        StBuilder st2d, st3d;
+        auto add_tensor = [&](StBuilder& st, const std::string& name, std::vector<std::int64_t> shape,
+                              const std::vector<float>& vals) {
+          if (dt == 0) st.add_bf16(name, std::move(shape), vals);
+          else if (dt == 1) st.add_f32(name, std::move(shape), vals);
+          else st.add_f16(name, std::move(shape), vals);
+        };
+        add_tensor(st2d, "blocks.0.attn.out_proj.lora_A.weight", {rank, K}, a);
+        add_tensor(st2d, "blocks.0.attn.out_proj.lora_B.weight", {M, rank}, b);
+        add_tensor(st3d, "blocks.0.attn.out_proj.lora_A.weight", {1, rank, K}, a);
+        add_tensor(st3d, "blocks.0.attn.out_proj.lora_B.weight", {1, M, rank}, b);
+        const fs::path p2d = dir / ("sing_2d_r" + std::to_string(rank) + "_dt" + std::to_string(dt) + ".safetensors");
+        const fs::path p3d = dir / ("sing_3d_r" + std::to_string(rank) + "_dt" + std::to_string(dt) + ".safetensors");
+        st2d.write(p2d);
+        st3d.write(p3d);
+        for (lora::Apply apply : {lora::Apply::fold, lora::Apply::branch}) {
+          const lora::Stack s2d = lora::open(std::array{lora::File{p2d, 0.75f, apply}}, lins);
+          const lora::Stack s3d = lora::open(std::array{lora::File{p3d, 0.75f, apply}}, lins);
+          require(s3d.stats[0].matched_adapters == 1 && s3d.stats[0].skipped_tensors == 0 &&
+                      s3d.stats[0].matched_params == s2d.stats[0].matched_params,
+                  "singleton 3-D FileStats parity");
+          verify_bit_exact(s2d, s3d, apply, lins[0].key, M, K, 0.75);
+        }
+      }
+    }
+
+    const fs::path p_r8_bf16 = dir / "sing_3d_r8_dt0.safetensors";
+    const lora::Stack s_raw = lora::open(std::array{lora::File{p_r8_bf16, 1.f, lora::Apply::branch}}, lins);
+    struct RawProbe {
+      int raw_calls = 0;
+      int conv_calls = 0;
+      std::vector<std::vector<std::int64_t>> raw_shapes;
+    } probe;
+    const lora::detail::EmitOps raw_ops{
+        &probe,
+        [](void* ctx, std::vector<std::uint16_t>&&) -> const void* {
+          ++static_cast<RawProbe*>(ctx)->conv_calls;
+          return ctx;
+        },
+        [](void* ctx, const Safetensors&, const TensorView& view, std::size_t) -> const void* {
+          auto* pr = static_cast<RawProbe*>(ctx);
+          ++pr->raw_calls;
+          pr->raw_shapes.push_back(view.shape);
+          return view.data;
+        },
+        [](void*, std::vector<float>&&) -> const float* { return nullptr; },
+    };
+    const auto slots = lora::detail::emit_factor_slots(s_raw, lora::Apply::branch, lins[0].key, raw_ops);
+    require(slots.size() == 1 && probe.raw_calls == 2 && probe.conv_calls == 0 &&
+                probe.raw_shapes.size() == 2 && probe.raw_shapes[0] == std::vector<std::int64_t>{8, K} &&
+                probe.raw_shapes[1] == std::vector<std::int64_t>{M, 8},
+            "unpadded BF16 [1, r, K] uses zero-copy emit_raw with squeezed 2-D sub-view");
+    ++cases;
+  }
+
+  {
+    constexpr int R128 = 128, M = 16, K = 16;
+    const std::vector<lora::Linear> lins{{"blocks.0.attn.out_proj", M, K}};
+    StBuilder st;
+    st.add_bf16("blocks.0.attn.out_proj.lora_A.weight", {1, R128, K},
+                lora_oracle::rand_f32(rng, std::size_t(R128) * K, 0.2f));
+    st.add_bf16("blocks.0.attn.out_proj.lora_B.weight", {1, M, R128},
+                lora_oracle::rand_f32(rng, std::size_t(M) * R128, 0.2f));
+    st.add_meta("lora_alpha", "32");
+    st.add_meta("lora_rank", "128");
+    st.add_meta("scale", "0.25");
+    const fs::path p = dir / "sing_meta_alpha_32_128.safetensors";
+    st.write(p);
+    const lora::Stack stack = lora::open(std::array{lora::File{p, 0.8f, lora::Apply::branch}}, lins);
+    const lora::HostFactors hf = lora::read_host(stack, lora::Apply::branch, lins[0].key);
+    require(hf.items.size() == 1 && hf.items[0].lora.rank == R128 &&
+                approx_eq(hf.items[0].alpha_scale, 32.0 / 128.0, 1e-6) &&
+                approx_eq(hf.items[0].scale, 0.8 * 0.25, 1e-6),
+            "singleton 3-D resolves __metadata__.lora_alpha 32 / 128 = 0.25");
+    ++cases;
+  }
+
+  {
+    constexpr int M = 16, K = 16, R_in = 4, R_out = 6;
+    const std::vector<lora::Linear> lins{{"blocks.0.attn.out_proj", M, K}};
+    const auto a = lora_oracle::rand_f32(rng, std::size_t(R_in) * K, 0.3f);
+    const auto b = lora_oracle::rand_f32(rng, std::size_t(M) * R_out, 0.3f);
+    const auto mid = lora_oracle::rand_f32(rng, std::size_t(R_out) * R_in, 0.3f);
+    StBuilder st2d, st3d, st_mixed;
+    st2d.add_bf16("blocks.0.attn.out_proj.lora_down.weight", {R_in, K}, a);
+    st2d.add_bf16("blocks.0.attn.out_proj.lora_up.weight", {M, R_out}, b);
+    st2d.add_bf16("blocks.0.attn.out_proj.lora_mid.weight", {R_out, R_in}, mid);
+    st3d.add_bf16("blocks.0.attn.out_proj.lora_down.weight", {1, R_in, K}, a);
+    st3d.add_bf16("blocks.0.attn.out_proj.lora_up.weight", {1, M, R_out}, b);
+    st3d.add_bf16("blocks.0.attn.out_proj.lora_mid.weight", {R_out, R_in}, mid);
+    st_mixed.add_bf16("blocks.0.attn.out_proj.lora_A.weight", {1, R_in, K}, a);
+    st_mixed.add_bf16("blocks.0.attn.out_proj.lora_B.weight", {M, R_in},
+                      lora_oracle::rand_f32(rng, std::size_t(M) * R_in, 0.3f));
+    const fs::path p2d = dir / "sing_mid_2d.safetensors";
+    const fs::path p3d = dir / "sing_mid_3d.safetensors";
+    const fs::path pmix = dir / "sing_mixed_2d3d.safetensors";
+    st2d.write(p2d);
+    st3d.write(p3d);
+    st_mixed.write(pmix);
+    const lora::Stack s2d = lora::open(std::array{lora::File{p2d, 1.f}}, lins);
+    const lora::Stack s3d = lora::open(std::array{lora::File{p3d, 1.f}}, lins);
+    verify_bit_exact(s2d, s3d, lora::Apply::fold, lins[0].key, M, K, 1.0);
+    const lora::Stack smix = lora::open(std::array{lora::File{pmix, 1.f}}, lins);
+    require(smix.stats[0].matched_adapters == 1 && smix.stats[0].skipped_tensors == 0,
+            "mixed [1, r, K] + [out, r] pair accepted consistently");
+
+    const auto d = lora_oracle::rand_f32(rng, std::size_t(M) * K, 0.2f);
+    StBuilder sd2d, sd3d;
+    sd2d.add_bf16("blocks.0.attn.out_proj.diff", {M, K}, d);
+    sd3d.add_bf16("blocks.0.attn.out_proj.diff", {1, M, K}, d);
+    const fs::path pd2 = dir / "sing_diff_2d.safetensors";
+    const fs::path pd3 = dir / "sing_diff_3d.safetensors";
+    sd2d.write(pd2);
+    sd3d.write(pd3);
+    verify_bit_exact(lora::open(std::array{lora::File{pd2, 0.5f}}, lins),
+                     lora::open(std::array{lora::File{pd3, 0.5f}}, lins), lora::Apply::fold, lins[0].key, M, K, 0.5);
+
+    const fs::path p_stack_2d = dir / "sing_2d_r4_dt0.safetensors";
+    const fs::path p_stack_3d = dir / "sing_3d_r4_dt0.safetensors";
+    const std::vector<lora::Linear> stack_lins{{"blocks.0.attn.out_proj", 24, 16}};
+    const lora::Stack stack_ref = lora::open(
+        std::array{lora::File{p_stack_2d, 0.6f, lora::Apply::branch},
+                   lora::File{p_stack_2d, 0.4f, lora::Apply::branch}},
+        stack_lins);
+    const lora::Stack stack_got = lora::open(
+        std::array{lora::File{p_stack_3d, 0.6f, lora::Apply::branch},
+                   lora::File{p_stack_2d, 0.4f, lora::Apply::branch}},
+        stack_lins);
+    verify_bit_exact(stack_ref, stack_got, lora::Apply::branch, "blocks.0.attn.out_proj", 24, 16, 1.0);
+    ++cases;
+  }
+
+  {
+    const std::vector<lora::Linear> skip_lins{
+        {"blocks.0.adaln_proj.linear", 32, 8, 0, lora::BranchKind::kernel, false, 128},
+        {"blocks.0.attn.out_proj", 16, 16},
+    };
+    StBuilder st;
+    st.add_zeros("blocks.0.adaln_proj.linear.lora_A.weight", Dtype::bf16, {1, 4, 128});
+    st.add_zeros("blocks.0.adaln_proj.linear.lora_B.weight", Dtype::bf16, {1, 32, 4});
+    st.add_zeros("blocks.0.attn.out_proj.lora_A.weight", Dtype::bf16, {1, 4, 16});
+    st.add_zeros("blocks.0.attn.out_proj.lora_B.weight", Dtype::bf16, {1, 16, 4});
+    const fs::path p = dir / "sing_skip_in_cols.safetensors";
+    st.write(p);
+    const lora::Stack stack = lora::open(std::array{lora::File{p, 1.f, lora::Apply::branch}}, skip_lins);
+    require(stack.stats[0].matched_adapters == 1 && stack.stats[0].skipped_tensors == 2 &&
+                !lora::has_entries(stack, lora::Apply::branch, "blocks.0.adaln_proj.linear") &&
+                lora::has_entries(stack, lora::Apply::branch, "blocks.0.attn.out_proj"),
+            "matches_skip_in_cols skips [1, r, skip_in_cols]");
+
+    StBuilder st_bad;
+    st_bad.add_zeros("blocks.0.adaln_proj.linear.lora_A.weight", Dtype::bf16, {2, 4, 128});
+    st_bad.add_zeros("blocks.0.adaln_proj.linear.lora_B.weight", Dtype::bf16, {2, 32, 4});
+    st_bad.add_zeros("blocks.0.attn.out_proj.lora_A.weight", Dtype::bf16, {4, 16});
+    st_bad.add_zeros("blocks.0.attn.out_proj.lora_B.weight", Dtype::bf16, {16, 4});
+    const fs::path p_bad = dir / "sing_skip_in_cols_bad_dim0.safetensors";
+    st_bad.write(p_bad);
+    require(fails_with([&] { (void)lora::open(std::array{lora::File{p_bad, 1.f}}, skip_lins); },
+                       "expected 2-D or [1, rows, cols]"),
+            "[2, r, skip_in_cols] does not silently skip and fails closed");
+    ++cases;
+  }
+
+  {
+    models::magi2::Config cfg{};
+    cfg.num_layers = 12;
+    cfg.hidden = 24;
+    cfg.head_dim = 4;
+    cfg.q_heads = 4;
+    cfg.kv_heads = 2;
+    cfg.intermediate_size = 24;
+    cfg.shared_intermediate = 16;
+    cfg.modality_intermediate = 16;
+    cfg.split_merge_intermediate = 32;
+    const std::vector<lora::Linear> linears = models::magi2::lora_linears(cfg);
+    const lora::KeyOps ops = models::magi2::lora_key_ops();
+
+    constexpr int R = 8;
+    const int qkv_rows = cfg.qkv_rows();
+    const int hidden = cfg.hidden;
+    const int split_rows = cfg.split_merge_intermediate;
+    const int shared_gu_rows = 2 * cfg.shared_intermediate;
+    const int mod_down_cols = cfg.modality_intermediate;
+
+    const auto qkv10_a = lora_oracle::rand_f32(rng, std::size_t(R) * hidden, 0.3f);
+    const auto qkv10_b = lora_oracle::rand_f32(rng, std::size_t(qkv_rows) * R, 0.3f);
+    const auto split10_a = lora_oracle::rand_f32(rng, std::size_t(R) * hidden, 0.3f);
+    const auto split10_b = lora_oracle::rand_f32(rng, std::size_t(split_rows) * R, 0.3f);
+    const auto shared10_a = lora_oracle::rand_f32(rng, std::size_t(R) * hidden, 0.3f);
+    const auto shared10_b = lora_oracle::rand_f32(rng, std::size_t(shared_gu_rows) * R, 0.3f);
+    const auto mod10_a = lora_oracle::rand_f32(rng, std::size_t(3) * R * mod_down_cols, 0.3f);
+    const auto mod10_b = lora_oracle::rand_f32(rng, std::size_t(3) * hidden * R, 0.3f);
+    const auto qkv0_a = lora_oracle::rand_f32(rng, std::size_t(3) * R * hidden, 0.3f);
+    const auto qkv0_b = lora_oracle::rand_f32(rng, std::size_t(3) * qkv_rows * R, 0.3f);
+
+    StBuilder st_sglang, st_2d_ref;
+    st_sglang.add_meta("lora_alpha", "2");
+    st_sglang.add_meta("lora_rank", "8");
+    st_sglang.add_meta("scale", "0.25");
+    st_2d_ref.add_meta("lora_alpha", "2");
+
+    st_sglang.add_bf16("block.layers.10.attention.linear_qkv.lora_A.weight", {1, R, hidden}, qkv10_a);
+    st_sglang.add_bf16("block.layers.10.attention.linear_qkv.lora_B.weight", {1, qkv_rows, R}, qkv10_b);
+    st_sglang.add_bf16("block.layers.10.mlp.split_linear.lora_A.weight", {1, R, hidden}, split10_a);
+    st_sglang.add_bf16("block.layers.10.mlp.split_linear.lora_B.weight", {1, split_rows, R}, split10_b);
+    st_sglang.add_bf16("block.layers.10.mlp.shared_gate_up_proj.lora_A.weight", {1, R, hidden}, shared10_a);
+    st_sglang.add_bf16("block.layers.10.mlp.shared_gate_up_proj.lora_B.weight", {1, shared_gu_rows, R}, shared10_b);
+    st_sglang.add_bf16("block.layers.10.mlp.modality_down_proj.lora_A.weight", {3, R, mod_down_cols}, mod10_a);
+    st_sglang.add_bf16("block.layers.10.mlp.modality_down_proj.lora_B.weight", {3, hidden, R}, mod10_b);
+    st_sglang.add_bf16("block.layers.0.attention.linear_qkv.lora_A.weight", {3, R, hidden}, qkv0_a);
+    st_sglang.add_bf16("block.layers.0.attention.linear_qkv.lora_B.weight", {3, qkv_rows, R}, qkv0_b);
+
+    st_2d_ref.add_bf16("block.layers.10.attention.linear_qkv.lora_A.weight", {R, hidden}, qkv10_a);
+    st_2d_ref.add_bf16("block.layers.10.attention.linear_qkv.lora_B.weight", {qkv_rows, R}, qkv10_b);
+    st_2d_ref.add_bf16("block.layers.10.mlp.split_linear.lora_A.weight", {R, hidden}, split10_a);
+    st_2d_ref.add_bf16("block.layers.10.mlp.split_linear.lora_B.weight", {split_rows, R}, split10_b);
+    st_2d_ref.add_bf16("block.layers.10.mlp.shared_gate_up_proj.lora_A.weight", {R, hidden}, shared10_a);
+    st_2d_ref.add_bf16("block.layers.10.mlp.shared_gate_up_proj.lora_B.weight", {shared_gu_rows, R}, shared10_b);
+    st_2d_ref.add_bf16("block.layers.10.mlp.modality_down_proj.lora_A.weight", {3, R, mod_down_cols}, mod10_a);
+    st_2d_ref.add_bf16("block.layers.10.mlp.modality_down_proj.lora_B.weight", {3, hidden, R}, mod10_b);
+    st_2d_ref.add_bf16("block.layers.0.attention.linear_qkv.lora_A.weight", {3, R, hidden}, qkv0_a);
+    st_2d_ref.add_bf16("block.layers.0.attention.linear_qkv.lora_B.weight", {3, qkv_rows, R}, qkv0_b);
+
+    const fs::path p_sglang = dir / "magi2_sglang_mixed.safetensors";
+    const fs::path p_2d_ref = dir / "magi2_2d_ref.safetensors";
+    st_sglang.write(p_sglang);
+    st_2d_ref.write(p_2d_ref);
+
+    for (lora::Apply apply : {lora::Apply::fold, lora::Apply::branch}) {
+      const lora::Stack s_got = lora::open(std::array{lora::File{p_sglang, 1.0f, apply}}, linears, ops);
+      const lora::Stack s_ref = lora::open(std::array{lora::File{p_2d_ref, 1.0f, apply}}, linears, ops);
+      require(s_got.stats[0].matched_adapters == 9 && s_got.stats[0].skipped_tensors == 0,
+              "MAGI-2 SGLang mixed file matches all 9 targets with 0 skipped");
+      verify_bit_exact(s_ref, s_got, apply, "layers.10.attention.linear_qkv", qkv_rows, hidden, 1.0);
+      verify_bit_exact(s_ref, s_got, apply, "layers.10.mlp.split_linear", split_rows, hidden, 1.0);
+      verify_bit_exact(s_ref, s_got, apply, "layers.10.mlp.shared_gate_up_proj", shared_gu_rows, hidden, 1.0);
+      for (int m = 0; m < 3; ++m) {
+        const std::string ms = ".m" + std::to_string(m);
+        verify_bit_exact(s_ref, s_got, apply, "layers.10.mlp.modality_down_proj" + ms, hidden, mod_down_cols, 1.0);
+        verify_bit_exact(s_ref, s_got, apply, "layers.0.attention.linear_qkv" + ms, qkv_rows, hidden, 1.0);
+      }
+      const auto hf = lora::read_host(s_got, apply, "layers.10.attention.linear_qkv");
+      require(approx_eq(hf.items[0].alpha_scale, 0.25, 1e-6) && approx_eq(hf.items[0].scale, 0.25, 1e-6),
+              "MAGI-2 SGLang __metadata__.lora_alpha scale == 0.25");
+    }
+
+    auto expect_magi2_fail = [&](const char* fname, auto&& fill, std::string_view needle) {
+      StBuilder st;
+      fill(st);
+      const fs::path p = dir / fname;
+      st.write(p);
+      require(fails_with([&] { (void)lora::open(std::array{lora::File{p, 1.f}}, linears, ops); }, needle), fname);
+    };
+    expect_magi2_fail(
+        "magi2_bad_3slice_on_1mod.safetensors",
+        [&](StBuilder& st) {
+          st.add_zeros("block.layers.10.attention.linear_qkv.lora_A.weight", Dtype::bf16, {3, R, hidden});
+          st.add_zeros("block.layers.10.attention.linear_qkv.lora_B.weight", Dtype::bf16, {3, qkv_rows, R});
+        },
+        "expected 2-D or [1, rows, cols]");
+    expect_magi2_fail(
+        "magi2_bad_1slice_on_3mod.safetensors",
+        [&](StBuilder& st) {
+          st.add_zeros("block.layers.0.attention.linear_qkv.lora_A.weight", Dtype::bf16, {1, R, hidden});
+          st.add_zeros("block.layers.0.attention.linear_qkv.lora_B.weight", Dtype::bf16, {1, qkv_rows, R});
+        },
+        "slice_axis0 1 out of range");
+    ++cases;
+  }
+
+  {
+    constexpr int M = 16, K = 16, R = 4;
+    const std::vector<lora::Linear> lins{{"blocks.0.attn.out_proj", M, K}};
+    auto expect_fail = [&](const char* fname, std::vector<std::int64_t> sa, std::vector<std::int64_t> sb,
+                           std::string_view needle) {
+      StBuilder st;
+      st.add_zeros("blocks.0.attn.out_proj.lora_A.weight", Dtype::bf16, std::move(sa));
+      st.add_zeros("blocks.0.attn.out_proj.lora_B.weight", Dtype::bf16, std::move(sb));
+      const fs::path p = dir / fname;
+      st.write(p);
+      require(fails_with([&] { (void)lora::open(std::array{lora::File{p, 1.f}}, lins); }, needle), fname);
+    };
+    expect_fail("sing_bad_dim0_2.safetensors", {2, R, K}, {2, M, R}, "expected 2-D or [1, rows, cols]");
+    expect_fail("sing_bad_dim0_3.safetensors", {3, R, K}, {3, M, R}, "expected 2-D or [1, rows, cols]");
+    expect_fail("sing_bad_dim0_zero.safetensors", {0, R, K}, {0, M, R}, "expected 2-D or [1, rows, cols]");
+    expect_fail("sing_bad_rows_zero.safetensors", {1, 0, K}, {1, M, 0}, "expected 2-D or [1, rows, cols]");
+    expect_fail("sing_bad_cols_zero.safetensors", {1, R, 0}, {1, M, R}, "expected 2-D or [1, rows, cols]");
+    expect_fail("sing_bad_4d.safetensors", {1, 1, R, K}, {1, 1, M, R}, "expected 2-D or [1, rows, cols]");
+    expect_fail("sing_bad_rank_mismatch.safetensors", {1, 4, K}, {1, M, 8}, "lora_B rank 8 != lora_A rank 4");
+    ++cases;
+  }
+}
+
 }
 
 int main() {
@@ -1177,7 +1510,8 @@ int main() {
     test_warn_skip_and_fail_fast(scratch.dir, cases);
     test_skip_in_cols_fullwidth_adaln(scratch.dir, cases);
     test_sigma_and_block_gating(scratch.dir, cases);
+    test_leading_singleton_3d_lora(scratch.dir, cases);
     test_concurrent_open_tsan(scratch.dir);
-    require(cases == 71, "expected 71 CPU matrix cases, ran " + std::to_string(cases));
+    require(cases == 77, "expected 77 CPU matrix cases, ran " + std::to_string(cases));
   });
 }
