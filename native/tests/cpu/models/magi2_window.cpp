@@ -7,6 +7,7 @@
 #include "models/magi2/prompt.h"
 #include "models/magi2/schedule.h"
 #include "models/magi2/stitch.h"
+#include "models/magi2/vram_plan.h"
 
 #include <algorithm>
 #include <array>
@@ -464,6 +465,65 @@ void test_step_arena_layout() {
   require(big_lay.total_bytes > lay.total_bytes, "step arena grows monotonically with prompt length");
 }
 
+void test_issue_737_window_fail_closed_and_replan() {
+  constexpr std::size_t k_gib = std::size_t{1} << 30;
+  const window::Quantum q = window_quantum(25.0);
+  const int lat_t = 33;
+  const int n_audio = expected_audio_tokens(lat_t, 25.0);
+
+  // 1. Auto-window shrinks across candidates to largest fitting window, and fails closed below min_window_tokens.
+  auto probe_cap = [](int max_fit_t) {
+    return [max_fit_t](int cand_t) -> window::Fit {
+      const std::size_t req = static_cast<std::size_t>(cand_t) * (256u << 20);
+      return window::Fit{cand_t <= max_fit_t, req};
+    };
+  };
+  {
+    const auto probe = probe_cap(17);
+    const window::Plan p = window::plan(q, lat_t, n_audio, 0, 0, 0, probe, window::NoFit{});
+    require(p.is_windowed() && p.window_t == 17 && probe(p.window_t).fits,
+            "auto-window must pick largest fitting candidate win_t=17");
+  }
+  {
+    const auto probe_none = probe_cap(q.min_window_tokens - 1);
+    const window::Plan p = window::plan(q, lat_t, n_audio, 0, 0, 0, probe_none, window::NoFit{});
+    require(p.window_t == q.min_window_tokens && !probe_none(p.window_t).fits,
+            "when even min_window_tokens overflows, chosen probe must report fits=false for fail-closed rejection");
+  }
+
+  // 2. Explicit --window-frames over-budget detects max fitting window and formats actionable error.
+  {
+    const auto probe = probe_cap(17);
+    const window::Plan explicit_p = window::plan(q, lat_t, n_audio, 0, 125, 0, probe, window::NoFit{});
+    const window::Fit exp_fit = probe(explicit_p.window_t);
+    require(!exp_fit.fits, "explicit window_frames=125 must fail probe when max_fit=17");
+    const window::Plan auto_p = window::plan(q, lat_t, n_audio, 0, 0, 0, probe, window::NoFit{});
+    require(probe(auto_p.window_t).fits, "auto fallback probe must find fitting window");
+    const int max_fit_frames = q.pixel_frames(auto_p.window_t);
+    const std::string err = format_vram_budget_error(VramBudgetFailure{
+        .required_bytes = exp_fit.peak_bytes,
+        .usable_bytes = 7u * k_gib,
+        .cap_bytes = 8u * k_gib,
+        .window_t = explicit_p.window_t,
+        .window_frames = q.pixel_frames(explicit_p.window_t),
+        .max_fit_window_frames = max_fit_frames,
+        .explicit_window = true,
+    });
+    require(err.find("--window-frames " + std::to_string(max_fit_frames)) != std::string::npos &&
+                err.find("--window-frames auto") != std::string::npos,
+            "explicit over-budget error must recommend fitting --window-frames and auto: " + err);
+  }
+
+  // 3. Post-encode overflow shrink steps down strictly below prev_win_t and clamps at min_window_tokens.
+  {
+    int prev_t = 21;
+    const int shrunk = std::max(q.min_window_tokens, prev_t - q.stride_tokens);
+    require(shrunk < prev_t && shrunk >= q.min_window_tokens, "post-encode shrink must strictly reduce window_t");
+    const window::Plan p2 = window::plan_fixed(q, lat_t, n_audio, 0, shrunk, 0, true, false, 0u);
+    require(p2.is_windowed() && p2.window_t == shrunk, "plan_fixed must rebuild valid shrunk windows");
+  }
+}
+
 }  // namespace
 
 int main() {
@@ -474,5 +534,6 @@ int main() {
     test_rope_non_collision();
     test_stitch_segments_oracle();
     test_step_arena_layout();
+    test_issue_737_window_fail_closed_and_replan();
   });
 }

@@ -77,8 +77,7 @@ struct WindowedSamplingRequest {
   std::span<const float> mask_aud;
   std::span<const std::uint8_t> pinned_lat_frames;
   std::span<const WindowInputs> windows;
-  int planned_moe_chunk = 0;
-  int planned_ring_slots = 0;
+  WorkspacePlan workspace_plan{};
   const std::atomic<bool>* cancel_flag = nullptr;
 };
 

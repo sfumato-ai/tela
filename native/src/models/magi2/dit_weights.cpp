@@ -162,6 +162,7 @@ struct LayerLayout {
 
   DenseSlot split_linear;
   DenseSlot merge_linear;
+  PieceSpan merge_linear_span{};
   DenseSlot shared_gate_up_proj;
   DenseSlot shared_down_proj;
   DenseSlot modality_gate_up_proj;
@@ -1148,16 +1149,20 @@ MoeMatrixSlot add_moe_head_matrix_gguf(const sw::gguf::File& gguf, std::string_v
   return slot;
 }
 
-linear::ext::Weight bind_dense_slot(const DenseSlot& slot, const std::byte* base) noexcept {
+linear::ext::Weight bind_dense_slot(const DenseSlot& slot, const std::byte* base, std::size_t base_offset = 0u) {
+  auto rel_ptr = [&](std::size_t off) -> const std::byte* {
+    TELA_CHECK(off >= base_offset, "magi2 weights: dense slot offset precedes span base");
+    return base + (off - base_offset);
+  };
   linear::ext::Weight out{};
   out.convrot_groupsize = slot.convrot_groupsize;
   if (slot.is_asym_w4a8) {
     out.is_asym_w4a8 = true;
     out.asym.is_sym_int4 = slot.is_sym_int4;
-    out.asym.codes = reinterpret_cast<const std::uint8_t*>(base + slot.data_offset);
-    out.asym.codebook = slot.is_sym_int4 ? nullptr : reinterpret_cast<const float*>(base + slot.codebook_offset);
-    out.asym.s_channel = reinterpret_cast<const float*>(base + slot.s_channel_offset);
-    out.asym.s_rel = slot.is_sym_int4 ? nullptr : reinterpret_cast<const std::uint8_t*>(base + slot.s_rel_offset);
+    out.asym.codes = reinterpret_cast<const std::uint8_t*>(rel_ptr(slot.data_offset));
+    out.asym.codebook = slot.is_sym_int4 ? nullptr : reinterpret_cast<const float*>(rel_ptr(slot.codebook_offset));
+    out.asym.s_channel = reinterpret_cast<const float*>(rel_ptr(slot.s_channel_offset));
+    out.asym.s_rel = slot.is_sym_int4 ? nullptr : reinterpret_cast<const std::uint8_t*>(rel_ptr(slot.s_rel_offset));
     out.asym.rows = slot.rows;
     out.asym.cols = slot.cols;
     out.asym.group_size = slot.group_size;
@@ -1166,9 +1171,9 @@ linear::ext::Weight bind_dense_slot(const DenseSlot& slot, const std::byte* base
     return out;
   }
   sw::Dense& d = out.dense;
-  d.data = base + slot.data_offset;
-  d.scales = slot.has_scales ? (base + slot.scale_offset) : nullptr;
-  d.zeros = slot.has_zeros ? (base + slot.zero_offset) : nullptr;
+  d.data = rel_ptr(slot.data_offset);
+  d.scales = slot.has_scales ? rel_ptr(slot.scale_offset) : nullptr;
+  d.zeros = slot.has_zeros ? rel_ptr(slot.zero_offset) : nullptr;
   d.rows = slot.rows;
   d.cols = slot.cols;
   d.format = slot.format;
@@ -1521,7 +1526,28 @@ void DitWeights::build_layout() {
 
     ll.mlp_pre_norm = add_vec(pfx + "mlp.pre_norm.weight", checked::mul(std::size_t(3), std::size_t(cfg_.hidden)), attn_piece);
     ll.split_linear = add_dense(pfx + "mlp.split_linear", cfg_.split_merge_intermediate, cfg_.hidden, attn_piece);
+    const std::size_t merge_begin = checked::round_up(attn_piece.bytes, k_align);
+    attn_piece.bytes = merge_begin;
     ll.merge_linear = add_dense(pfx + "mlp.merge_linear", cfg_.hidden, cfg_.split_merge_intermediate, attn_piece);
+    const std::size_t merge_end = attn_piece.bytes;
+    TELA_CHECK(ll.merge_linear.data_offset == merge_begin && merge_end > merge_begin,
+               "magi2 weights: merge_linear span layout invariant violated");
+    auto check_merge_off = [&](std::size_t off) {
+      TELA_CHECK(off >= merge_begin && off < merge_end && ((off - merge_begin) % k_align) == 0u,
+                 "magi2 weights: merge_linear sub-tensor offset outside 256B-aligned span");
+    };
+    check_merge_off(ll.merge_linear.data_offset);
+    if (ll.merge_linear.is_asym_w4a8) {
+      check_merge_off(ll.merge_linear.s_channel_offset);
+      if (!ll.merge_linear.is_sym_int4) {
+        check_merge_off(ll.merge_linear.codebook_offset);
+        check_merge_off(ll.merge_linear.s_rel_offset);
+      }
+    } else {
+      if (ll.merge_linear.has_scales) check_merge_off(ll.merge_linear.scale_offset);
+      if (ll.merge_linear.has_zeros) check_merge_off(ll.merge_linear.zero_offset);
+    }
+    ll.merge_linear_span = PieceSpan{merge_begin, merge_end - merge_begin};
     ll.shared_gate_up_proj = add_dense(pfx + "mlp.shared_gate_up_proj", 2 * cfg_.shared_intermediate, cfg_.hidden, attn_piece);
     ll.shared_down_proj = add_dense(pfx + "mlp.shared_down_proj", cfg_.hidden, cfg_.shared_intermediate, attn_piece);
     ll.modality_gate_up_proj = add_dense(pfx + "mlp.modality_gate_up_proj", 3 * 2 * cfg_.modality_intermediate, cfg_.hidden, attn_piece);
@@ -1532,6 +1558,9 @@ void DitWeights::build_layout() {
     ll.router_expert_bias = add_vec(pfx + "mlp.moe_mlp.router.expert_bias", std::size_t(cfg_.moe_total_experts()), attn_piece);
 
     const int skel_pid = push_piece(std::move(attn_piece));
+    TELA_CHECK(checked::add(ll.merge_linear_span.offset_bytes, ll.merge_linear_span.bytes) <=
+                   im.pieces[static_cast<std::size_t>(skel_pid)].bytes,
+               "magi2 weights: merge_linear span exceeds skeleton piece size");
     lp.attn_piece = skel_pid;
     lp.mlp_piece = skel_pid;
     lp.mlp_down_piece = skel_pid;
@@ -2344,6 +2373,20 @@ LayerDenseMlpWeights DitWeights::bind_layer_mlp(int layer, const std::byte* mlp_
     out.router_expert_bias = reinterpret_cast<const float*>(mlp_dev + ll.router_expert_bias.offset);
   }
   return out;
+}
+
+PieceSpan DitWeights::merge_linear_span(int layer) const {
+  TELA_CHECK(impl_ != nullptr && layer >= 0 && layer < cfg_.num_layers && cfg_.is_moe_layer(layer),
+             "magi2 weights: merge_linear_span requires MoE layer");
+  return impl_->layer_layouts[static_cast<std::size_t>(layer)].merge_linear_span;
+}
+
+linear::ext::Weight DitWeights::bind_layer_merge_linear(int layer, const std::byte* merge_span_base) const {
+  TELA_CHECK(impl_ != nullptr && merge_span_base != nullptr && layer >= 0 && layer < cfg_.num_layers &&
+                 cfg_.is_moe_layer(layer),
+             "magi2 weights: bind_layer_merge_linear invalid args");
+  const LayerLayout& ll = impl_->layer_layouts[static_cast<std::size_t>(layer)];
+  return bind_dense_slot(ll.merge_linear, merge_span_base, ll.merge_linear_span.offset_bytes);
 }
 
 MoeHeadWeights DitWeights::bind_moe_head(int layer, int head, const std::byte* w13_dev, const std::byte* w2_dev) const {

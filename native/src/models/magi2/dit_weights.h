@@ -67,6 +67,11 @@ struct MoeHeadWeights {
   int w2_convrot_groupsize = 0;
 };
 
+struct PieceSpan {
+  std::size_t offset_bytes = 0;
+  std::size_t bytes = 0;
+};
+
 struct LayerPieces {
   int attn_piece = -1;
   int mlp_piece = -1;
@@ -161,6 +166,8 @@ class DitWeights {
   AdapterWeights bind_adapters(const std::byte* adapter_dev) const;
   LayerAttnWeights bind_layer_attn(int layer, const std::byte* attn_dev) const;
   LayerDenseMlpWeights bind_layer_mlp(int layer, const std::byte* mlp_dev, const std::byte* down_dev = nullptr) const;
+  PieceSpan merge_linear_span(int layer) const;
+  linear::ext::Weight bind_layer_merge_linear(int layer, const std::byte* merge_span_base) const;
   MoeHeadWeights bind_moe_head(int layer, int head, const std::byte* w13_dev, const std::byte* w2_dev = nullptr) const;
 
  private:

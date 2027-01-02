@@ -292,15 +292,15 @@ PreparedRefVideo prepare_reference_video(const std::uint8_t* frames_rgb, int num
   return out;
 }
 
-PreparedQwenVideo prepare_qwen_video(const std::uint8_t* frames_rgb, int num_frames, int width, int height,
-                                     double src_fps, int patch_size, int temporal_patch, int spatial_merge) {
-  if (frames_rgb == nullptr || num_frames < 1 || width <= 0 || height <= 0 || !std::isfinite(src_fps) ||
-      src_fps <= 0.0 || patch_size <= 0 || temporal_patch <= 0 || spatial_merge <= 0) {
-    throw std::invalid_argument("magi2::prepare_qwen_video: invalid video input");
+QwenVideoGrid plan_qwen_video_grid(int num_frames, int width, int height, double src_fps, int patch_size,
+                                   int temporal_patch, int spatial_merge) {
+  if (num_frames < 1 || width <= 0 || height <= 0 || !std::isfinite(src_fps) || src_fps <= 0.0 || patch_size <= 0 ||
+      temporal_patch <= 0 || spatial_merge <= 0) {
+    throw std::invalid_argument("magi2::plan_qwen_video_grid: invalid video input");
   }
   const double seconds = std::min(static_cast<double>(num_frames) / src_fps, k_max_ref_clip_seconds);
   if (!std::isfinite(seconds) || seconds <= 0.0) {
-    throw std::invalid_argument("magi2::prepare_qwen_video: duration must be positive and finite");
+    throw std::invalid_argument("magi2::plan_qwen_video_grid: duration must be positive and finite");
   }
   const double fps = std::min(k_qwen_video_fps, static_cast<double>(k_qwen_max_video_frames - 1) / seconds);
   std::vector<int> indices =
@@ -312,23 +312,15 @@ PreparedQwenVideo prepare_qwen_video(const std::uint8_t* frames_rgb, int num_fra
       temporal_patch, std::min(k_qwen_max_video_frames, static_cast<int>(std::ceil(seconds * fps))));
   const auto [dst_h, dst_w] =
       smart_resize_video_pixels(resize_frames, height, width, patch_size, temporal_patch, spatial_merge);
-  const std::size_t src_frame_bytes = checked::mul(checked::mul(std::size_t(width), std::size_t(height)), std::size_t(3));
-  const std::size_t dst_frame_bytes = checked::mul(checked::mul(std::size_t(dst_w), std::size_t(dst_h)), std::size_t(3));
 
-  PreparedQwenVideo out{};
+  QwenVideoGrid out{};
   out.frames = n_frames;
   out.width = dst_w;
   out.height = dst_h;
   out.grid_h = dst_h / patch_size;
   out.grid_w = dst_w / patch_size;
   out.fps = fps;
-  out.rgb.resize(checked::mul(static_cast<std::size_t>(n_frames), dst_frame_bytes));
-
-  for (int i = 0; i < n_frames; ++i) {
-    const std::uint8_t* src = frames_rgb + static_cast<std::size_t>(indices[static_cast<std::size_t>(i)]) * src_frame_bytes;
-    std::uint8_t* dst = out.rgb.data() + static_cast<std::size_t>(i) * dst_frame_bytes;
-    copy_resized_frame(src, width, height, dst_w, dst_h, dst);
-  }
+  out.frame_indices = std::move(indices);
 
   std::vector<int> ts_indices(static_cast<std::size_t>(n_frames));
   for (int i = 0; i < n_frames; ++i) ts_indices[static_cast<std::size_t>(i)] = i;
@@ -342,6 +334,65 @@ PreparedQwenVideo prepare_qwen_video(const std::uint8_t* frames_rgb, int num_fra
     const double t1 =
         static_cast<double>(ts_indices[static_cast<std::size_t>((p + 1) * temporal_patch - 1)]) / fps;
     out.pair_timestamps[static_cast<std::size_t>(p)] = static_cast<float>((t0 + t1) * 0.5);
+  }
+  return out;
+}
+
+std::vector<RefSlot> build_ref_slots(const RefSlotSpec& spec) {
+  std::vector<RefSlot> ref_slots;
+  const std::size_t audio_count =
+      spec.standalone_audio_count > 0 ? static_cast<std::size_t>(spec.standalone_audio_count) : 0u;
+  ref_slots.reserve(spec.images.size() + spec.refmod_images.size() + spec.videos.size() + spec.refmod_videos.size() +
+                    audio_count);
+  for (const RefImageDim& img : spec.images) {
+    const auto [hb, wb] = vae::smart_resize_pixels(img.height, img.width, spec.patch_size, spec.spatial_merge);
+    ref_slots.push_back(RefSlot{RefKind::image, hb / spec.patch_size, wb / spec.patch_size, {}});
+  }
+  for (const LoadedRefModVisual& rm : spec.refmod_images) {
+    ref_slots.push_back(RefSlot{RefKind::image, rm.vision_grid_h, rm.vision_grid_w, {}});
+  }
+  for (const RefVideoDim& vid : spec.videos) {
+    QwenVideoGrid vg =
+        plan_qwen_video_grid(vid.frames, vid.width, vid.height, vid.fps, spec.patch_size, spec.temporal_patch,
+                             spec.spatial_merge);
+    ref_slots.push_back(RefSlot{RefKind::video, vg.grid_h, vg.grid_w, std::move(vg.pair_timestamps)});
+  }
+  for (const LoadedRefModVisual& rm : spec.refmod_videos) {
+    ref_slots.push_back(RefSlot{RefKind::video, rm.vision_grid_h, rm.vision_grid_w, rm.vision_timestamps});
+  }
+  for (std::size_t a = 0; a < audio_count; ++a) {
+    ref_slots.push_back(RefSlot{RefKind::audio, 0, 0, {}});
+  }
+  return ref_slots;
+}
+
+PreparedQwenVideo prepare_qwen_video(const std::uint8_t* frames_rgb, int num_frames, int width, int height,
+                                     double src_fps, int patch_size, int temporal_patch, int spatial_merge) {
+  if (frames_rgb == nullptr) {
+    throw std::invalid_argument("magi2::prepare_qwen_video: invalid video input");
+  }
+  QwenVideoGrid grid =
+      plan_qwen_video_grid(num_frames, width, height, src_fps, patch_size, temporal_patch, spatial_merge);
+  const std::size_t src_frame_bytes = checked::mul(checked::mul(std::size_t(width), std::size_t(height)), std::size_t(3));
+  const std::size_t dst_frame_bytes =
+      checked::mul(checked::mul(std::size_t(grid.width), std::size_t(grid.height)), std::size_t(3));
+
+  PreparedQwenVideo out{};
+  out.frames = grid.frames;
+  out.width = grid.width;
+  out.height = grid.height;
+  out.grid_t = grid.grid_t;
+  out.grid_h = grid.grid_h;
+  out.grid_w = grid.grid_w;
+  out.fps = grid.fps;
+  out.pair_timestamps = std::move(grid.pair_timestamps);
+  out.rgb.resize(checked::mul(static_cast<std::size_t>(grid.frames), dst_frame_bytes));
+
+  for (int i = 0; i < grid.frames; ++i) {
+    const std::uint8_t* src =
+        frames_rgb + static_cast<std::size_t>(grid.frame_indices[static_cast<std::size_t>(i)]) * src_frame_bytes;
+    std::uint8_t* dst = out.rgb.data() + static_cast<std::size_t>(i) * dst_frame_bytes;
+    copy_resized_frame(src, width, height, grid.width, grid.height, dst);
   }
   return out;
 }

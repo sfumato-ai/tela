@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/common/refmod.h"
+#include "models/magi2/prompt.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -42,6 +43,18 @@ struct PreparedRefVideo {
   int height = 0;
 };
 
+struct QwenVideoGrid {
+  int frames = 0;
+  int width = 0;
+  int height = 0;
+  int grid_t = 0;
+  int grid_h = 0;
+  int grid_w = 0;
+  double fps = 0.0;
+  std::vector<int> frame_indices;
+  std::vector<float> pair_timestamps;
+};
+
 struct PreparedQwenVideo {
   std::vector<std::uint8_t> rgb;
   int frames = 0;
@@ -52,6 +65,18 @@ struct PreparedQwenVideo {
   int grid_w = 0;
   double fps = 0.0;
   std::vector<float> pair_timestamps;
+};
+
+struct RefImageDim {
+  int width = 0;
+  int height = 0;
+};
+
+struct RefVideoDim {
+  int frames = 0;
+  int width = 0;
+  int height = 0;
+  double fps = 0.0;
 };
 
 struct PreparedRefAudio {
@@ -88,6 +113,17 @@ struct LoadedRefMods {
   bool has_audio() const noexcept { return !audios.empty(); }
 };
 
+struct RefSlotSpec {
+  std::span<const RefImageDim> images;
+  std::span<const LoadedRefModVisual> refmod_images;
+  std::span<const RefVideoDim> videos;
+  std::span<const LoadedRefModVisual> refmod_videos;
+  int standalone_audio_count = 0;
+  int patch_size = 16;
+  int temporal_patch = 2;
+  int spatial_merge = 2;
+};
+
 void validate_ref_limits(const RefLimitsInput& in);
 
 std::pair<int, int> area_resize(int width, int height, int max_pixels = k_ref_video_max_pixels, int multiple = 16);
@@ -102,6 +138,11 @@ std::pair<int, int> smart_resize_video_pixels(int num_frames, int height, int wi
 
 PreparedRefVideo prepare_reference_video(const std::uint8_t* frames_rgb, int num_frames, int width, int height,
                                          double src_fps);
+
+QwenVideoGrid plan_qwen_video_grid(int num_frames, int width, int height, double src_fps, int patch_size = 16,
+                                   int temporal_patch = 2, int spatial_merge = 2);
+
+std::vector<RefSlot> build_ref_slots(const RefSlotSpec& spec);
 
 PreparedQwenVideo prepare_qwen_video(const std::uint8_t* frames_rgb, int num_frames, int width, int height,
                                      double src_fps, int patch_size = 16, int temporal_patch = 2,

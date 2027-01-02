@@ -559,22 +559,86 @@ int main() {
 
     tela_inputs tight_in{};
     tight_in.prompt = "Auto window budget check";
-    tight_in.width = 32;
-    tight_in.height = 32;
+    tight_in.width = 512;
+    tight_in.height = 512;
     tight_in.seed = 66;
 
     engine::Options o_forced_single = base_opts;
+    o_forced_single.has_explicit_vram_budget = false;
+    o_forced_single.vram_budget_bytes = 0u;
     o_forced_single.extra = {"fps=12.5", "seconds=4.0", "window-frames=999", "window-blend=average"};
     pipe->configure(o_forced_single, prof, stream, nullptr, nullptr);
     const engine::RenderResult r_single = pipe->render(tight_in, stream, nullptr, nullptr);
 
     pipe->release_vram(stream);
     gpu::sync_download(stream);
+
+    // Calibrate a tight --vram-budget strictly between peak(min_window_tokens) and peak(min_window_tokens + stride).
+    std::size_t calibrated_cap = 0u;
+    {
+      Dit probe_dit;
+      WeightLoadOptions plo{};
+      plo.device = 0;
+      probe_dit.prepare_layout(dit_ckpt, plo, prof);
+      const window::Quantum wq = window_quantum(12.5);
+      const int lat_h = tight_in.height / k_vae_spatial_stride;
+      const int lat_w = tight_in.width / k_vae_spatial_stride;
+      auto min_req_for_t = [&](int cand_t) -> std::size_t {
+        const int nv = cand_t * lat_h * lat_w;
+        const int na = wq.audio_ticks(cand_t);
+        const int l_txt = 64;
+        const ModalityPerm mp = build_modality_perm(nv, na, l_txt, 0, 0);
+        const bool is_win = cand_t < 14;
+        const std::size_t ve = std::size_t(cfg.video_in_channels) * std::size_t(nv);
+        const std::size_t ae = std::size_t(cfg.audio_in_channels) * std::size_t(na);
+        const StepArenaSpec sspec = build_step_arena_spec(StepArenaParams{
+            .vid_elems = ve,
+            .vid_all_elems = ve,
+            .aud_elems = ae,
+            .aud_all_elems = is_win ? ae : 0u,
+            .text_bf16_elems = std::size_t(l_txt) * std::size_t(cfg.text_in_channels),
+            .cond_rows = static_cast<std::size_t>(mp.total_rows),
+            .max_total_rows = static_cast<std::size_t>(mp.total_rows),
+            .is_windowed = is_win,
+        });
+        const std::size_t samp_b = sampler_arena_bytes(SamplerArenaSpec{
+            .vid_elems = ve,
+            .aud_elems = ae,
+            .sampler = model::Sampler::euler,
+            .cfg_scale = 1.0f,
+        });
+        WorkloadShape wl{};
+        wl.total_rows = mp.total_rows;
+        wl.valid_rows = mp.total_rows;
+        wl.sizes = mp.sizes;
+        WeightBudgetConfig bc{};
+        bc.vram_cap_bytes = 1u;
+        bc.allow_resident_weights = true;
+        return probe_dit.make_vram_plan(wl, plan_step_arena(sspec).total_bytes + samp_b, 0u, bc).min_required_bytes;
+      };
+      const int min_win_t = wq.min_window_tokens;
+      const int next_win_t = min_win_t + wq.stride_tokens;
+      const std::size_t need_min = min_req_for_t(min_win_t);
+      const std::size_t need_next = min_req_for_t(next_win_t);
+      require(need_next > need_min + (std::size_t(8) << 20),
+              "512x512 next window min VRAM must exceed min_window_tokens by > 8 MiB for calibrated tight budget");
+      const std::size_t target_usable = need_min + (need_next - need_min) / 2u;
+      std::size_t lo = target_usable;
+      std::size_t hi = cuda::device_vram_info(0).total_bytes;
+      for (int it = 0; it < 48 && lo < hi; ++it) {
+        const std::size_t mid = lo + (hi - lo) / 2u;
+        if (vram::usable_bytes(0, 0u, mid, 0u) < target_usable) lo = mid + 1u;
+        else hi = mid;
+      }
+      calibrated_cap = hi;
+      probe_dit.release_all();
+    }
+
     VramScope vram;
     {
       perf::RunScope perf_run;
       engine::Options o_tight = base_opts;
-      o_tight.vram_budget_bytes = std::size_t(32) << 20;
+      o_tight.vram_budget_bytes = calibrated_cap;
       o_tight.extra = {"fps=12.5", "seconds=4.0", "window-frames=0", "window-blend=average"};
       pipe->configure(o_tight, prof, stream, nullptr, nullptr);
 
@@ -586,8 +650,54 @@ int main() {
               "tight-budget auto-window must latch magi2_window_step_cache_off note once");
       const double diff_vs_single = rel_l2(r1.latent, to_f64(r_single.latent));
       require(diff_vs_single > 1e-4, "tight-budget auto-window must diverge from forced single-pass");
-      std::printf("  [6] tight --vram-budget auto-window (2 renders): deterministic bit-exact, vs single rel_l2=%.3e\n",
-                  diff_vs_single);
+      std::printf("  [6] calibrated tight --vram-budget=%.1f MiB auto-window (2 renders): bit-exact, vs single rel_l2=%.3e\n",
+                  static_cast<double>(calibrated_cap) / (1024.0 * 1024.0), diff_vs_single);
+    }
+
+    // [7] Issue #737 fail-closed enforcement: impossible 32 MiB cap, over-budget explicit --window-frames, & :w0 multi-shape.
+    {
+      pipe->release_vram(stream);
+      gpu::sync_download(stream);
+
+      // 7a. 32 MiB impossible budget must fail closed cleanly with 0 B VRAM leak.
+      engine::Options o_imp = base_opts;
+      o_imp.vram_budget_bytes = std::size_t(32) << 20;
+      o_imp.extra = {"fps=12.5", "seconds=4.0", "window-frames=0", "window-blend=average"};
+      pipe->configure(o_imp, prof, stream, nullptr, nullptr);
+      const std::string err_imp = check::error_of([&] { (void)pipe->render(tight_in, stream, nullptr, nullptr); });
+      require(!err_imp.empty() && err_imp.find("GiB") != std::string::npos,
+              "32 MiB --vram-budget must fail closed with formatted GiB error, got: " + err_imp);
+
+      // 7b. Explicit --window-frames=53 (win_t=13) under calibrated_cap (only win_t=9 fits) must fail closed pre-allocation.
+      engine::Options o_exp = base_opts;
+      o_exp.vram_budget_bytes = calibrated_cap;
+      o_exp.extra = {"fps=12.5", "seconds=4.0", "window-frames=53", "window-blend=average"};
+      pipe->configure(o_exp, prof, stream, nullptr, nullptr);
+      const std::string err_exp = check::error_of([&] { (void)pipe->render(tight_in, stream, nullptr, nullptr); });
+      require(!err_exp.empty() && err_exp.find("--window-frames") != std::string::npos &&
+                  err_exp.find("--window-frames auto") != std::string::npos,
+              "over-budget explicit --window-frames must fail closed with actionable hint, got: " + err_exp);
+
+      // 7c. Multi-shape :w0-scoped windowed run preserves monotonic WorkspacePlan step-down across shapes.
+      std::vector<std::uint8_t> ref_rgb(64u * 64u * 3u, 110u);
+      tela_picture ref_pic{};
+      ref_pic.rgb = ref_rgb.data();
+      ref_pic.width = 64;
+      ref_pic.height = 64;
+      ref_pic.window_mask = std::uint64_t{1};
+      tela_inputs multi_in = tight_in;
+      multi_in.prompt = "Keep @Image1";
+      multi_in.sheets = &ref_pic;
+      multi_in.sheet_count = 1;
+      engine::Options o_multi = base_opts;
+      o_multi.vram_budget_bytes = calibrated_cap + (std::size_t(128) << 20);
+      o_multi.extra = {"fps=12.5", "seconds=4.0", "window-frames=33", "window-blend=average",
+                       "video-vae=" + parse::utf8_from_path(wan_ckpt)};
+      pipe->configure(o_multi, prof, stream, nullptr, nullptr);
+      const engine::RenderResult r_multi = pipe->render(multi_in, stream, nullptr, nullptr);
+      require(!r_multi.latent.empty(), "multi-shape :w0 windowed render succeeded");
+      for (float v : r_multi.latent) require(std::isfinite(v), "multi-shape :w0 video finite");
+      std::printf("  [7] fail-closed 32 MiB + explicit over-budget --window-frames + :w0 multi-shape ok\n");
     }
 
     pipe->release_vram(stream);
@@ -599,6 +709,6 @@ int main() {
     cuda::memory_ledger().verify();
     require(cuda::memory_ledger().snapshot().healthy, "memory_ledger healthy after magi2_window_lifecycle");
 
-    std::printf("PASS magi2_window_lifecycle: all 6 Spec 7 L0 tests passed (0 B VRAM leak)\n");
+    std::printf("PASS magi2_window_lifecycle: all 7 Spec 7 + Issue #737 L0 tests passed (0 B VRAM leak)\n");
   });
 }

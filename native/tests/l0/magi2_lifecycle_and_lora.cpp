@@ -18,6 +18,7 @@
 #include "models/magi2/audio_vae.h"
 #include "models/magi2/config.h"
 #include "models/magi2/dit.h"
+#include "models/magi2/hessian_capture.h"
 #include "models/magi2/pipeline.h"
 #include "models/magi2/sampling.h"
 #include "models/magi2/schedule.h"
@@ -1107,7 +1108,9 @@ void test_scenario11_audio_and_video_ref2v(const fs::path& scratch, const gpu::P
   opts.steps = 2;
   opts.is_decode = false;
   opts.has_explicit_vram_budget = true;
-  opts.vram_budget_bytes = std::size_t(1024) << 20;
+  opts.vram_budget_bytes = std::max<std::size_t>(
+      std::size_t(1024) << 20,
+      checked::add(std::max(cuda::self_used_bytes(0), vram::headroom_bytes(0)), std::size_t(512) << 20));
   opts.extra = {
       "fps=12.5",
       "seconds=0.5",
@@ -1285,7 +1288,8 @@ void test_scenario12_oneshot_deferred_decode_est_and_perf(const fs::path& base_c
     opts.is_oneshot = true;
     opts.is_strict_fastpath = true;
     opts.has_explicit_vram_budget = true;
-    opts.vram_budget_bytes = std::size_t(1) << 20;
+    opts.vram_budget_mode = parse::BudgetMode::zero;
+    opts.vram_budget_bytes = 0u;
     opts.has_explicit_ram_budget = true;
     opts.ram_budget_bytes = std::size_t(512) << 20;
     opts.extra = {"fps=12.5", "seconds=0.5"};
@@ -1592,9 +1596,9 @@ void test_scenario13_to_16_ssot_vram_lifecycle(const fs::path& base_ckpt, const 
       Dit cdit;
       WeightLoadOptions clo{};
       cdit.load(base_ckpt, clo, prof, stream);
-      cdit.prepare_workspace(4096, 4096, {3800, 148, 148}, false, 0, 0, 8192, 0);
+      cdit.prepare_workspace(4096, 4096, {3800, 148, 148}, false, 0, 0, WorkspacePlan{.moe_token_chunk = 8192});
       require(cdit.moe_token_chunk() == 8192, "planned moe_token_chunk=8192 must stick");
-      cdit.prepare_workspace(128, 128, {64, 32, 32}, false, 0, 0, 0, 0);
+      cdit.prepare_workspace(128, 128, {64, 32, 32}, false, 0, 0, WorkspacePlan{});
       require(cdit.moe_token_chunk() == 8192,
               "shorter mixed-length CFG prepare_workspace must not clobber moe_token_chunk_");
       cdit.release_all();
@@ -1802,7 +1806,8 @@ void test_scenario13_to_16_ssot_vram_lifecycle(const fs::path& base_ckpt, const 
     popts.is_oneshot = false;
     popts.has_explicit_vram_budget = true;
     popts.vram_budget_mode = parse::BudgetMode::capped;
-    popts.vram_budget_bytes = checked::add(cuda::self_used_bytes(0), std::size_t(320) << 20);
+    popts.vram_budget_bytes =
+        checked::add(std::max(cuda::self_used_bytes(0), vram::headroom_bytes(0)), std::size_t(450) << 20);
     popts.extra = {
         "fps=12.5",
         "seconds=0.5",
@@ -1957,6 +1962,197 @@ void run_parity_dump(const fs::path& dir) {
   std::printf("PASS parity dump written to %s\n", parse::utf8_from_path(dir / "tela_out.safetensors").c_str());
 }
 
+void test_issue_737_layer_slot_stateless_measure_and_atomic_workspace(const fs::path& base_ckpt, const Config& cfg,
+                                                                      const fs::path& scratch,
+                                                                      const gpu::Profile& prof, cudaStream_t stream) {
+  // 1. layer_slot aliasing with mid > hidden (768/1024/1024 & 768/1024/1536), valid < s padding, and reuse eff_s < s.
+  for (int mid : {1024, 1536}) {
+    Config c_mid = cfg;
+    c_mid.split_merge_intermediate = mid;
+    c_mid.moe_heads = (mid == 1536) ? 3 : 2;
+    validate(c_mid);
+    const fs::path mid_ckpt = build_mini_dit_checkpoint(scratch / ("i737_mid_" + std::to_string(mid)), c_mid, nullptr);
+
+    Dit dit_eager, dit_graph;
+    WeightLoadOptions lo{};
+    dit_eager.load(mid_ckpt, lo, prof, stream);
+    dit_eager.set_cuda_graph(plan::CudaGraph::off);
+    dit_graph.load(mid_ckpt, lo, prof, stream);
+    dit_graph.set_cuda_graph(plan::CudaGraph::on);
+
+    // Padded valid < s (pad_rows = 16).
+    const DevInputs in_pad = make_dev_inputs(c_mid, 2, 2, 2, 8, 12, 16, stream);
+    dit_eager.forward(in_pad.view(0.6f), stream);
+    const auto [ev, ea] = download_outputs(in_pad, c_mid, stream);
+    dit_graph.forward(in_pad.view(0.6f), stream);
+    const auto [gv, ga] = download_outputs(in_pad, c_mid, stream);
+    double max_pad = 0.0;
+    for (std::size_t i = 0; i < ev.size(); ++i) max_pad = std::max(max_pad, std::fabs(double(ev[i]) - double(gv[i])));
+    for (std::size_t i = 0; i < ea.size(); ++i) max_pad = std::max(max_pad, std::fabs(double(ea[i]) - double(ga[i])));
+    require(max_pad == 0.0, "layer_slot mid=" + std::to_string(mid) + " valid<s eager vs graph must be bit-exact");
+
+    // Reuse step (eff_s < s via ReuseCache store at step 0, load at step 1).
+    const DevInputs in_reuse = make_dev_inputs(c_mid, 2, 2, 2, 8, 16, 0, stream);
+    plan::Settings pset{};
+    pset.reuse_blocks = 2;
+    plan::Layout play{};
+    play.rows = in_reuse.total_rows;
+    play.reusable_begin = in_reuse.sizes[0] + in_reuse.sizes[1];
+    play.segments = {{0, play.reusable_begin, true}, {play.reusable_begin, play.rows, false}};
+    play.engine_row.resize(static_cast<std::size_t>(play.rows));
+    for (int i = 0; i < play.rows; ++i) play.engine_row[static_cast<std::size_t>(i)] = i;
+    const plan::ModelDims pdims{c_mid.num_layers, c_mid.q_heads, c_mid.head_dim, c_mid.hidden, c_mid.kv_heads,
+                                c_mid.mhc_dim()};
+    plan::Resources pres = plan::open(pset);
+    Arena pstate;
+    pstate.resize(std::max<std::size_t>(256u, plan::state_bytes(pset, play, pdims)));
+    plan::begin(pset, play, pdims, pres, pstate.at(0), stream, false);
+    for (int step = 0; step < 2; ++step) {
+      ForwardInput fi = in_reuse.view(0.6f - 0.1f * float(step));
+      fi.plan_settings = &pset;
+      fi.plan_layout = &play;
+      fi.plan_resources = &pres;
+      fi.plan_state = pstate.at(0);
+      fi.step = step;
+      fi.steps = 4;
+      dit_eager.forward(fi, stream);
+      const auto [rv, ra] = download_outputs(in_reuse, c_mid, stream);
+      require(!rv.empty() && !ra.empty(), "reuse eff_s<s with layer_slot produced finite outputs");
+    }
+    plan::sync(pres);
+
+    dit_eager.release_all();
+    dit_graph.release_all();
+  }
+
+  // 2. Stateless ResidencyMode::all_streamed on resident Dit matches real streamed Dit bit-exact (merge_hold + post_buf).
+  {
+    Dit res_dit, str_dit;
+    WeightLoadOptions lo_res{};
+    res_dit.load(base_ckpt, lo_res, prof, stream);
+    WeightLoadOptions lo_str{};
+    lo_str.budget.allow_resident_weights = false;
+    str_dit.load(base_ckpt, lo_str, prof, stream);
+
+    const std::array<int, 3> sz = {128, 32, 32};
+    const int s = 192;
+    const std::size_t res_live = res_dit.measure_scratch_bytes(
+        s, s, sz, false, 0, ScratchConfig{.moe_chunk = 1024, .residency = ResidencyMode::all_resident});
+    const std::size_t res_as_streamed = res_dit.measure_scratch_bytes(
+        s, s, sz, false, 0, ScratchConfig{.moe_chunk = 1024, .residency = ResidencyMode::all_streamed});
+    const std::size_t real_streamed = str_dit.measure_scratch_bytes(
+        s, s, sz, false, 0, ScratchConfig{.moe_chunk = 1024, .residency = ResidencyMode::live});
+    require(res_as_streamed == real_streamed,
+            "stateless ResidencyMode::all_streamed must match real streamed Dit scratch bit-exact");
+    require(res_as_streamed > res_live,
+            "all_streamed scratch must strictly exceed all_resident scratch (accounts for merge_hold + post_buf)");
+    res_dit.release_all();
+    str_dit.release_all();
+  }
+
+  // 3. prepare_workspace tight-budget step-down, convergent arena shrink, atomic impossible-cap unwind & Hessian guard.
+  {
+    Config c_step = cfg;
+    c_step.moe_top_k = 6;
+    c_step.expert_intermediate = 2048;
+    validate(c_step);
+    const fs::path step_ckpt = build_mini_dit_checkpoint(scratch / "i737_step_moe", c_step, nullptr);
+    const DevInputs in = make_dev_inputs(c_step, 2, 2, 2, 8, 8, 0, stream);
+    Dit dit;
+    WeightLoadOptions lo{};
+    lo.budget.allow_resident_weights = false;
+    dit.load(step_ckpt, lo, prof, stream);
+    dit.prepare_workspace(in.total_rows, in.valid_rows, in.sizes, false);
+    dit.forward(in.view(0.6f), stream);
+    const auto [ref_v, ref_a] = download_outputs(in, c_step, stream);
+
+    // 3a. Tight Ledger cap must step down an oversized planned moe_token_chunk=8192 instead of bypassing budget.
+    const std::size_t slot_b = dit.weights().stream_pieces().slot_bytes;
+    const std::size_t min_ring =
+        ring_arena_bytes(dit.weights().min_ring_slots(), slot_b, dit.weights().post_upload_scratch_bytes());
+    const std::array<int, 3> big_sz = {7800, 196, 196};
+    const int big_rows = 8192;
+    const std::size_t s_min = dit.measure_scratch_bytes(
+        big_rows, big_rows, big_sz, false, 0,
+        ScratchConfig{.moe_chunk = k_min_moe_token_chunk, .residency = ResidencyMode::live});
+    const std::size_t s_big = dit.measure_scratch_bytes(
+        big_rows, big_rows, big_sz, false, 0, ScratchConfig{.moe_chunk = 8192, .residency = ResidencyMode::live});
+    require(s_big > s_min, "8192 chunk scratch must exceed 1024 chunk scratch");
+
+    // Pre-grow scratch_arena_ to s_big (so convergent shrink is also exercised under tight cap!).
+    dit.prepare_workspace(big_rows, big_rows, big_sz, false, 0, 0, WorkspacePlan{.moe_token_chunk = 8192});
+    require(dit.moe_token_chunk() == 8192, "roomy GPU must accept planned moe_token_chunk=8192");
+
+    const std::size_t owned_ws = dit.phase_scratch_bytes();
+    const std::size_t mid_ws = s_min + min_ring + (s_big - s_min) / 2u;
+    std::size_t cap_lo = mid_ws;
+    std::size_t cap_hi = cuda::device_vram_info(0).total_bytes;
+    for (int it = 0; it < 48 && cap_lo < cap_hi; ++it) {
+      const std::size_t mid = cap_lo + (cap_hi - cap_lo) / 2u;
+      if (vram::usable_bytes(0, owned_ws, mid, 0u) < mid_ws) cap_lo = mid + 1u;
+      else cap_hi = mid;
+    }
+    const std::size_t eff_usable = vram::usable_bytes(0, owned_ws, cap_hi, 0u);
+    require(eff_usable >= s_min + min_ring && eff_usable < s_big + min_ring,
+            "calibrated tight cap must land strictly between min and 8192-chunk workspace");
+    {
+      const admission::Ledger::Budget tight_vram(
+          cuda::memory_ledger(),
+          {admission::Ledger::Ceiling{admission::Resource{admission::ResourceKind::device, 0}, 0, cap_hi}});
+      dit.prepare_workspace(big_rows, big_rows, big_sz, false, 0, 0, WorkspacePlan{.moe_token_chunk = 8192});
+      require(dit.moe_token_chunk() < 8192 && dit.moe_token_chunk() >= k_min_moe_token_chunk,
+              "tight Ledger cap must step down planned moe_token_chunk=8192 instead of bypassing budget");
+      require(dit.phase_scratch_bytes() <= eff_usable,
+              "convergent arena shrink must keep total workspace within tight cap");
+    }
+
+    // 3b. Impossible cap must fail closed atomically without mutating state/arenas, and subsequent forward is bit-exact.
+    dit.prepare_workspace(in.total_rows, in.valid_rows, in.sizes, false, 0, 0,
+                          WorkspacePlan{.moe_token_chunk = 1024, .ring_slots = 2});
+    const int saved_chunk = dit.moe_token_chunk();
+    const int saved_slots = dit.ring_slots();
+    const bool saved_hoist = dit.allow_w2_hoist();
+    const std::size_t saved_vram = dit.vram_bytes();
+    {
+      const admission::Ledger::Budget impossible(
+          cuda::memory_ledger(),
+          {admission::Ledger::Ceiling{admission::Resource{admission::ResourceKind::device, 0}, 0, std::size_t(1) << 20}});
+      const std::string err = check::error_of([&] {
+        dit.prepare_workspace(4096, 4096, {3800, 148, 148}, false, 0, 0, WorkspacePlan{.moe_token_chunk = 8192});
+      });
+      require(!err.empty() && err.find("GiB") != std::string::npos,
+              "impossible cap prepare_workspace must fail closed with formatted GiB budget error, got: " + err);
+    }
+    require(dit.moe_token_chunk() == saved_chunk && dit.ring_slots() == saved_slots &&
+                dit.allow_w2_hoist() == saved_hoist && dit.vram_bytes() == saved_vram,
+            "failed prepare_workspace must leave Dit state and arenas completely unchanged");
+    dit.forward(in.view(0.6f), stream);
+    const auto [after_v, after_a] = download_outputs(in, c_step, stream);
+    for (std::size_t i = 0; i < ref_v.size(); ++i) {
+      require(after_v[i] == ref_v[i], "forward after atomic prepare_workspace failure must be bit-exact (video)");
+    }
+    for (std::size_t i = 0; i < ref_a.size(); ++i) {
+      require(after_a[i] == ref_a[i], "forward after atomic prepare_workspace failure must be bit-exact (audio)");
+    }
+
+    // 3c. Hessian capture guard: must never disable allow_w2_hoist when hessian_capture_ is active.
+    HessianCaptureConfig hcfg{};
+    hcfg.device = 0;
+    hcfg.out_dir = scratch / "i737_hcap";
+    hcfg.model_cfg = c_step;
+    hcfg.checkpoint_hash = "i737_test_hash";
+    hcfg.capture_steps = {0};
+    HessianCapture hcap(hcfg);
+    dit.set_hessian_capture(&hcap);
+    dit.prepare_workspace(in.total_rows, in.valid_rows, in.sizes, false, 0, 0,
+                          WorkspacePlan{.moe_token_chunk = 1024, .allow_w2_hoist = false});
+    require(dit.allow_w2_hoist(), "Hessian capture guard must force allow_w2_hoist=true");
+    dit.set_hessian_capture(nullptr);
+    dit.release_all();
+  }
+  std::printf("PASS Issue #737 layer_slot + stateless measure + atomic workspace + Hessian guard\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -2003,5 +2199,6 @@ int main(int argc, char** argv) {
     test_scenario11_audio_and_video_ref2v(tmp.dir, prof, stream);
     test_scenario12_oneshot_deferred_decode_est_and_perf(base_ckpt, cfg, tmp.dir, prof, stream);
     test_scenario13_to_16_ssot_vram_lifecycle(base_ckpt, cfg, tmp.dir, prof, stream);
+    test_issue_737_layer_slot_stateless_measure_and_atomic_workspace(base_ckpt, cfg, tmp.dir, prof, stream);
   });
 }

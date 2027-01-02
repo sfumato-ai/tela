@@ -1315,10 +1315,10 @@ class Magi2Pipeline final : public engine::Pipeline {
         }
       }
       ensure_text_encoder();
-      const TokenizedPrompt tok = tokenize_prompt(*text_enc_->tokenizer(), format_text(raw_prompt));
+      const TokenizedPrompt tok = tokenize_for_prompt(refs, refmods, raw_prompt, true, nullptr);
       probed_text_tokens = static_cast<int>(tok.ids.size() - std::min(tok.prompt_start, tok.ids.size()));
       if (need_uncond) {
-        const TokenizedPrompt utok = tokenize_prompt(*text_enc_->tokenizer(), format_text(eff_prompt_neg));
+        const TokenizedPrompt utok = tokenize_for_prompt(refs, refmods, eff_prompt_neg, false, nullptr);
         probed_uncond_tokens = static_cast<int>(utok.ids.size() - std::min(utok.prompt_start, utok.ids.size()));
       }
       return probed_text_tokens;
@@ -1394,6 +1394,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       cand_wl.spark_enabled = cand_spark;
       cand_wl.reuse_tail_rows = cand_reuse_tail;
       cand_wl.qkv_chunk = qkv_chunk_rows;
+      cand_wl.capturing_hessian = !is_windowed_cand && !capture_hessians_.empty();
       if (need_uncond) {
         cand_wl.uncond_total_rows = mp_uncond.total_rows;
         cand_wl.uncond_sizes = mp_uncond.sizes;
@@ -1403,7 +1404,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       return window::Fit{vp.fits, vp.fits ? vp.peak_bytes : vp.min_required_bytes};
     };
 
-    const window::Plan win_plan =
+    window::Plan win_plan =
         window::plan(win_q, lat_t, n_audio, 0, extras_.window_frames, extras_.window_overlap, probe_win_fit,
                      window::NoFit{});
     validate_window_compat(extras_, eff_cfg_scale, win_plan, win_sched, eff_steps);
@@ -1411,21 +1412,35 @@ class Magi2Pipeline final : public engine::Pipeline {
       throw parse::ValidationError("magi2: --capture-hessians is not supported with multi-window sampling",
                                    "capture-hessians");
     }
+    {
+      const window::Fit chosen_fit = probe_win_fit(win_plan.window_t);
+      if (!chosen_fit.fits) {
+        int max_fit_frames = 0;
+        if (extras_.window_frames > 0) {
+          const window::Plan auto_probe =
+              window::plan(win_q, lat_t, n_audio, 0, 0, extras_.window_overlap, probe_win_fit, window::NoFit{});
+          if (probe_win_fit(auto_probe.window_t).fits) {
+            max_fit_frames = win_q.pixel_frames(auto_probe.window_t);
+          }
+        }
+        throw std::runtime_error(format_vram_budget_error(VramBudgetFailure{
+            .required_bytes = chosen_fit.peak_bytes,
+            .usable_bytes = vram::usable_bytes(device_, vram_mapped_bytes(), budget_cfg_.vram_cap_bytes, 0),
+            .cap_bytes = budget_cfg_.vram_cap_bytes,
+            .window_t = win_plan.window_t,
+            .window_frames = win_q.pixel_frames(win_plan.window_t),
+            .max_fit_window_frames = max_fit_frames,
+            .explicit_window = extras_.window_frames > 0,
+        }));
+      }
+    }
 
     if (win_plan.is_windowed()) {
       prompt_cache_hit = false;
-      if (win_plan.auto_windowed) {
-        log("window", std::format("auto-windowed total_t={} -> win_t={} windows={} est_single_mb={:.1f}", lat_t,
-                                  win_plan.window_t, win_plan.windows.size(),
-                                  static_cast<double>(win_plan.est_single_pass_bytes) / (1024.0 * 1024.0)));
-      }
       if (win_sched.seq_steps < eff_steps) {
         static std::atomic<std::uint64_t> step_cache_note_epoch{0};
         perf::state().note_once(step_cache_note_epoch, "magi2_window_step_cache_off", "blended_multi_window");
       }
-
-      const window::PromptBeats beats =
-          split_json_timeline(raw_prompt, win_plan, win_q, static_cast<double>(req.fps), extras_.is_window_rope_global);
 
       std::vector<std::uint64_t> pic_masks;
       pic_masks.reserve(refs.pics.size() + refmods.images.size());
@@ -1435,66 +1450,177 @@ class Magi2Pipeline final : public engine::Pipeline {
       vid_masks.reserve(refs.vids.size() + refmods.videos.size());
       for (const tela_video& v : refs.vids) vid_masks.push_back(v.window_mask);
       vid_masks.resize(refs.vids.size() + refmods.videos.size(), 0ULL);
-      std::vector<WindowRefSlice> slices =
-          slice_window_refs(win_plan.windows.size(), pic_masks, vid_masks, ref_specs, ref_vid_rows_h, ref_aud_rows_h,
-                            cfg_.video_in_channels, cfg_.audio_in_channels);
 
-      std::vector<WindowInputs> win_inputs(win_plan.windows.size());
-      {
-        ensure_text_budget(stream);
-        ensure_text_encoder();
-        TextEvictGuard evict_guard{text_enc_.get()};
-
-        std::vector<__nv_bfloat16> shared_uncond_feats;
-        int shared_uncond_tokens = 0;
-        if (need_uncond) {
-          encode_one_prompt(refs, refmods, eff_prompt_neg, false, shared_uncond_feats, shared_uncond_tokens, stream);
+      std::vector<WindowInputs> win_inputs;
+      WorkloadShape win_wl{};
+      VramPlan win_vp{};
+      for (int attempt = 0; attempt < 2; ++attempt) {
+        if (win_plan.auto_windowed) {
+          log("window", std::format("auto-windowed total_t={} -> win_t={} windows={} est_single_mb={:.1f}", lat_t,
+                                    win_plan.window_t, win_plan.windows.size(),
+                                    static_cast<double>(win_plan.est_single_pass_bytes) / (1024.0 * 1024.0)));
         }
 
-        struct TextCacheKey {
-          std::string prompt;
-          std::vector<std::size_t> pic_indices;
-          std::vector<std::size_t> vid_indices;
-          int standalone_audio_count = 0;
-          bool operator==(const TextCacheKey&) const = default;
-        };
-        std::vector<std::pair<TextCacheKey, std::size_t>> encoded_keys;
-        encoded_keys.reserve(win_plan.windows.size());
+        const window::PromptBeats beats =
+            split_json_timeline(raw_prompt, win_plan, win_q, static_cast<double>(req.fps), extras_.is_window_rope_global);
+        std::vector<WindowRefSlice> slices =
+            slice_window_refs(win_plan.windows.size(), pic_masks, vid_masks, ref_specs, ref_vid_rows_h, ref_aud_rows_h,
+                              cfg_.video_in_channels, cfg_.audio_in_channels);
 
-        for (std::size_t wi = 0; wi < win_plan.windows.size(); ++wi) {
-          WindowInputs& dst = win_inputs[wi];
-          WindowRefSlice& sl = slices[wi];
-          dst.ref_vid_rows = std::move(sl.ref_vid_rows);
-          dst.ref_aud_rows = std::move(sl.ref_aud_rows);
-          dst.ref_specs = std::move(sl.ref_specs);
+        win_inputs.assign(win_plan.windows.size(), WindowInputs{});
+        {
+          ensure_text_budget(stream);
+          ensure_text_encoder();
+          TextEvictGuard evict_guard{text_enc_.get()};
+
+          std::vector<__nv_bfloat16> shared_uncond_feats;
+          int shared_uncond_tokens = 0;
           if (need_uncond) {
-            dst.uncond_text_feats = shared_uncond_feats;
-            dst.l_text_uncond = shared_uncond_tokens;
+            encode_one_prompt(refs, refmods, eff_prompt_neg, false, shared_uncond_feats, shared_uncond_tokens, stream);
           }
 
-          const std::string& wprompt = (beats.split_active && wi < beats.texts.size()) ? beats.texts[wi] : raw_prompt;
-          TextCacheKey key{wprompt, sl.pic_indices, sl.vid_indices, refs.standalone_audio_count};
-          const auto hit = std::find_if(encoded_keys.begin(), encoded_keys.end(),
-                                        [&](const auto& kv) { return kv.first == key; });
-          if (hit != encoded_keys.end()) {
-            dst.text_feats = win_inputs[hit->second].text_feats;
-            dst.l_text = win_inputs[hit->second].l_text;
-            continue;
-          }
+          struct TextCacheKey {
+            std::string prompt;
+            std::vector<std::size_t> pic_indices;
+            std::vector<std::size_t> vid_indices;
+            int standalone_audio_count = 0;
+            bool operator==(const TextCacheKey&) const = default;
+          };
+          std::vector<std::pair<TextCacheKey, std::size_t>> encoded_keys;
+          encoded_keys.reserve(win_plan.windows.size());
 
-          ExtractedRefs wrefs{};
-          wrefs.standalone_audio_count = refs.standalone_audio_count;
-          wrefs.pics.reserve(sl.pic_indices.size());
-          for (std::size_t idx : sl.pic_indices) {
-            if (idx < refs.pics.size()) wrefs.pics.push_back(refs.pics[idx]);
+          for (std::size_t wi = 0; wi < win_plan.windows.size(); ++wi) {
+            WindowInputs& dst = win_inputs[wi];
+            WindowRefSlice& sl = slices[wi];
+            dst.ref_vid_rows = std::move(sl.ref_vid_rows);
+            dst.ref_aud_rows = std::move(sl.ref_aud_rows);
+            dst.ref_specs = std::move(sl.ref_specs);
+            if (need_uncond) {
+              dst.uncond_text_feats = shared_uncond_feats;
+              dst.l_text_uncond = shared_uncond_tokens;
+            }
+
+            const std::string& wprompt = (beats.split_active && wi < beats.texts.size()) ? beats.texts[wi] : raw_prompt;
+            TextCacheKey key{wprompt, sl.pic_indices, sl.vid_indices, refs.standalone_audio_count};
+            const auto hit = std::find_if(encoded_keys.begin(), encoded_keys.end(),
+                                          [&](const auto& kv) { return kv.first == key; });
+            if (hit != encoded_keys.end()) {
+              dst.text_feats = win_inputs[hit->second].text_feats;
+              dst.l_text = win_inputs[hit->second].l_text;
+              continue;
+            }
+
+            ExtractedRefs wrefs{};
+            wrefs.standalone_audio_count = refs.standalone_audio_count;
+            wrefs.pics.reserve(sl.pic_indices.size());
+            for (std::size_t idx : sl.pic_indices) {
+              if (idx < refs.pics.size()) wrefs.pics.push_back(refs.pics[idx]);
+            }
+            wrefs.vids.reserve(sl.vid_indices.size());
+            for (std::size_t idx : sl.vid_indices) {
+              if (idx < refs.vids.size()) wrefs.vids.push_back(refs.vids[idx]);
+            }
+            encode_one_prompt(wrefs, refmods, wprompt, true, dst.text_feats, dst.l_text, stream);
+            encoded_keys.emplace_back(std::move(key), wi);
           }
-          wrefs.vids.reserve(sl.vid_indices.size());
-          for (std::size_t idx : sl.vid_indices) {
-            if (idx < refs.vids.size()) wrefs.vids.push_back(refs.vids[idx]);
-          }
-          encode_one_prompt(wrefs, refmods, wprompt, true, dst.text_feats, dst.l_text, stream);
-          encoded_keys.emplace_back(std::move(key), wi);
         }
+
+        const int win_t = win_plan.windows[0].video_len;
+        const int win_a = win_plan.windows[0].audio_len;
+        const int win_nv = checked::narrow<int>(checked::mul(
+            static_cast<std::size_t>(win_t),
+            checked::mul(static_cast<std::size_t>(lat_h), static_cast<std::size_t>(lat_w))));
+        const std::size_t win_ve =
+            checked::mul(static_cast<std::size_t>(cfg_.video_in_channels), static_cast<std::size_t>(win_nv));
+        const std::size_t win_ae =
+            checked::mul(static_cast<std::size_t>(win_a), static_cast<std::size_t>(cfg_.audio_in_channels));
+        win_wl = WorkloadShape{};
+        win_wl.qkv_chunk = qkv_chunk_rows;
+        std::size_t max_win_vid_all = win_ve;
+        std::size_t max_win_aud_all = win_ae;
+        std::size_t max_win_text_elems = 0u;
+        std::size_t win_uncond_text = 0u;
+        for (const WindowInputs& wi_in : win_inputs) {
+          const int rv = static_cast<int>(wi_in.ref_vid_rows.size() / static_cast<std::size_t>(cfg_.video_in_channels));
+          const int ra = static_cast<int>(wi_in.ref_aud_rows.size() / static_cast<std::size_t>(cfg_.audio_in_channels));
+          const ModalityPerm mp = build_modality_perm(win_nv, win_a, wi_in.l_text, ra, rv);
+          if (mp.total_rows > win_wl.total_rows) {
+            win_wl.total_rows = mp.total_rows;
+            win_wl.valid_rows = mp.total_rows;
+            win_wl.sizes = mp.sizes;
+          }
+          max_win_vid_all = std::max(
+              max_win_vid_all,
+              checked::mul(static_cast<std::size_t>(cfg_.video_in_channels), static_cast<std::size_t>(win_nv + rv)));
+          max_win_aud_all = std::max(
+              max_win_aud_all,
+              checked::mul(static_cast<std::size_t>(win_a + ra), static_cast<std::size_t>(cfg_.audio_in_channels)));
+          max_win_text_elems = std::max(max_win_text_elems, wi_in.text_feats.size());
+          if (need_uncond) {
+            const ModalityPerm mpu = build_modality_perm(win_nv, win_a, wi_in.l_text_uncond, 0, 0);
+            if (mpu.total_rows > win_wl.uncond_total_rows) {
+              win_wl.uncond_total_rows = mpu.total_rows;
+              win_wl.uncond_sizes = mpu.sizes;
+            }
+            win_uncond_text = std::max(win_uncond_text, wi_in.uncond_text_feats.size());
+          }
+        }
+        const int max_w_rows = std::max(win_wl.total_rows, win_wl.uncond_total_rows);
+        win_wl.spark_enabled = want_spark_any && max_w_rows >= eff_attention.min_rows;
+        const StepArenaSpec win_step_spec = build_step_arena_spec(StepArenaParams{
+            .vid_elems = win_ve,
+            .vid_all_elems = max_win_vid_all,
+            .aud_elems = win_ae,
+            .aud_all_elems = max_win_aud_all,
+            .text_bf16_elems = max_win_text_elems,
+            .cond_rows = static_cast<std::size_t>(max_w_rows),
+            .max_total_rows = static_cast<std::size_t>(max_w_rows),
+            .is_windowed = true,
+            .need_prefix_aug = (win_sched.seq_steps > 0 && extras_.prefix_noise_aug > 0.0f),
+            .need_uncond = need_uncond,
+            .uncond_text_bf16_elems = win_uncond_text,
+            .uncond_rows = static_cast<std::size_t>(max_w_rows),
+            .need_v_mask = (win_sched.seq_steps > 0 || !clean_vid_h.empty()),
+            .need_a_mask = (win_a > 0 && (win_sched.seq_steps > 0 || !clean_aud_h.empty())),
+        });
+        const std::size_t win_sampler_b = sampler_arena_bytes(SamplerArenaSpec{
+            .vid_elems = win_ve,
+            .aud_elems = win_ae,
+            .sampler = extras_.sampler,
+            .cfg_scale = eff_cfg_scale,
+            .guidance = extras_.guidance,
+            .step_cache = (win_sched.seq_steps == eff_steps) ? eff_attention.step_cache : plan::StepCache::off,
+        });
+        win_vp = dit_.make_vram_plan(
+            win_wl, checked::add(plan_step_arena(win_step_spec).total_bytes, win_sampler_b), vram_mapped_bytes(),
+            budget_cfg_);
+        if (win_vp.fits) break;
+
+        if (attempt == 0 && extras_.window_frames == 0 && win_plan.window_t > win_q.min_window_tokens) {
+          for (const WindowInputs& wi_in : win_inputs) {
+            probed_text_tokens = std::max(probed_text_tokens, wi_in.l_text);
+            probed_uncond_tokens = std::max(probed_uncond_tokens, wi_in.l_text_uncond);
+          }
+          const int prev_win_t = win_plan.window_t;
+          win_plan = window::plan(win_q, lat_t, n_audio, 0, 0, extras_.window_overlap, probe_win_fit, window::NoFit{});
+          if (win_plan.window_t >= prev_win_t) {
+            const int shrunk_t = std::max(win_q.min_window_tokens, prev_win_t - win_q.stride_tokens);
+            win_plan = window::plan_fixed(win_q, lat_t, n_audio, 0, shrunk_t, extras_.window_overlap, true, false,
+                                          win_plan.est_single_pass_bytes);
+          }
+          validate_window_compat(extras_, eff_cfg_scale, win_plan, win_sched, eff_steps);
+          continue;
+        }
+
+        throw std::runtime_error(format_vram_budget_error(VramBudgetFailure{
+            .required_bytes = win_vp.min_required_bytes,
+            .usable_bytes = vram::usable_bytes(device_, vram_mapped_bytes(), budget_cfg_.vram_cap_bytes, 0),
+            .cap_bytes = budget_cfg_.vram_cap_bytes,
+            .window_t = win_plan.window_t,
+            .window_frames = win_q.pixel_frames(win_plan.window_t),
+            .max_fit_window_frames = 0,
+            .explicit_window = extras_.window_frames > 0,
+        }));
       }
       if (is_oneshot_ && text_enc_) {
         text_enc_->evict();
@@ -1508,75 +1634,6 @@ class Magi2Pipeline final : public engine::Pipeline {
       hud_base.spark_topk = eff_attention.topk;
       emit_hud(TELA_STAGE_ENCODE_DONE, encode_ms);
 
-      const int win_t = win_plan.windows[0].video_len;
-      const int win_a = win_plan.windows[0].audio_len;
-      const int win_nv = checked::narrow<int>(checked::mul(
-          static_cast<std::size_t>(win_t),
-          checked::mul(static_cast<std::size_t>(lat_h), static_cast<std::size_t>(lat_w))));
-      const std::size_t win_ve =
-          checked::mul(static_cast<std::size_t>(cfg_.video_in_channels), static_cast<std::size_t>(win_nv));
-      const std::size_t win_ae =
-          checked::mul(static_cast<std::size_t>(win_a), static_cast<std::size_t>(cfg_.audio_in_channels));
-      WorkloadShape win_wl{};
-      win_wl.qkv_chunk = qkv_chunk_rows;
-      std::size_t max_win_vid_all = win_ve;
-      std::size_t max_win_aud_all = win_ae;
-      std::size_t max_win_text_elems = 0u;
-      std::size_t win_uncond_text = 0u;
-      for (const WindowInputs& wi_in : win_inputs) {
-        const int rv = static_cast<int>(wi_in.ref_vid_rows.size() / static_cast<std::size_t>(cfg_.video_in_channels));
-        const int ra = static_cast<int>(wi_in.ref_aud_rows.size() / static_cast<std::size_t>(cfg_.audio_in_channels));
-        const ModalityPerm mp = build_modality_perm(win_nv, win_a, wi_in.l_text, ra, rv);
-        if (mp.total_rows > win_wl.total_rows) {
-          win_wl.total_rows = mp.total_rows;
-          win_wl.valid_rows = mp.total_rows;
-          win_wl.sizes = mp.sizes;
-        }
-        max_win_vid_all = std::max(
-            max_win_vid_all,
-            checked::mul(static_cast<std::size_t>(cfg_.video_in_channels), static_cast<std::size_t>(win_nv + rv)));
-        max_win_aud_all = std::max(
-            max_win_aud_all,
-            checked::mul(static_cast<std::size_t>(win_a + ra), static_cast<std::size_t>(cfg_.audio_in_channels)));
-        max_win_text_elems = std::max(max_win_text_elems, wi_in.text_feats.size());
-        if (need_uncond) {
-          const ModalityPerm mpu = build_modality_perm(win_nv, win_a, wi_in.l_text_uncond, 0, 0);
-          if (mpu.total_rows > win_wl.uncond_total_rows) {
-            win_wl.uncond_total_rows = mpu.total_rows;
-            win_wl.uncond_sizes = mpu.sizes;
-          }
-          win_uncond_text = std::max(win_uncond_text, wi_in.uncond_text_feats.size());
-        }
-      }
-      const int max_w_rows = std::max(win_wl.total_rows, win_wl.uncond_total_rows);
-      win_wl.spark_enabled = want_spark_any && max_w_rows >= eff_attention.min_rows;
-      const StepArenaSpec win_step_spec = build_step_arena_spec(StepArenaParams{
-          .vid_elems = win_ve,
-          .vid_all_elems = max_win_vid_all,
-          .aud_elems = win_ae,
-          .aud_all_elems = max_win_aud_all,
-          .text_bf16_elems = max_win_text_elems,
-          .cond_rows = static_cast<std::size_t>(max_w_rows),
-          .max_total_rows = static_cast<std::size_t>(max_w_rows),
-          .is_windowed = true,
-          .need_prefix_aug = (win_sched.seq_steps > 0 && extras_.prefix_noise_aug > 0.0f),
-          .need_uncond = need_uncond,
-          .uncond_text_bf16_elems = win_uncond_text,
-          .uncond_rows = static_cast<std::size_t>(max_w_rows),
-          .need_v_mask = (win_sched.seq_steps > 0 || !clean_vid_h.empty()),
-          .need_a_mask = (win_a > 0 && (win_sched.seq_steps > 0 || !clean_aud_h.empty())),
-      });
-      const std::size_t win_sampler_b = sampler_arena_bytes(SamplerArenaSpec{
-          .vid_elems = win_ve,
-          .aud_elems = win_ae,
-          .sampler = extras_.sampler,
-          .cfg_scale = eff_cfg_scale,
-          .guidance = extras_.guidance,
-          .step_cache = (win_sched.seq_steps == eff_steps) ? eff_attention.step_cache : plan::StepCache::off,
-      });
-      const VramPlan win_vp = dit_.make_vram_plan(
-          win_wl, checked::add(plan_step_arena(win_step_spec).total_bytes, win_sampler_b), vram_mapped_bytes(),
-          budget_cfg_);
       WeightBudgetConfig win_budget = budget_cfg_;
       win_budget.host_pin_reserve_bytes = checked::add(win_budget.host_pin_reserve_bytes, io_stage_need_pin_bytes());
       prepare_dit(win_vp, win_budget, restore_ms, stream);
@@ -1619,8 +1676,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       wreq.mask_aud = mask_aud_h;
       wreq.pinned_lat_frames = pinned_lat_frames;
       wreq.windows = win_inputs;
-      wreq.planned_moe_chunk = win_vp.moe_token_chunk;
-      wreq.planned_ring_slots = win_vp.ring_slots;
+      wreq.workspace_plan = win_vp.workspace_plan();
       wreq.cancel_flag = cancel_flag_;
 
       auto on_wstep = [&](int step, int total_steps, double step_ms_val) {
@@ -1868,6 +1924,7 @@ class Magi2Pipeline final : public engine::Pipeline {
     wl.spark_enabled = want_spark;
     wl.reuse_tail_rows = reuse_tail_rows;
     wl.qkv_chunk = qkv_chunk_rows;
+    wl.capturing_hessian = !capture_hessians_.empty();
     if (need_uncond) {
       wl.uncond_total_rows = mperm_uncond.total_rows;
       wl.uncond_sizes = mperm_uncond.sizes;
@@ -1881,6 +1938,17 @@ class Magi2Pipeline final : public engine::Pipeline {
     }
     const VramPlan vp = dit_.make_vram_plan(
         wl, checked::add(checked::add(lay.total_bytes, sampler_bytes), hessian_vram), vram_mapped_bytes(), run_budget);
+    if (!vp.fits) {
+      throw std::runtime_error(format_vram_budget_error(VramBudgetFailure{
+          .required_bytes = vp.min_required_bytes,
+          .usable_bytes = vram::usable_bytes(device_, vram_mapped_bytes(), run_budget.vram_cap_bytes, 0),
+          .cap_bytes = run_budget.vram_cap_bytes,
+          .window_t = lat_t,
+          .window_frames = win_q.pixel_frames(lat_t),
+          .max_fit_window_frames = 0,
+          .explicit_window = extras_.window_frames > 0,
+      }));
+    }
     prepare_dit(vp, run_budget, restore_ms, stream);
 
     if (plan_resources_.cache) plan::sync(plan_resources_);
@@ -1974,12 +2042,21 @@ class Magi2Pipeline final : public engine::Pipeline {
       plan::record_ref_cache_perf(reuse_cfg, plan_layout, eff_steps, plan_resources_);
     }
 
-    if (need_uncond) {
+    if (!need_uncond) {
+      dit_.prepare_workspace(total_rows, total_rows, sizes, want_spark, reuse_tail_rows, qkv_chunk_rows,
+                             vp.workspace_plan());
+    } else if (total_rows >= mperm_uncond.total_rows) {
+      dit_.prepare_workspace(total_rows, total_rows, sizes, want_spark, reuse_tail_rows, qkv_chunk_rows,
+                             vp.workspace_plan());
       dit_.prepare_workspace(mperm_uncond.total_rows, mperm_uncond.total_rows, mperm_uncond.sizes, want_spark, 0,
-                             qkv_chunk_rows, vp.moe_token_chunk, vp.ring_slots);
+                             qkv_chunk_rows,
+                             WorkspacePlan{dit_.moe_token_chunk(), dit_.ring_slots(), dit_.allow_w2_hoist()});
+    } else {
+      dit_.prepare_workspace(mperm_uncond.total_rows, mperm_uncond.total_rows, mperm_uncond.sizes, want_spark, 0,
+                             qkv_chunk_rows, vp.workspace_plan());
+      dit_.prepare_workspace(total_rows, total_rows, sizes, want_spark, reuse_tail_rows, qkv_chunk_rows,
+                             WorkspacePlan{dit_.moe_token_chunk(), dit_.ring_slots(), dit_.allow_w2_hoist()});
     }
-    dit_.prepare_workspace(total_rows, total_rows, sizes, want_spark, reuse_tail_rows, qkv_chunk_rows,
-                           vp.moe_token_chunk, vp.ring_slots);
 
     std::vector<float> raw_t_h(static_cast<std::size_t>(max_total_rows), 0.0f);
     std::vector<double> step_ms;
@@ -2436,22 +2513,12 @@ class Magi2Pipeline final : public engine::Pipeline {
     }
   }
 
-  void encode_one_prompt(const ExtractedRefs& refs, const LoadedRefMods& refmods, const std::string& raw_prompt,
-                         bool attach_refs, std::vector<__nv_bfloat16>& out_feats, int& out_tokens,
-                         cudaStream_t stream) {
-    const int tap_layer = std::min(k_qwen35_feature_layer, text_enc_->default_feature_layer());
-    const std::array<int, 1> taps = {tap_layer};
+  TokenizedPrompt tokenize_for_prompt(const ExtractedRefs& refs, const LoadedRefMods& refmods,
+                                      const std::string& raw_prompt, bool attach_refs,
+                                      std::vector<PreparedQwenVideo>* out_qwen_vids) const {
     const bool has_any_visual = refs.has_visual() || refmods.has_visual();
     const int total_standalone_audio = refs.standalone_audio_count + static_cast<int>(refmods.audios.size());
     const std::string formatted = format_text(raw_prompt);
-    qwen35::EncodeRequest er{};
-    er.tap_layers = taps;
-    er.apply_final_norm = false;
-
-    TokenizedPrompt tok{};
-    std::vector<qwen35::ImageRef> qimgs;
-    std::vector<qwen35::VisionTokenSpan> pre_vtokens;
-    std::vector<PreparedQwenVideo> qwen_vids;
     if (attach_refs && has_any_visual) {
       if (refs.has_visual() && !text_enc_->has_vision()) {
         if (text_enc_->config().is_gguf) {
@@ -2474,32 +2541,59 @@ class Magi2Pipeline final : public engine::Pipeline {
                                      "refmod");
       }
       const qwen35::VisionConfig& vc = text_enc_->config().vision;
-      std::vector<RefSlot> ref_slots;
-      ref_slots.reserve(refs.pics.size() + refmods.images.size() + refs.vids.size() + refmods.videos.size() +
-                        static_cast<std::size_t>(total_standalone_audio));
-      for (const tela_picture& pic : refs.pics) {
-        const auto [hb, wb] = vae::smart_resize_pixels(pic.height, pic.width, vc.patch_size, vc.spatial_merge);
-        ref_slots.push_back(RefSlot{RefKind::image, hb / vc.patch_size, wb / vc.patch_size, {}});
-      }
-      for (const LoadedRefModVisual& rm : refmods.images) {
-        ref_slots.push_back(RefSlot{RefKind::image, rm.vision_grid_h, rm.vision_grid_w, {}});
-      }
-      qwen_vids.reserve(refs.vids.size());
+      std::vector<RefImageDim> img_dims;
+      img_dims.reserve(refs.pics.size());
+      for (const tela_picture& pic : refs.pics) img_dims.push_back(RefImageDim{pic.width, pic.height});
+      std::vector<RefVideoDim> vid_dims;
+      vid_dims.reserve(refs.vids.size());
       for (const tela_video& vid : refs.vids) {
-        PreparedQwenVideo qv = prepare_qwen_video(vid.rgb, vid.frames, vid.width, vid.height,
-                                                  static_cast<double>(vid.fps), vc.patch_size, vc.temporal_patch,
-                                                  vc.spatial_merge);
-        ref_slots.push_back(RefSlot{RefKind::video, qv.grid_h, qv.grid_w, qv.pair_timestamps});
-        qwen_vids.push_back(std::move(qv));
+        vid_dims.push_back(RefVideoDim{vid.frames, vid.width, vid.height, static_cast<double>(vid.fps)});
       }
-      for (const LoadedRefModVisual& rm : refmods.videos) {
-        ref_slots.push_back(RefSlot{RefKind::video, rm.vision_grid_h, rm.vision_grid_w, rm.vision_timestamps});
+      const std::vector<RefSlot> ref_slots = build_ref_slots(RefSlotSpec{
+          .images = img_dims,
+          .refmod_images = refmods.images,
+          .videos = vid_dims,
+          .refmod_videos = refmods.videos,
+          .standalone_audio_count = total_standalone_audio,
+          .patch_size = vc.patch_size,
+          .temporal_patch = vc.temporal_patch,
+          .spatial_merge = spatial_merge,
+      });
+      if (out_qwen_vids != nullptr) {
+        out_qwen_vids->clear();
+        out_qwen_vids->reserve(refs.vids.size());
+        for (const tela_video& vid : refs.vids) {
+          out_qwen_vids->push_back(prepare_qwen_video(vid.rgb, vid.frames, vid.width, vid.height,
+                                                      static_cast<double>(vid.fps), vc.patch_size, vc.temporal_patch,
+                                                      vc.spatial_merge));
+        }
       }
-      for (int a = 0; a < total_standalone_audio; ++a) {
-        ref_slots.push_back(RefSlot{RefKind::audio, 0, 0, {}});
-      }
+      return tokenize_multimodal_prompt(*text_enc_->tokenizer(), formatted, ref_slots, spatial_merge);
+    }
+    if (attach_refs && total_standalone_audio > 0) {
+      const std::vector<RefKind> aud_refs(static_cast<std::size_t>(total_standalone_audio), RefKind::audio);
+      return tokenize_prompt(*text_enc_->tokenizer(), formatted, aud_refs);
+    }
+    return tokenize_prompt(*text_enc_->tokenizer(), formatted);
+  }
 
-      tok = tokenize_multimodal_prompt(*text_enc_->tokenizer(), formatted, ref_slots, spatial_merge);
+  void encode_one_prompt(const ExtractedRefs& refs, const LoadedRefMods& refmods, const std::string& raw_prompt,
+                         bool attach_refs, std::vector<__nv_bfloat16>& out_feats, int& out_tokens,
+                         cudaStream_t stream) {
+    const int tap_layer = std::min(k_qwen35_feature_layer, text_enc_->default_feature_layer());
+    const std::array<int, 1> taps = {tap_layer};
+    const bool has_any_visual = refs.has_visual() || refmods.has_visual();
+    qwen35::EncodeRequest er{};
+    er.tap_layers = taps;
+    er.apply_final_norm = false;
+
+    std::vector<qwen35::ImageRef> qimgs;
+    std::vector<qwen35::VisionTokenSpan> pre_vtokens;
+    std::vector<PreparedQwenVideo> qwen_vids;
+    const TokenizedPrompt tok = tokenize_for_prompt(refs, refmods, raw_prompt, attach_refs, &qwen_vids);
+    if (attach_refs && has_any_visual) {
+      const int spatial_merge = text_enc_->has_vision() ? text_enc_->config().vision.spatial_merge : 2;
+      const qwen35::VisionConfig& vc = text_enc_->config().vision;
       const int live_img_count = static_cast<int>(refs.pics.size());
       const int live_vid_count = static_cast<int>(refs.vids.size());
       qimgs.reserve(tok.vision_spans.size());
@@ -2555,12 +2649,7 @@ class Magi2Pipeline final : public engine::Pipeline {
       er.pos_t = tok.pos_t;
       er.pos_h = tok.pos_h;
       er.pos_w = tok.pos_w;
-    } else if (attach_refs && total_standalone_audio > 0) {
-      const std::vector<RefKind> aud_refs(static_cast<std::size_t>(total_standalone_audio), RefKind::audio);
-      tok = tokenize_prompt(*text_enc_->tokenizer(), formatted, aud_refs);
-      er.ids = tok.ids;
     } else {
-      tok = tokenize_prompt(*text_enc_->tokenizer(), formatted);
       er.ids = tok.ids;
     }
 

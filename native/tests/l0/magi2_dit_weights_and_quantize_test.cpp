@@ -16,9 +16,11 @@
 #include "kernels/moe/moe.h"
 #include "models/common/quant_meta.h"
 #include "models/magi2/config.h"
+#include "models/magi2/dit.h"
 #include "models/magi2/dit_weights.h"
 #include "models/magi2/kernels/ops.h"
 #include "models/magi2/quantize.h"
+#include "models/magi2/schedule.h"
 
 #include <seppia_shim/dense.h>
 
@@ -302,6 +304,66 @@ struct MiniCheckpointBuilder {
     }
   }
 
+  void add_int8_convrot(const std::string& stem, int rows, int cols) {
+    std::vector<std::byte> w(std::size_t(rows) * std::size_t(cols));
+    for (std::size_t i = 0; i < w.size(); ++i) {
+      w[i] = static_cast<std::byte>(static_cast<std::int8_t>(static_cast<int>(i % 25u) - 12));
+    }
+    std::vector<std::byte> sc(std::size_t(rows) * sizeof(float));
+    auto* sf = reinterpret_cast<float*>(sc.data());
+    for (int r = 0; r < rows; ++r) sf[r] = 0.015f + 0.001f * static_cast<float>(r % 7);
+    add_raw(stem + ".weight", Dtype::i8, {rows, cols}, std::move(w));
+    add_raw(stem + ".weight_scale", Dtype::f32, {rows}, std::move(sc));
+    add_str_u8(stem + ".comfy_quant", R"({"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256})");
+  }
+
+  void add_w3a8(const std::string& stem, int rows, int cols) {
+    const std::size_t packed_cols = linear::asym_w4a8::packed_row_bytes(cols, 3);
+    std::vector<std::byte> w(std::size_t(rows) * packed_cols, std::byte{0x24});
+    std::vector<std::byte> srel(std::size_t(rows) * std::size_t(cols / 16), std::byte{0x38});
+    std::vector<std::byte> sch(std::size_t(rows) * sizeof(float));
+    auto* sf = reinterpret_cast<float*>(sch.data());
+    std::fill(sf, sf + std::size_t(rows), 0.02f);
+    std::vector<std::byte> cb(8u * sizeof(float));
+    auto* cf = reinterpret_cast<float*>(cb.data());
+    for (int i = 0; i < 8; ++i) cf[i] = static_cast<float>(i - 4) * 12.0f;
+    add_raw(stem + ".weight", Dtype::i8, {rows, static_cast<std::int64_t>(packed_cols)}, std::move(w));
+    add_raw(stem + ".weight_s_rel", Dtype::f8_e4m3, {rows, cols / 16}, std::move(srel));
+    add_raw(stem + ".weight_s_channel", Dtype::f32, {rows}, std::move(sch));
+    add_raw(stem + ".weight_codebook", Dtype::f32, {8}, std::move(cb));
+    add_str_u8(stem + ".comfy_quant", R"({"format":"w3a8_int8","convrot":true,"convrot_groupsize":256,"group_size":16})");
+  }
+
+  void add_fp8(const std::string& stem, int rows, int cols) {
+    std::vector<std::byte> w(std::size_t(rows) * std::size_t(cols), std::byte{0x38});
+    std::vector<std::byte> sc(std::size_t(rows) * sizeof(float));
+    auto* sf = reinterpret_cast<float*>(sc.data());
+    std::fill(sf, sf + std::size_t(rows), 0.05f);
+    add_raw(stem + ".weight", Dtype::f8_e4m3, {rows, cols}, std::move(w));
+    add_raw(stem + ".weight_scale", Dtype::f32, {rows}, std::move(sc));
+  }
+
+  void add_exl3_dense(const std::string& stem, int rows, int cols, int bits) {
+    const int kt = cols / 16;
+    const int nt = rows / 16;
+    const int packed = 16 * bits;
+    const std::size_t tr_words = std::size_t(kt) * nt * packed / 2u;
+    std::vector<std::byte> tr(tr_words * sizeof(std::uint32_t), std::byte{0x5A});
+    std::vector<std::byte> suh(std::size_t(cols) * sizeof(std::uint16_t));
+    auto* suh_h = reinterpret_cast<__half*>(suh.data());
+    for (int i = 0; i < cols; ++i) suh_h[i] = __float2half_rn((i & 1) ? 1.0f : -1.0f);
+    std::vector<std::byte> svh(std::size_t(rows) * sizeof(std::uint16_t));
+    auto* svh_h = reinterpret_cast<__half*>(svh.data());
+    for (int i = 0; i < rows; ++i) svh_h[i] = __float2half_rn(0.05f);
+    add_raw(stem + ".trellis", Dtype::i16, {kt, nt, packed}, std::move(tr));
+    add_raw(stem + ".suh", Dtype::f16, {cols}, std::move(suh));
+    add_raw(stem + ".svh", Dtype::f16, {rows}, std::move(svh));
+    std::vector<std::byte> mcg_b(sizeof(std::int32_t));
+    const std::int32_t mcg_val = static_cast<std::int32_t>(seppia::weights::k_exl3_mcg_mult);
+    std::memcpy(mcg_b.data(), &mcg_val, sizeof(mcg_val));
+    add_raw(stem + ".mcg", Dtype::i32, {}, std::move(mcg_b));
+  }
+
   void write(const fs::path& dir, const Config& c,
              std::span<const std::pair<std::string, std::string>> meta = {}) {
     fs::create_directories(dir);
@@ -310,7 +372,19 @@ struct MiniCheckpointBuilder {
   }
 };
 
-enum class SynthKind : std::uint8_t { bf16, asym_w4a8, exl3_moe, comfy_nvfp4, rba_nvfp4, convrot_w4a4 };
+enum class SynthKind : std::uint8_t {
+  bf16,
+  int8_convrot,
+  asym_w4a8,
+  w3a8_dense,
+  exl3_moe,
+  exl3_dense,
+  comfy_nvfp4,
+  native_nvfp4,
+  rba_nvfp4,
+  convrot_w4a4,
+  fp8_dense,
+};
 
 struct Exl3TestCfg {
   int w13_bits = 3;
@@ -349,12 +423,20 @@ fs::path build_mini_checkpoint(const fs::path& dir, const Config& c, SynthKind k
     b.add_f32(p + "mlp.pre_norm.weight", {3 * c.hidden}, 1.0f);
 
     auto add_dense = [&](const std::string& stem, int rows, int cols, float seed) {
-      if (kind == SynthKind::asym_w4a8) {
+      if (kind == SynthKind::int8_convrot) {
+        b.add_int8_convrot(stem, rows, cols);
+      } else if (kind == SynthKind::asym_w4a8) {
         b.add_asym_w4a8(stem, 0, rows, cols);
-      } else if (kind == SynthKind::comfy_nvfp4) {
+      } else if (kind == SynthKind::w3a8_dense) {
+        b.add_w3a8(stem, rows, cols);
+      } else if (kind == SynthKind::comfy_nvfp4 || kind == SynthKind::native_nvfp4) {
         b.add_comfy_nvfp4(stem, 0, rows, cols);
       } else if (kind == SynthKind::convrot_w4a4) {
         b.add_convrot_w4a4(stem, 0, rows, cols);
+      } else if (kind == SynthKind::fp8_dense) {
+        b.add_fp8(stem, rows, cols);
+      } else if (kind == SynthKind::exl3_dense) {
+        b.add_exl3_dense(stem, rows, cols, 4);
       } else {
         b.add_bf16(stem + ".weight", {rows, cols}, seed);
       }
@@ -383,7 +465,7 @@ fs::path build_mini_checkpoint(const fs::path& dir, const Config& c, SynthKind k
                        exl3.w13_bits, exl3.add_mcg, exl3.mcg_val, exl3.add_mul1);
         b.add_exl3_moe(p + "mlp.moe_mlp.W_down", c.moe_total_experts(), c.moe_d_head(), c.expert_intermediate,
                        exl3.w2_bits, exl3.add_mcg, exl3.mcg_val, exl3.add_mul1);
-      } else if (kind == SynthKind::comfy_nvfp4) {
+      } else if (kind == SynthKind::comfy_nvfp4 || kind == SynthKind::native_nvfp4) {
         b.add_comfy_nvfp4(p + "mlp.moe_mlp.W_gate_up", c.moe_total_experts(), 2 * c.expert_intermediate, c.moe_d_head());
         b.add_comfy_nvfp4(p + "mlp.moe_mlp.W_down", c.moe_total_experts(), c.moe_d_head(), c.expert_intermediate);
       } else if (kind == SynthKind::rba_nvfp4) {
@@ -406,7 +488,10 @@ fs::path build_mini_checkpoint(const fs::path& dir, const Config& c, SynthKind k
     const std::array<std::pair<std::string, std::string>, 2> meta = {
         {{"format", "rba_sm120_nvfp4_v1"}, {"gain", "1024.0"}}};
     b.write(dir, c, meta);
-  } else if (kind == SynthKind::exl3_moe) {
+  } else if (kind == SynthKind::native_nvfp4) {
+    const std::array<std::pair<std::string, std::string>, 1> meta = {{{"tela_nvfp4_layout", "row_major"}}};
+    b.write(dir, c, meta);
+  } else if (kind == SynthKind::exl3_moe || kind == SynthKind::exl3_dense) {
     if (!exl3.meta_codebook.empty()) {
       const std::array<std::pair<std::string, std::string>, 1> meta = {{{"tela_exl3_codebook", exl3.meta_codebook}}};
       b.write(dir, c, meta);
@@ -1583,6 +1668,294 @@ void run_real_rba_shard_parity(const fs::path& shard_path, cudaStream_t stream) 
   std::printf("PASS real RBA-MAGI-2-NVFP4 shard parity!\n");
 }
 
+void test_issue_737_merge_linear_span_and_w2_hoist(const fs::path& scratch, cudaStream_t stream) {
+  Config cfg = make_mini_config();
+  cfg.hidden = 512;
+  cfg.head_dim = 128;
+  cfg.q_heads = 4;
+  cfg.kv_heads = 2;
+  cfg.split_merge_intermediate = 1024;
+  cfg.moe_heads = 2;
+  cfg.moe_experts = 4;
+  cfg.moe_top_k = 2;
+  cfg.expert_intermediate = 256;
+  validate(cfg);
+
+  // 1. All-quant merge_linear_span invariants + UB-free bind_layer_merge_linear(l, 0x1000) + dense-layer throw.
+  const std::array<std::pair<const char*, SynthKind>, 9> all_quants = {{
+      {"bf16", SynthKind::bf16},
+      {"int8_convrot", SynthKind::int8_convrot},
+      {"asym_w4a8", SynthKind::asym_w4a8},
+      {"w3a8_dense", SynthKind::w3a8_dense},
+      {"convrot_w4a4", SynthKind::convrot_w4a4},
+      {"comfy_nvfp4", SynthKind::comfy_nvfp4},
+      {"native_nvfp4", SynthKind::native_nvfp4},
+      {"fp8_dense", SynthKind::fp8_dense},
+      {"exl3_dense", SynthKind::exl3_dense},
+  }};
+
+  std::vector<std::pair<std::string, fs::path>> live_ckpts;
+  for (const auto& [name, kind] : all_quants) {
+    const fs::path ckpt = build_mini_checkpoint(scratch / (std::string("i737_") + name), cfg, kind);
+    WeightLoadOptions lo{};
+    DitWeights w = DitWeights::prepare_layout(ckpt, lo);
+    const std::size_t skel_b = w.piece_bytes(w.layer_pieces(1).attn_piece);
+    const PieceSpan sp = w.merge_linear_span(1);
+    require((sp.offset_bytes % 256u) == 0u && sp.bytes > 0u && sp.offset_bytes + sp.bytes <= skel_b && sp.bytes < skel_b,
+            std::string("merge_linear_span invariant failed for ") + name);
+
+    constexpr std::uintptr_t k_base = 0x1000u;
+    const auto* fake_base = reinterpret_cast<const std::byte*>(k_base);
+    const linear::ext::Weight mw = w.bind_layer_merge_linear(1, fake_base);
+    auto check_ptr = [&](const void* p) {
+      if (p == nullptr) return;
+      const std::uintptr_t addr = reinterpret_cast<std::uintptr_t>(p);
+      require(addr >= k_base && addr < k_base + sp.bytes && ((addr - k_base) % 256u) == 0u,
+              std::string("bind_layer_merge_linear pointer out of 256B-aligned span for ") + name);
+    };
+    if (mw.is_asym_w4a8) {
+      check_ptr(mw.asym.codes);
+      check_ptr(mw.asym.s_channel);
+      check_ptr(mw.asym.codebook);
+      check_ptr(mw.asym.s_rel);
+    } else {
+      check_ptr(mw.dense.data);
+      check_ptr(mw.dense.scales);
+      check_ptr(mw.dense.zeros);
+    }
+    require(!check::error_of([&] { (void)w.merge_linear_span(0); }).empty(),
+            "merge_linear_span must throw on dense layer 0");
+    require(!check::error_of([&] { (void)w.bind_layer_merge_linear(0, fake_base); }).empty(),
+            "bind_layer_merge_linear must throw on dense layer 0");
+
+    if (kind == SynthKind::bf16 || kind == SynthKind::int8_convrot || kind == SynthKind::asym_w4a8 ||
+        kind == SynthKind::comfy_nvfp4 || kind == SynthKind::convrot_w4a4) {
+      live_ckpts.emplace_back(name, ckpt);
+    }
+  }
+
+  // 2. Live GPU streamed vs resident bit-exact parity with mid=1024 > hidden=512 across 5 quant families.
+  const gpu::Profile prof = gpu::pick(gpu::read(0), {});
+  auto make_inputs = [&](int n_vid, int n_aud, int n_txt) {
+    const int s = n_vid + n_aud + n_txt;
+    const ModalityPerm mp = build_modality_perm(n_vid, n_aud, n_txt, 0, 0);
+    const int coord_stride = cfg.use_multimodal_rope ? 10 : 9;
+    std::vector<float> h_vid(std::size_t(n_vid) * cfg.video_in_channels);
+    std::vector<float> h_aud(std::size_t(n_aud) * cfg.audio_in_channels);
+    std::vector<std::uint16_t> h_txt(std::size_t(n_txt) * cfg.text_in_channels);
+    std::vector<float> h_coords(std::size_t(s) * static_cast<std::size_t>(coord_stride), 0.0f);
+    std::vector<float> h_rawt(std::size_t(s), 0.5f);
+    for (std::size_t i = 0; i < h_vid.size(); ++i) h_vid[i] = std::sin(float(i) * 0.07f) * 0.3f;
+    for (std::size_t i = 0; i < h_aud.size(); ++i) h_aud[i] = std::cos(float(i) * 0.11f) * 0.3f;
+    for (std::size_t i = 0; i < h_txt.size(); ++i) h_txt[i] = bf16::from_f32(std::sin(float(i) * 0.03f) * 0.2f);
+    for (int r = 0; r < s; ++r) {
+      const std::size_t base = std::size_t(r) * static_cast<std::size_t>(coord_stride);
+      h_coords[base + 0u] = float(r % 7);
+      h_coords[base + 1u] = float((r / 7) % 5);
+      h_coords[base + 2u] = float(r / 35);
+      h_coords[base + 3u] = (r < n_vid) ? 0.0f : ((r < n_vid + n_aud) ? 1.0f : 2.0f);
+    }
+    struct DevIn {
+      Arena a;
+      ForwardInput fi{};
+      std::size_t vo_off = 0, ao_off = 0;
+      std::size_t vo_n = 0, ao_n = 0;
+    };
+    DevIn d{};
+    d.vo_n = h_vid.size();
+    d.ao_n = h_aud.size();
+    std::size_t off = 0;
+    auto take = [&](std::size_t b) {
+      off = (off + 255u) & ~std::size_t{255};
+      const std::size_t cur = off;
+      off += b;
+      return cur;
+    };
+    const std::size_t o_v = take(h_vid.size() * sizeof(float));
+    const std::size_t o_a = take(h_aud.size() * sizeof(float));
+    const std::size_t o_t = take(h_txt.size() * sizeof(std::uint16_t));
+    const std::size_t o_c = take(h_coords.size() * sizeof(float));
+    const std::size_t o_rt = take(h_rawt.size() * sizeof(float));
+    const std::size_t o_p = take(mp.perm.size() * sizeof(std::int32_t));
+    const std::size_t o_ip = take(mp.inv_perm.size() * sizeof(std::int32_t));
+    d.vo_off = take(h_vid.size() * sizeof(float));
+    d.ao_off = take(h_aud.size() * sizeof(float));
+    d.a.resize((off + 255u) & ~std::size_t{255});
+    CUDA_CHECK(cudaMemcpyAsync(d.a.at(o_v), h_vid.data(), h_vid.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d.a.at(o_a), h_aud.data(), h_aud.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d.a.at(o_t), h_txt.data(), h_txt.size() * sizeof(std::uint16_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d.a.at(o_c), h_coords.data(), h_coords.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d.a.at(o_rt), h_rawt.data(), h_rawt.size() * sizeof(float), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d.a.at(o_p), mp.perm.data(), mp.perm.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d.a.at(o_ip), mp.inv_perm.data(), mp.inv_perm.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice, stream));
+    gpu::sync_setup(stream);
+    d.fi.video_rows_f32 = reinterpret_cast<const float*>(d.a.at(o_v));
+    d.fi.audio_rows_f32 = reinterpret_cast<const float*>(d.a.at(o_a));
+    d.fi.text_rows_bf16 = reinterpret_cast<const __nv_bfloat16*>(d.a.at(o_t));
+    d.fi.coords_f32 = reinterpret_cast<const float*>(d.a.at(o_c));
+    d.fi.raw_t_f32 = reinterpret_cast<const float*>(d.a.at(o_rt));
+    d.fi.perm = reinterpret_cast<const std::int32_t*>(d.a.at(o_p));
+    d.fi.inv_perm = reinterpret_cast<const std::int32_t*>(d.a.at(o_ip));
+    d.fi.video_out_f32 = reinterpret_cast<float*>(d.a.at(d.vo_off));
+    d.fi.audio_out_f32 = reinterpret_cast<float*>(d.a.at(d.ao_off));
+    d.fi.total_rows = s;
+    d.fi.valid_rows = s;
+    d.fi.main_video_rows = n_vid;
+    d.fi.main_audio_rows = n_aud;
+    d.fi.sizes = mp.sizes;
+    d.fi.sigma = 0.6f;
+    return d;
+  };
+
+  auto download_pair = [&](const auto& d) {
+    std::vector<float> vo(d.vo_n), ao(d.ao_n);
+    CUDA_CHECK(cudaMemcpyAsync(vo.data(), d.a.at(d.vo_off), vo.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(ao.data(), d.a.at(d.ao_off), ao.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    gpu::sync_download(stream);
+    return std::pair{std::move(vo), std::move(ao)};
+  };
+
+  auto small_in = make_inputs(16, 8, 8);
+  for (const auto& [name, ckpt] : live_ckpts) {
+    Dit res_dit, str_dit;
+    WeightLoadOptions lo_res{};
+    res_dit.load(ckpt, lo_res, prof, stream);
+    res_dit.set_cuda_graph(plan::CudaGraph::off);
+    res_dit.forward(small_in.fi, stream);
+    const auto [rv, ra] = download_pair(small_in);
+
+    WeightLoadOptions lo_str{};
+    lo_str.budget.allow_resident_weights = false;
+    str_dit.load(ckpt, lo_str, prof, stream);
+    str_dit.forward(small_in.fi, stream);
+    const auto [sv, sa] = download_pair(small_in);
+
+    double max_v = 0.0, max_a = 0.0;
+    for (std::size_t i = 0; i < rv.size(); ++i) {
+      require(std::isfinite(rv[i]) && std::isfinite(sv[i]), name + ": non-finite video output");
+      max_v = std::max(max_v, std::fabs(double(rv[i]) - double(sv[i])));
+    }
+    for (std::size_t i = 0; i < ra.size(); ++i) {
+      require(std::isfinite(ra[i]) && std::isfinite(sa[i]), name + ": non-finite audio output");
+      max_a = std::max(max_a, std::fabs(double(ra[i]) - double(sa[i])));
+    }
+    require(max_v == 0.0 && max_a == 0.0,
+            name + ": streamed merge_hold must be bit-exact vs resident (max_v=" + std::to_string(max_v) +
+                ", max_a=" + std::to_string(max_a) + ")");
+    res_dit.release_all();
+    str_dit.release_all();
+  }
+
+  // 3. allow_w2_hoist true -> false -> true step-down, GraphKey recapture, note_once, and exact sm89 vs sm86 savings.
+  {
+    Config w2_cfg = cfg;
+    w2_cfg.moe_experts = 32;
+    w2_cfg.expert_intermediate = 512;
+    validate(w2_cfg);
+    const fs::path w4a8_big = build_mini_checkpoint(scratch / "i737_w2_hoist_asym_w4a8", w2_cfg, SynthKind::asym_w4a8);
+    auto big_in = make_inputs(1408, 64, 64);  // s=1536 > k_min_moe_token_chunk=1024
+    Dit dit;
+    WeightLoadOptions lo{};
+    dit.load(w4a8_big, lo, prof, stream);
+
+    const std::size_t s_on = dit.measure_scratch_bytes(
+        big_in.fi.total_rows, big_in.fi.valid_rows, big_in.fi.sizes, false, 0,
+        ScratchConfig{.moe_chunk = 1024, .residency = ResidencyMode::all_resident, .allow_w2_hoist = true});
+    const std::size_t s_off = dit.measure_scratch_bytes(
+        big_in.fi.total_rows, big_in.fi.valid_rows, big_in.fi.sizes, false, 0,
+        ScratchConfig{.moe_chunk = 1024, .residency = ResidencyMode::all_resident, .allow_w2_hoist = false});
+    seppia::weights::MoeShape mshape{
+        .hidden = w2_cfg.moe_d_head(),
+        .inter = w2_cfg.expert_intermediate,
+        .experts = w2_cfg.moe_experts,
+        .top_k = w2_cfg.moe_top_k,
+        .act = seppia::Activation::swiglu7,
+    };
+    const std::size_t expected_w2_b = kernels::moe::asym_w4a8_down_unpacked_bytes(mshape);
+    if (prof.facts.l2 >= kernels::moe::k_w4a8_fused_min_l2_bytes) {
+      require(s_on >= s_off + expected_w2_b,
+              "sm89/high-L2 asym_w4a8 allow_w2_hoist=false must save at least asym_w4a8_down_unpacked_bytes");
+    } else {
+      require(s_on == s_off, "sm86/low-L2 asym_w4a8 allow_w2_hoist=false must report 0 B savings");
+    }
+
+    gpu::Stream graph_stream(true);
+    dit.set_cuda_graph(plan::CudaGraph::on);
+    dit.prepare_workspace(big_in.fi.total_rows, big_in.fi.valid_rows, big_in.fi.sizes, false, 0, 0,
+                          WorkspacePlan{.moe_token_chunk = 1024, .allow_w2_hoist = true});
+    gpu::sync_setup(stream);
+    dit.forward(big_in.fi, graph_stream);
+    gpu::sync_download(graph_stream);
+    const auto [ref_v, ref_a] = download_pair(big_in);
+    dit.forward(big_in.fi, graph_stream);
+    gpu::sync_download(graph_stream);
+    const auto [ref2_v, ref2_a] = download_pair(big_in);
+    const int caps_after_on = dit.graph_captures();
+    require(dit.allow_w2_hoist() && dit.last_graph_key().has_value() && dit.last_graph_key()->allow_w2_hoist,
+            "initial graph capture must record allow_w2_hoist=true");
+
+    auto rel_l2_vec = [](const std::vector<float>& a, const std::vector<float>& b) {
+      double num = 0.0, den = 0.0;
+      for (std::size_t i = 0; i < a.size(); ++i) {
+        const double d = double(a[i]) - double(b[i]);
+        num += d * d;
+        den += double(b[i]) * double(b[i]);
+      }
+      return std::sqrt(num / std::max(den, 1e-12));
+    };
+    auto max_abs_vec = [](const std::vector<float>& a, const std::vector<float>& b) {
+      double m = 0.0;
+      for (std::size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(double(a[i]) - double(b[i])));
+      return m;
+    };
+    std::printf("  allow_w2_hoist replay parity (1a vs 1b): max_v=%.3e max_a=%.3e rl2_v=%.3e rl2_a=%.3e\n",
+                max_abs_vec(ref2_v, ref_v), max_abs_vec(ref2_a, ref_a), rel_l2_vec(ref2_v, ref_v),
+                rel_l2_vec(ref2_a, ref_a));
+
+    {
+      perf::RunScope run_scope;
+      dit.prepare_workspace(big_in.fi.total_rows, big_in.fi.valid_rows, big_in.fi.sizes, false, 0, 0,
+                            WorkspacePlan{.moe_token_chunk = 1024, .allow_w2_hoist = false});
+      require(!dit.allow_w2_hoist(), "prepare_workspace must apply allow_w2_hoist=false");
+      require(perf::state().snapshot().note_count("magi2_w2_hoist_off") == 1u,
+              "allow_w2_hoist=false must latch magi2_w2_hoist_off note once");
+      dit.forward(big_in.fi, graph_stream);
+      gpu::sync_download(graph_stream);
+      const auto [off_v, off_a] = download_pair(big_in);
+      require(dit.graph_captures() == caps_after_on + 1 && dit.last_graph_key().has_value() &&
+                  !dit.last_graph_key()->allow_w2_hoist,
+              "allow_w2_hoist flip must invalidate and recapture CUDA Graph");
+      require(rel_l2_vec(off_v, ref_v) <= 5e-3 && rel_l2_vec(off_a, ref_a) <= 5e-3,
+              "allow_w2_hoist=false direct_w4_down output must match hoisted path within rel_l2 <= 5e-3");
+    }
+
+    dit.prepare_workspace(big_in.fi.total_rows, big_in.fi.valid_rows, big_in.fi.sizes, false, 0, 0,
+                          WorkspacePlan{.moe_token_chunk = 1024, .allow_w2_hoist = true});
+    require(dit.allow_w2_hoist(), "warm restore must re-enable allow_w2_hoist=true");
+    dit.forward(big_in.fi, graph_stream);
+    gpu::sync_download(graph_stream);
+    const auto [restored_v, restored_a] = download_pair(big_in);
+    require(dit.graph_captures() == caps_after_on + 2 && dit.last_graph_key().has_value() &&
+                dit.last_graph_key()->allow_w2_hoist,
+            "restoring allow_w2_hoist=true must recapture CUDA Graph");
+    const double rest_mv = max_abs_vec(restored_v, ref_v);
+    const double rest_ma = max_abs_vec(restored_a, ref_a);
+    const double rest_rv = rel_l2_vec(restored_v, ref_v);
+    const double rest_ra = rel_l2_vec(restored_a, ref_a);
+    const double rep_rv = rel_l2_vec(ref2_v, ref_v);
+    const double rep_ra = rel_l2_vec(ref2_a, ref_a);
+    require(rest_rv <= std::max(1e-4, 4.0 * rep_rv) && rest_ra <= std::max(1e-4, 4.0 * rep_ra) &&
+                rest_rv <= 5e-3 && rest_ra <= 5e-3,
+            "restored allow_w2_hoist=true mismatch vs initial (max_v=" + std::to_string(rest_mv) +
+                ", max_a=" + std::to_string(rest_ma) + ", rl2_v=" + std::to_string(rest_rv) +
+                ", rl2_a=" + std::to_string(rest_ra) + ")");
+    std::printf("  allow_w2_hoist restore parity: max_v=%.3e max_a=%.3e rl2_v=%.3e rl2_a=%.3e\n", rest_mv, rest_ma,
+                rest_rv, rest_ra);
+    dit.release_all();
+  }
+  std::printf("PASS Issue #737 all-quant merge_linear_span + streamed parity + allow_w2_hoist step-down/restore\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1624,5 +1997,6 @@ int main(int argc, char** argv) {
     test_tier2_zero_ram_nvfp4_streaming(comfy_nv_ckpt, rba_nv_ckpt, stream);
     test_convrot_w4a4_dense_and_moe_oracle(w4a4_ckpt, cfg, stream);
     test_exl3_moe_all_tiers_parity_and_mcg_gate(exl3_ckpt, cfg, tmp.dir, stream);
+    test_issue_737_merge_linear_span_and_w2_hoist(tmp.dir, stream);
   });
 }

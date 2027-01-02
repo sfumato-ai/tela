@@ -105,6 +105,7 @@ struct GraphKey {
   std::uintptr_t scratch_ptr = 0;
   std::size_t scratch_bytes = 0;
   int moe_token_chunk = 0;
+  bool allow_w2_hoist = true;
   std::uintptr_t stream_ptr = 0;
   std::uint64_t skip_layer_mask = 0;
   bool is_window_rope_global = false;
@@ -117,6 +118,16 @@ struct GraphKey {
   bool operator==(const GraphKey&) const noexcept = default;
 };
 
+enum class ResidencyMode : std::uint8_t { live, all_resident, all_streamed };
+
+struct ScratchConfig {
+  int moe_chunk = k_min_moe_token_chunk;
+  int reuse_tail_rows = 0;
+  ResidencyMode residency = ResidencyMode::live;
+  bool allow_w2_hoist = true;
+  bool capturing_hessian = false;
+};
+
 struct WorkloadShape {
   int total_rows = 0;
   int valid_rows = 0;
@@ -126,6 +137,7 @@ struct WorkloadShape {
   int qkv_chunk = 0;
   int uncond_total_rows = 0;
   std::array<int, 3> uncond_sizes{};
+  bool capturing_hessian = false;
 };
 
 class Dit {
@@ -164,19 +176,20 @@ class Dit {
 
   std::size_t moe_bytes_per_token() const noexcept;
   std::size_t base_scratch_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled = false,
-                                 int reuse_tail_rows = 0, int qkv_chunk = 0) const;
+                                 int qkv_chunk = 0, const ScratchConfig& scratch = {}) const;
   std::size_t planned_perm_bytes(int total_rows, bool spark_enabled, bool reuse_active = false) const;
   std::size_t fixed_vram_bytes() const noexcept;
   std::size_t phase_scratch_bytes() const noexcept;
   VramPlan make_vram_plan(const WorkloadShape& wl, std::size_t extra_fixed_bytes, std::size_t owned_vram_bytes,
                           const WeightBudgetConfig& budget) const;
 
+  std::size_t measure_scratch_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
+                                    int qkv_chunk, const ScratchConfig& scratch) const;
   std::size_t scratch_bytes(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled = false,
                             int reuse_tail_rows = 0, int qkv_chunk = 0) const;
   std::size_t ring_bytes() const noexcept;
   void prepare_workspace(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled = false,
-                         int reuse_tail_rows = 0, int qkv_chunk = 0, int planned_moe_chunk = 0,
-                         int planned_ring_slots = 0);
+                         int reuse_tail_rows = 0, int qkv_chunk = 0, WorkspacePlan plan = {});
   void forward(const ForwardInput& in, cudaStream_t stream);
 
   bool is_loaded() const noexcept { return loaded_; }
@@ -188,7 +201,9 @@ class Dit {
   int graph_captures() const noexcept { return graph_captures_; }  // dead-wiring-ok: L0 graph test inspection accessor
   int graph_replays() const noexcept { return graph_replays_; }  // dead-wiring-ok: L0 graph test inspection accessor
   const std::optional<GraphKey>& last_graph_key() const noexcept { return graph_key_; }  // dead-wiring-ok: L0 graph test inspection accessor
-  int moe_token_chunk() const noexcept { return moe_token_chunk_; }  // dead-wiring-ok: L0 workspace test inspection accessor
+  int moe_token_chunk() const noexcept { return moe_token_chunk_; }
+  int ring_slots() const noexcept { return ring_slots_; }
+  bool allow_w2_hoist() const noexcept { return allow_w2_hoist_; }
 
  private:
   struct LayerLoras {
@@ -229,11 +244,11 @@ class Dit {
   void ensure_sigma_slot();
   void ensure_spark_perm(int sparse_rows, std::array<int, 3> video_grid, cudaStream_t stream);
   void ensure_active_perm(int active_rows, cudaStream_t stream);
-  std::size_t scratch_bytes_for_chunk(int total_rows, int valid_rows, std::array<int, 3> sizes, bool spark_enabled,
-                                      int moe_chunk, int reuse_tail_rows = 0, int qkv_chunk = 0) const;
+  void populate_scratch_plan_input(VramPlanInput& pin, const WorkloadShape& wl, ResidencyMode mode,
+                                   bool capturing_hessian) const;
   GraphKey make_graph_key(const ForwardInput& in, cudaStream_t stream) const noexcept;
-  void execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaStream_t stream, int moe_chunk_limit,
-                       int reuse_tail_rows = 0) const;
+  void execute_forward(nn::Ctx& c, const ForwardInput& in, Ring* ring, cudaStream_t stream,
+                       const ScratchConfig& scratch) const;
 
   DitWeights weights_;
   bool has_layout_ = false;
@@ -260,6 +275,7 @@ class Dit {
   int active_perm_rows_ = 0;
   int ring_slots_ = 0;
   int moe_token_chunk_ = k_min_moe_token_chunk;
+  bool allow_w2_hoist_ = true;
   std::unique_ptr<Ring> ring_;
   std::optional<RingKey> ring_key_;
   std::vector<LayerLoras> layer_loras_;

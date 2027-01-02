@@ -3101,6 +3101,226 @@ void test_dynamic_stream_moe_and_router_chunk() {
   std::printf("PASS magi2_host_spec: dynamic streaming moe_token_chunk & router chunk sizing ok\n");
 }
 
+void test_issue_737_vram_plan_and_w2_hoist_matrix() {
+  constexpr std::size_t k_mib = std::size_t{1} << 20;
+  constexpr std::size_t k_gib = std::size_t{1} << 30;
+  const m2::Config cfg = m2::Config::magi2_482b();
+  const std::size_t per_tok = m2::moe_scratch_bytes_per_token(cfg, false);
+  const std::vector<std::size_t> pieces(620u, 500u * k_mib);
+  const std::size_t slot_b = 500u * k_mib;
+  const std::size_t fixed_b = 128u * k_mib;
+
+  // 4-way (resident/streamed) x (allow_w2_hoist on/off) across win_t in {9, 16, 24, 32} at 8G & 16G.
+  for (int win_t : {9, 16, 24, 32}) {
+    const int rows = win_t * 32 * 56 + 215 + 128;
+    const std::size_t res_fast = static_cast<std::size_t>(rows) * 102400u + 768u * k_mib;
+    const std::size_t str_fast = res_fast + 48u * k_mib;
+    const std::size_t hoist_save = 256u * k_mib;
+    const std::size_t res_compact = res_fast - hoist_save;
+    const std::size_t str_compact = str_fast - hoist_save;
+
+    for (bool has_w2_savings : {true, false}) {
+      for (std::size_t usable_mib : {std::size_t{7168}, std::size_t{16384}}) {
+        m2::VramPlanInput pin{};
+        pin.total_usable_bytes = usable_mib * k_mib;
+        pin.piece_bytes = pieces;
+        pin.min_ring_slots = 2;
+        pin.ring_slot_bytes = slot_b;
+        pin.fixed_work_bytes = fixed_b;
+        pin.base_dit_scratch_bytes = res_fast;
+        pin.streamed_base_dit_scratch_bytes = str_fast;
+        pin.compact_base_dit_scratch_bytes = has_w2_savings ? res_compact : res_fast;
+        pin.compact_streamed_base_dit_scratch_bytes = has_w2_savings ? str_compact : str_fast;
+        pin.total_rows = rows;
+        pin.moe_bytes_per_token = per_tok;
+        pin.allow_resident_weights = true;
+
+        const m2::VramPlan vp = m2::plan_vram(pin);
+        if (vp.fits) {
+          check::require(vp.peak_bytes <= pin.total_usable_bytes, "plan_vram peak must not exceed usable_bytes");
+          check::require(vp.workspace_plan() ==
+                             m2::WorkspacePlan{vp.moe_token_chunk, vp.ring_slots, vp.allow_w2_hoist},
+                         "VramPlan::workspace_plan() must match plan fields");
+        }
+        if (!has_w2_savings) {
+          check::require(vp.allow_w2_hoist, "zero w2_hoist savings (sm86/int8/w3a8/w4a4) must never disable hoist");
+        }
+      }
+    }
+  }
+
+  // Tight cap strictly between compact and fast streamed scratch must step down allow_w2_hoist=false and fit.
+  {
+    const std::size_t res_fast = 5800u * k_mib;
+    const std::size_t str_fast = 5850u * k_mib;
+    const std::size_t res_compact = res_fast - 256u * k_mib;
+    const std::size_t str_compact = str_fast - 256u * k_mib;
+    const std::size_t moe_min = per_tok * static_cast<std::size_t>(m2::k_min_moe_token_chunk);
+    const std::size_t ring2 = m2::ring_arena_bytes(2, slot_b);
+    const std::size_t fast_min = fixed_b + str_fast + moe_min + ring2;
+    const std::size_t compact_min = fixed_b + str_compact + moe_min + ring2;
+
+    m2::VramPlanInput pin{};
+    pin.total_usable_bytes = compact_min + 64u * k_mib;
+    check::require(pin.total_usable_bytes < fast_min, "test midpoint must sit strictly between compact and fast");
+    pin.piece_bytes = pieces;
+    pin.min_ring_slots = 2;
+    pin.ring_slot_bytes = slot_b;
+    pin.fixed_work_bytes = fixed_b;
+    pin.base_dit_scratch_bytes = res_fast;
+    pin.streamed_base_dit_scratch_bytes = str_fast;
+    pin.compact_base_dit_scratch_bytes = res_compact;
+    pin.compact_streamed_base_dit_scratch_bytes = str_compact;
+    pin.total_rows = 57682;
+    pin.moe_bytes_per_token = per_tok;
+    pin.allow_resident_weights = true;
+
+    const m2::VramPlan vp = m2::plan_vram(pin);
+    check::require(vp.fits && !vp.allow_w2_hoist && vp.ring_slots == 2,
+                   "midpoint budget must step down allow_w2_hoist=false and fit");
+    check::require(vp.peak_bytes <= pin.total_usable_bytes, "step-down peak must stay <= usable");
+
+    // Same setup with 0 compact savings must fail closed without disabling hoist.
+    pin.compact_base_dit_scratch_bytes = res_fast;
+    pin.compact_streamed_base_dit_scratch_bytes = str_fast;
+    const m2::VramPlan vp_nosave = m2::plan_vram(pin);
+    check::require(!vp_nosave.fits && vp_nosave.allow_w2_hoist,
+                   "midpoint budget with 0 hoist savings must fail closed keeping allow_w2_hoist=true");
+  }
+
+  // All-resident vs streamed base scratch distinction: streamed option charges streamed_base while resident charges base.
+  {
+    const std::vector<std::size_t> tiny_pieces = {256u * k_mib, 256u * k_mib};
+    m2::VramPlanInput pin{};
+    pin.piece_bytes = tiny_pieces;
+    pin.min_ring_slots = 2;
+    pin.ring_slot_bytes = 256u * k_mib;
+    pin.fixed_work_bytes = 64u * k_mib;
+    pin.base_dit_scratch_bytes = 512u * k_mib;
+    pin.streamed_base_dit_scratch_bytes = 900u * k_mib;
+    pin.total_rows = 2048;
+    pin.moe_bytes_per_token = per_tok;
+    pin.allow_resident_weights = true;
+    const std::size_t moe_min = per_tok * static_cast<std::size_t>(m2::k_min_moe_token_chunk);
+    pin.total_usable_bytes = 64u * k_mib + 512u * k_mib + 512u * k_mib + moe_min + 16u * k_mib;
+    const m2::VramPlan vp_res = m2::plan_vram(pin);
+    check::require(vp_res.fits && vp_res.all_resident && vp_res.allow_w2_hoist,
+                   "all-resident option must use base_dit_scratch_bytes (not inflated streamed_base)");
+
+    pin.allow_resident_weights = false;
+    const m2::VramPlan vp_str = m2::plan_vram(pin);
+    check::require(!vp_str.fits && vp_str.min_required_bytes >= 64u * k_mib + 900u * k_mib + 512u * k_mib + moe_min,
+                   "streamed option must charge streamed_base_dit_scratch_bytes and fail closed when over budget");
+  }
+
+  // total_usable_bytes == 0 must ALWAYS fail closed (both n_pieces == 0 and n_pieces > 0).
+  {
+    m2::VramPlanInput z0{};
+    z0.total_usable_bytes = 0u;
+    z0.base_dit_scratch_bytes = 128u * k_mib;
+    check::require(!m2::plan_vram(z0).fits, "usable==0 with n_pieces==0 must fail closed");
+    z0.piece_bytes = pieces;
+    check::require(!m2::plan_vram(z0).fits, "usable==0 with n_pieces>0 must fail closed");
+  }
+
+  // format_vram_budget_error actionable guidance.
+  {
+    const std::string explicit_msg = m2::format_vram_budget_error(m2::VramBudgetFailure{
+        .required_bytes = 8u * k_gib,
+        .usable_bytes = 7u * k_gib,
+        .cap_bytes = 8u * k_gib,
+        .window_t = 32,
+        .window_frames = 125,
+        .max_fit_window_frames = 61,
+        .explicit_window = true,
+    });
+    check::require(explicit_msg.find("8.00 GiB") != std::string::npos &&
+                       explicit_msg.find("7.00 GiB") != std::string::npos &&
+                       explicit_msg.find("--vram-budget") != std::string::npos &&
+                       explicit_msg.find("window_t=32") != std::string::npos &&
+                       explicit_msg.find("125 frames") != std::string::npos &&
+                       explicit_msg.find("--window-frames 61") != std::string::npos &&
+                       explicit_msg.find("--window-frames auto") != std::string::npos,
+                   "explicit window error format missing actionable fields: " + explicit_msg);
+
+    const std::string nofit_msg = m2::format_vram_budget_error(m2::VramBudgetFailure{
+        .required_bytes = 9u * k_gib,
+        .usable_bytes = 4u * k_gib,
+        .cap_bytes = 0u,
+        .window_t = 9,
+        .window_frames = 33,
+        .max_fit_window_frames = 0,
+        .explicit_window = false,
+    });
+    check::require(nofit_msg.find("raise --vram-budget or lower --resolution") != std::string::npos &&
+                       nofit_msg.find("--window-frames auto") == std::string::npos,
+                   "unfit budget error format mismatch: " + nofit_msg);
+  }
+  std::printf("PASS magi2_host_spec: Issue #737 4-way plan_vram + allow_w2_hoist + error format ok\n");
+}
+
+void test_issue_737_multimodal_probe_tokens_parity() {
+  const seppia::text::Tokenizer tok = seppia::text::Tokenizer::from_json(build_qwen35_bpe_json());
+
+  // 1. plan_qwen_video_grid matches prepare_qwen_video geometry bit-exact with zero pixel work.
+  const int v_frames = 48;
+  const int v_w = 320;
+  const int v_h = 240;
+  const double v_fps = 24.0;
+  std::vector<std::uint8_t> rgb(static_cast<std::size_t>(v_frames) * v_w * v_h * 3u, 128u);
+  const m2::QwenVideoGrid grid = m2::plan_qwen_video_grid(v_frames, v_w, v_h, v_fps, 16, 2, 2);
+  const m2::PreparedQwenVideo prep = m2::prepare_qwen_video(rgb.data(), v_frames, v_w, v_h, v_fps, 16, 2, 2);
+  check::require(grid.frames == prep.frames && grid.width == prep.width && grid.height == prep.height &&
+                     grid.grid_t == prep.grid_t && grid.grid_h == prep.grid_h && grid.grid_w == prep.grid_w &&
+                     grid.pair_timestamps == prep.pair_timestamps,
+                 "plan_qwen_video_grid must match prepare_qwen_video geometry bit-exact");
+
+  // 2. build_ref_slots + tokenize_multimodal_prompt parity across image + video + refmod image/video + audio.
+  const std::array<m2::RefImageDim, 1> imgs = {{{320, 256}}};
+  const std::array<m2::RefVideoDim, 1> vids = {{{v_frames, v_w, v_h, v_fps}}};
+  m2::LoadedRefModVisual rm_img{};
+  rm_img.vision_grid_h = 4;
+  rm_img.vision_grid_w = 6;
+  m2::LoadedRefModVisual rm_vid{};
+  rm_vid.vision_grid_h = 4;
+  rm_vid.vision_grid_w = 4;
+  rm_vid.vision_timestamps = {0.25f, 0.75f};
+  const std::array<m2::LoadedRefModVisual, 1> rm_imgs = {{rm_img}};
+  const std::array<m2::LoadedRefModVisual, 1> rm_vids = {{rm_vid}};
+
+  const std::vector<m2::RefSlot> probe_slots = m2::build_ref_slots(m2::RefSlotSpec{
+      .images = imgs,
+      .refmod_images = rm_imgs,
+      .videos = vids,
+      .refmod_videos = rm_vids,
+      .standalone_audio_count = 2,
+      .patch_size = 16,
+      .temporal_patch = 2,
+      .spatial_merge = 2,
+  });
+  std::vector<m2::RefSlot> encode_slots;
+  const auto [ih, iw] = vae::smart_resize_pixels(imgs[0].height, imgs[0].width, 16, 2);
+  encode_slots.push_back(m2::RefSlot{m2::RefKind::image, ih / 16, iw / 16, {}});
+  encode_slots.push_back(m2::RefSlot{m2::RefKind::image, rm_img.vision_grid_h, rm_img.vision_grid_w, {}});
+  encode_slots.push_back(m2::RefSlot{m2::RefKind::video, prep.grid_h, prep.grid_w, prep.pair_timestamps});
+  encode_slots.push_back(m2::RefSlot{m2::RefKind::video, rm_vid.vision_grid_h, rm_vid.vision_grid_w,
+                                     rm_vid.vision_timestamps});
+  encode_slots.push_back(m2::RefSlot{m2::RefKind::audio, 0, 0, {}});
+  encode_slots.push_back(m2::RefSlot{m2::RefKind::audio, 0, 0, {}});
+
+  const std::string formatted = m2::format_text("ab");
+  const m2::TokenizedPrompt tp_probe = m2::tokenize_multimodal_prompt(tok, formatted, probe_slots, 2);
+  const m2::TokenizedPrompt tp_encode = m2::tokenize_multimodal_prompt(tok, formatted, encode_slots, 2);
+  const m2::TokenizedPrompt tp_text_only = m2::tokenize_prompt(tok, formatted);
+  check::require(tp_probe.ids == tp_encode.ids && tp_probe.prompt_start == tp_encode.prompt_start,
+                 "multimodal probe tokenization must match encode_one_prompt bit-exact");
+  check::require(tp_probe.ids.size() > tp_text_only.ids.size() + 30u,
+                 "multimodal probe must include vision/audio ref tokens omitted by text-only tokenize_prompt");
+
+  std::printf("PASS magi2_host_spec: Issue #737 multimodal probe tokens parity ok (probe=%zu vs text_only=%zu)\n",
+              tp_probe.ids.size(), tp_text_only.ids.size());
+}
+
 }  // namespace
 
 int main() {
@@ -3125,5 +3345,7 @@ int main() {
     test_issue_675_regressions(tmp.dir);
     test_vram_ram_pin_matrix();
     test_dynamic_stream_moe_and_router_chunk();
+    test_issue_737_vram_plan_and_w2_hoist_matrix();
+    test_issue_737_multimodal_probe_tokens_parity();
   });
 }

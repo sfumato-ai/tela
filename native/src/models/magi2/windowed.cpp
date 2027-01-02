@@ -338,10 +338,17 @@ WindowedSamplingResult run_windowed_sampling(const WindowedSamplingRequest& req,
     add_ws_shape(pw.mperm.total_rows, pw.mperm.sizes);
     if (need_uncond) add_ws_shape(pw.mperm_uncond.total_rows, pw.mperm_uncond.sizes);
   }
+  std::stable_sort(ws_shapes.begin(), ws_shapes.end(),
+                   [](const auto& a, const auto& b) { return a.first > b.first; });
+  WorkspacePlan active_ws_plan = req.workspace_plan;
   for (const auto& [rows, sz] : ws_shapes) {
     const bool shape_spark = want_spark_any && rows >= req.attention.min_rows;
-    req.dit->prepare_workspace(rows, rows, sz, shape_spark, 0, qkv_chunk_rows, req.planned_moe_chunk,
-                               req.planned_ring_slots);
+    req.dit->prepare_workspace(rows, rows, sz, shape_spark, 0, qkv_chunk_rows, active_ws_plan);
+    active_ws_plan = WorkspacePlan{
+        req.dit->moe_token_chunk(),
+        req.dit->ring_slots(),
+        req.dit->allow_w2_hoist(),
+    };
   }
 
   std::vector<float> raw_t_h(static_cast<std::size_t>(max_total_rows), 0.0f);
