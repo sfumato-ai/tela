@@ -73,7 +73,7 @@ The hero chart above compares `tela` against ComfyUI 0.45 in identical dense mod
 
 ### MAGI-2 482B Audio-Video MoE
 
-`tela` runs the full 482B [MAGI-2](https://huggingface.co/sand-ai/MAGI-2) audio-video MoE diffusion transformer natively in C++20 and CUDA with zero Python. The 40-layer, 16-head, 256-expert top-8 MoE backbone renders 540p and 720p video at 25 fps or 12.5 fps with synchronized 44.1 kHz stereo audio through EAR-VAE and Turbo-VAED, scaling from 96 GB Blackwell workstations down to consumer 24 GB RTX 4090 and RTX 3090 GPUs via automatic 3-tier VRAM, host RAM, and NVMe streaming.
+`tela` runs the full 482B [MAGI-2](https://huggingface.co/sand-ai/MAGI-2) audio-video MoE diffusion transformer natively in C++20 and CUDA with zero Python. The 40-layer, 16-head, 256-expert top-8 MoE backbone renders 540p and 720p video at 25 fps with synchronized 44.1 kHz stereo audio through EAR-VAE and Turbo-VAED, scaling from 96 GB Blackwell workstations down to consumer 24 GB RTX 4090 and RTX 3090 GPUs via automatic 3-tier VRAM, host RAM, and NVMe streaming.
 
 #### Which Quant to Pick
 

@@ -423,8 +423,8 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
     ),
     # --- MAGI-2 (482B Audio-Video DiT, 44.1 kHz Stereo) ---
     _spec(
-        "magi2_cara_i2v_540p_w4a8_12fps", family="magi2", tiers=("quick", "release"),
-        scene="Scene 10 · MAGI-2 · Cara Bed Whisper (I2V 540p 9:16 12.5fps 6-step DMD2 fast gate, seed 42)",
+        "magi2_cara_i2v_540p_w4a8_dmd2", family="magi2", tiers=("quick", "release"),
+        scene="Scene 10 · MAGI-2 · Cara Bed Whisper (I2V 540p 9:16 25fps 6-step DMD2 fast gate, seed 42)",
         required_slots=(
             "magi2_ckpt", "magi2_text_encoder", "magi2_turbo_vae", "magi2_video_vae",
             "magi2_audio_vae", "magi2_audio_stats", "magi2_dmd2_lora", "cara_face", "prompt_magi2_cara",
@@ -435,12 +435,12 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
             "--audio-vae", "{magi2_audio_vae}", "--audio-latent-stats", "{magi2_audio_stats}",
             "--lora", "{magi2_dmd2_lora}:1.0:branch",
             "--first-frame", "{cara_face}", "--prompt", "@{prompt_magi2_cara}",
-            "--resolution", "540p", "--aspect-ratio", "9:16", "--seconds", "5.0", "--fps", "12.5",
+            "--resolution", "540p", "--aspect-ratio", "9:16", "--seconds", "5.0", "--fps", "25",
             "--steps", "6", "--spark", "on", "--seed", "42",
         ),
         quant="dit=asym_w4a8_int8,text=asym_w4a8_int8", lora_mode="branch", spark="on",
         min_vram_gib=24, resident_min_vram_gib=24, min_ram_gib=64,
-        expected_frames=65, fps=12.5, audio_mode="generate",
+        expected_frames=126, fps=25.0, audio_mode="generate",
         expected_audio_rate=44100, expected_audio_channels=2, max_audio_comb_40hz_db=1.5,
     ),
     _spec(
@@ -467,7 +467,7 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
     ),
     _spec(
         "magi2_cara_t2v_540p_exl3", family="magi2", tiers=("release",),
-        scene="Scene 10 · MAGI-2 · Cara Bed Whisper (T2V 540p 9:16 12.5fps EXL3, seed 42)",
+        scene="Scene 10 · MAGI-2 · Cara Bed Whisper (T2V 540p 9:16 25fps EXL3, seed 42)",
         required_slots=(
             "magi2_ckpt_exl3", "magi2_text_encoder", "magi2_turbo_vae",
             "magi2_audio_vae", "magi2_audio_stats", "prompt_magi2_cara",
@@ -476,12 +476,12 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
             "--checkpoint", "{magi2_ckpt_exl3}", "--text-encoder", "{magi2_text_encoder}",
             "--turbo-vae", "{magi2_turbo_vae}", "--audio-vae", "{magi2_audio_vae}",
             "--audio-latent-stats", "{magi2_audio_stats}", "--prompt", "@{prompt_magi2_cara}",
-            "--resolution", "540p", "--aspect-ratio", "9:16", "--seconds", "5.0", "--fps", "12.5",
+            "--resolution", "540p", "--aspect-ratio", "9:16", "--seconds", "5.0", "--fps", "25",
             "--spark", "on", "--seed", "42",
         ),
         quant="dit=exl3,text=q4_k", lora_mode="none", spark="on",
         min_vram_gib=24, resident_min_vram_gib=24, min_ram_gib=64,
-        expected_frames=65, fps=12.5, audio_mode="generate",
+        expected_frames=126, fps=25.0, audio_mode="generate",
         expected_audio_rate=44100, expected_audio_channels=2, max_audio_comb_40hz_db=1.5,
     ),
     _spec(
@@ -502,7 +502,7 @@ CASE_SPECS: tuple[dict[str, Any], ...] = (
         quant="dit=asym_w4a8_int8,text=asym_w4a8_int8", lora_mode="branch", spark="on",
         decode_mode="serve_soak", serve_soak=True,
         min_vram_gib=24, resident_min_vram_gib=24, min_ram_gib=64,
-        expected_frames=65, fps=12.5, audio_mode="generate",
+        expected_frames=126, fps=25.0, audio_mode="generate",
         expected_audio_rate=44100, expected_audio_channels=2, max_audio_comb_40hz_db=1.5,
     ),
 )
@@ -1695,7 +1695,7 @@ def build_case_commands(
         plan["serve_soak_cfg"] = soak_cfg
         plan["serve_soak_out"] = soak_out
         if spec.get("family") == "magi2":
-            exp_frames = int(spec.get("expected_frames") or 65)
+            exp_frames = int(spec.get("expected_frames") or 126)
             plan["serve_soak_payload"] = {
                 "family": "magi2",
                 "serve_cmd": serve_cmd,
@@ -1704,7 +1704,7 @@ def build_case_commands(
                 "prompt_path": str(manifest["prompt_magi2_cara"]),
                 "request_fields": [
                     ["frames", str(exp_frames)],
-                    ["fps", str(float(spec.get("fps", 12.5)))],
+                    ["fps", str(float(spec.get("fps", 25.0)))],
                     ["steps", "6"],
                     ["spark", "on"],
                     ["seed", "42"],
@@ -1716,7 +1716,7 @@ def build_case_commands(
                     {"field": "image", "path": str(manifest["cara_face"]), "content_type": "image/png"},
                 ],
                 "expected_frames": exp_frames,
-                "fps": float(spec.get("fps", 12.5)),
+                "fps": float(spec.get("fps", 25.0)),
                 "audio_mode": str(spec.get("audio_mode", "generate")),
                 "expected_audio_rate": spec.get("expected_audio_rate"),
                 "expected_audio_channels": spec.get("expected_audio_channels"),

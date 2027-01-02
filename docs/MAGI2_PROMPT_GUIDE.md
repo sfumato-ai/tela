@@ -72,11 +72,11 @@ Verified against `native/src/models/magi2/options.cpp`:
 
 ## 3. Presets & Recommended Sampling Profiles
 
-### Supported Presets & Frame Rates
+### Supported Presets & Frame Rate
 
 Compiled C++ defaults are `540p 16:9`, `--sampler euler --steps 16 --spark off`; always pass `--resolution 720p --sampler unipc --steps 8 --spark on` explicitly.
 
-- **Frame rates:** `25.0` fps or `12.5` fps. Default duration is `--seconds 5.0`.
+- **Frame rate:** `25.0` fps. Default duration is `--seconds 5.0`.
 - **Dual-clock shift:** `--shift 7 --audio-shift 3` or `--shift 7/3`, with `--cfg 1.0`.
 - **Spark sparse attention:** `--spark on` is the recommended video flag. It delivers `1.4×–2.2×` faster DiT while keeping the first 20% of steps dense via `--spark-warmup 0.2`.
 

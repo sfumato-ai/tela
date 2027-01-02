@@ -14,7 +14,7 @@ Read both the model guide and the relevant task playbook before composing a comm
 
 | Model family | Prompting & model guide | Capabilities & defaults |
 |---|---|---|
-| **MAGI-2 482B** | [`models/magi2.md`](models/magi2.md) | 40-layer 256-expert audio-video MoE at `540p` / `~1 MP` `720p` and `25.0` or `12.5` fps with 44.1 kHz stereo audio. Covers all 9 MAGI-2 CLI tasks. Primary recommended CLI recipe: `--resolution 720p --sampler unipc --steps 8 --spark on`. |
+| **MAGI-2 482B** | [`models/magi2.md`](models/magi2.md) | 40-layer 256-expert audio-video MoE at `540p` / `~1 MP` `720p` and `25.0` fps with 44.1 kHz stereo audio. Covers all 9 MAGI-2 CLI tasks. Primary recommended CLI recipe: `--resolution 720p --sampler unipc --steps 8 --spark on`. |
 | **MiniMax-H3** | [`models/minimax-h3.md`](models/minimax-h3.md) | [`tasks/minimax-h3/`](tasks/minimax-h3/): `t2i`, `i2i`, `t2v`, `i2v`, `ref2v`, `v2v-edit` with `--dub`, `long-video` with `--extend`, `refmod`. Default INT8 with `--quant dit=int8 --quant text=int8`. |
 | **Ideogram 4.6 dev** | [`models/ideogram-4.6.md`](models/ideogram-4.6.md) | [`tasks/image-edit.md`](tasks/image-edit.md): T2I, single-ref `--snapback`, multi-ref outfit and turnaround sheet swaps, masked inpainting, chained edits, relights, native 1K to 2K. |
 | **RelayVSR** | `--upscaler relayvsr[:x2\|:x4][:detail=<0..1>][:interval=<n>]` | [`tasks/upscale.md`](tasks/upscale.md): 2D and 3D pixel upscaling, standalone via `-i` or chained onto any render. |
@@ -71,7 +71,7 @@ Universal `tela render` flags:
 | `--latent-upscaler <name\|path\|none>[:<S1>+<S2>\|:denoise=<d>][:steps=<n>][:sampler=<name>][:spark-warmup=<0..1>][:size=<WxH>\|:x<f>]` | Two-stage H3 latent upscaler in `latent_upscale_models/`, same-size `none:denoise=<d>` refine, or auto-detected TaoMate-RefVSR 2K upsampler. |
 | `--spectral [off\|on\|speed][:<delta>[:<min_scale>]\|:<schedule>]` | Coarse-to-fine DCT diffusion on MiniMax-H3; `speed` also shrinks dense refs on coarse steps when at least 10% of tokens are reusable. |
 | `--prompt <text\|@file>` | Prompt text or `@/abs/prompt.txt` on the CLI. HTTP endpoints accept literal strings only. |
-| `--size <WxH\|Xmp>` / `--resolution <540p\|720p>` / `--aspect-ratio <ratio>` / `--frames <N>` / `--seconds <float>` / `--fps <25.0\|12.5>` | Output geometry and duration. Sides must be multiples of 16 on MAGI-2 and Ideogram 4.6, multiples of 32 on MiniMax-H3. |
+| `--size <WxH\|Xmp>` / `--resolution <540p\|720p>` / `--aspect-ratio <ratio>` / `--frames <N>` / `--seconds <float>` / `--fps <float>` | Output geometry, duration, and frame rate; default is `25.0` fps on MAGI-2. Sides must be multiples of 16 on MAGI-2 and Ideogram 4.6, multiples of 32 on MiniMax-H3. |
 | `--audio <forced\|generate\|none\|path>[:<start>-<end>]` | Reuse guide audio with `forced` or a media path, synthesize audio with `generate`, or mute with `none`. H3 also supports `:<start>-<end>` dialogue locks with `s` or `ms` units. |
 | `--dub <video\|off>` | Lossless `-c:v copy` video-to-audio dubbing skipping Video VAE decode and defaulting to `--audio generate`. |
 | `--extend <clip>[:<frames>][:at=<idx>][:head\|:tail][:no-audio][:soft]` | MiniMax-H3 video and audio clip continuation from video or lossless `tela_av_latent_v1` `.safetensors`. Pair with `--decode=off` and `tela decode`. Rejected on MAGI-2. |

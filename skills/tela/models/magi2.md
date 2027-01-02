@@ -4,7 +4,7 @@ Weight setup, checkpoint selection, sampling profiles, special-character rules, 
 
 **Official SandAI Structured JSON starting with `{` is the official primary prompt format**, converted 1:1 via `render_markdown()` identically to upstream `pe_markdown.py`. For Ref2V and Video-Ref2V, the Plain-Text 4-Section SandAI Guide format — `[Reference assets]`, `[Core concept]`, `[Shot progression]`, `[Sound]` — or crisp 6-sentence single-take prose is the clean lightweight option.
 
-**Architecture:** 40-layer, 16-head, 256-expert top-8 audio-video MoE diffusion transformer, Qwen3.5-27B text and vision encoder tapped at `FEATURE_LAYER = 61`, Wan2.2 48-channel VAE encoder, Turbo-VAED video decoder, and 44.1 kHz stereo EAR-VAE audio decoder. Runs at `540p` and `~1 MP` `720p` at `25.0` or `12.5` fps with automatic 3-tier VRAM, host RAM, and NVMe streaming down to 24 GB GPUs.
+**Architecture:** 40-layer, 16-head, 256-expert top-8 audio-video MoE diffusion transformer, Qwen3.5-27B text and vision encoder tapped at `FEATURE_LAYER = 61`, Wan2.2 48-channel VAE encoder, Turbo-VAED video decoder, and 44.1 kHz stereo EAR-VAE audio decoder. Runs at `540p` and `~1 MP` `720p` at `25.0` fps with automatic 3-tier VRAM, host RAM, and NVMe streaming down to 24 GB GPUs.
 
 > **Never mix MiniMax-H3 syntax into MAGI-2 prompts.** Never write `<Picture 1>`, `<d>[English]...</d>`, `(S1)`, `subject_definitions`, `<Figure 1>`, or `--refiner` with MAGI-2 482B.
 
@@ -62,7 +62,7 @@ export MAGI2_COMMON=(
 
 ### Official resolution presets
 
-Compiled C++ defaults are `540p 16:9`, `--sampler euler --steps 16 --spark off`; always pass `--resolution 720p --sampler unipc --steps 8 --spark on` explicitly. Default frame rate is `25.0` fps with `12.5` fps also supported. Default duration is `--seconds 5.0`, dual-clock shift is `--shift 7 --audio-shift 3`, and `--cfg 1.0`. Target `~1 MP` `720p` for production renders.
+Compiled C++ defaults are `540p 16:9`, `--sampler euler --steps 16 --spark off`; always pass `--resolution 720p --sampler unipc --steps 8 --spark on` explicitly. Output frame rate is `25.0` fps. Default duration is `--seconds 5.0`, dual-clock shift is `--shift 7 --audio-shift 3`, and `--cfg 1.0`. Target `~1 MP` `720p` for production renders.
 
 | Preset | `16:9` | `9:16` | `4:3` | `3:4` | `1:1` | `21:9` |
 |---|---:|---:|---:|---:|---:|---:|

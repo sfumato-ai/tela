@@ -256,7 +256,7 @@ detailed_description:
 
 - **Family:** `magi2` (482B Audio-Video DiT — see [docs/MAGI2_PROMPT_GUIDE.md](../MAGI2_PROMPT_GUIDE.md); do **not** use MiniMax-H3 tags)
 - **Reference:** `cara-face.png` (`ref_1 / figure_1`)
-- **Geometry & Sampling:** `540p` `9:16` (`512×896`), `seconds = 5.0`, `fps = 25.0` (`126` frames) or `12.5` (`65` frames), `44.1 kHz` stereo audio, `seed = 42`, `shift = 7.0`, `audio_shift = 3.0`, `--spark on`
+- **Geometry & Sampling:** `540p` `9:16` (`512×896`), `seconds = 5.0`, `fps = 25.0` (`126` frames), `44.1 kHz` stereo audio, `seed = 42`, `shift = 7.0`, `audio_shift = 3.0`, `--spark on`
 
 ```text
 Live-action, casual unedited vertical front-facing smartphone selfie video. The young woman from figure_1, keeping her exact face, eyes, eyebrows, nose, lips, natural skin texture, and dark brown hair, wears a plain dark grey cotton t-shirt and lies on her stomach propped on her elbows on an unmade white bed in a slightly cluttered ordinary apartment bedroom lit by flat diffuse overcast daylight from a side window. The front camera has deep focus so the plain wall, nightstand, and messy sheets remain clearly visible, with subtle natural handheld shake and matte neutral phone exposure. She looks straight into the lens with a relaxed expression, shifts slightly forward on her elbows so her face comes close to the phone, and from 00:00.6 to 00:02.6 whispers softly and breathily into the close phone microphone: "You know... I do not exist." She holds calm, steady eye contact with the lens for the remainder of the clip. Quiet apartment room tone, soft rustle of bedsheets, natural breath before speaking, dry close smartphone-mic vocal proximity.

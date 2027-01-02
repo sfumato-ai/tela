@@ -865,7 +865,7 @@ class ReleaseGateGpuTest(unittest.TestCase):
     def test_magi2_wave4_cases_discovery_comb_gate_and_serve_soak(self) -> None:
         by_id = {s["id"]: s for s in rg.CASE_SPECS}
         for cid in (
-            "magi2_cara_i2v_540p_w4a8_12fps",
+            "magi2_cara_i2v_540p_w4a8_dmd2",
             "magi2_cara_i2v_540p_w4a8",
             "magi2_cara_t2v_540p_exl3",
             "magi2_serve_v2_soak_gpu",
@@ -873,13 +873,15 @@ class ReleaseGateGpuTest(unittest.TestCase):
             self.assertIn(cid, by_id)
             spec = by_id[cid]
             self.assertEqual(spec["family"], "magi2")
+            self.assertEqual(spec["expected_frames"], 126)
+            self.assertAlmostEqual(float(spec["fps"]), 25.0)
+            self.assertNotIn("12.5", spec["args"])
             self.assertEqual(spec["expected_audio_rate"], 44100)
             self.assertEqual(spec["expected_audio_channels"], 2)
             self.assertAlmostEqual(float(spec["max_audio_comb_40hz_db"]), 1.5)
 
-        self.assertEqual(by_id["magi2_cara_i2v_540p_w4a8_12fps"]["tiers"], ("quick", "release"))
-        self.assertIn("--steps", by_id["magi2_cara_i2v_540p_w4a8_12fps"]["args"])
-        self.assertEqual(by_id["magi2_cara_i2v_540p_w4a8_12fps"]["expected_frames"], 65)
+        self.assertEqual(by_id["magi2_cara_i2v_540p_w4a8_dmd2"]["tiers"], ("quick", "release"))
+        self.assertIn("--steps", by_id["magi2_cara_i2v_540p_w4a8_dmd2"]["args"])
         self.assertTrue(by_id["magi2_serve_v2_soak_gpu"]["serve_soak"])
 
         # 1. Auto-discovery from custom model tree + precedence (CLI > manifest > auto-discover).
@@ -928,9 +930,9 @@ class ReleaseGateGpuTest(unittest.TestCase):
         fake_mp4 = self.tmp / "magi2_comb.mp4"
         fake_mp4.write_bytes(b"stub")
         v_magi = json.dumps({
-            "streams": [{"nb_read_frames": "65", "duration": "5.2", "codec_name": "h264", "width": 16, "height": 16}]
+            "streams": [{"nb_read_frames": "126", "duration": "5.04", "codec_name": "h264", "width": 16, "height": 16}]
         })
-        a_44k = json.dumps({"streams": [{"duration": "5.2", "codec_name": "aac", "sample_rate": "44100", "channels": 2}]})
+        a_44k = json.dumps({"streams": [{"duration": "5.04", "codec_name": "aac", "sample_rate": "44100", "channels": 2}]})
         good_rgb = bytes([(i * 37) % 256 for i in range(16 * 16 * 3)])
         sr = 32000
         comb_pcm = [
@@ -947,8 +949,8 @@ class ReleaseGateGpuTest(unittest.TestCase):
         ):
             bad_comb = rg.probe_media_integrity(
                 fake_mp4,
-                expected_frames=65,
-                fps=12.5,
+                expected_frames=126,
+                fps=25.0,
                 audio_mode="generate",
                 expected_audio_rate=44100,
                 expected_audio_channels=2,
@@ -962,8 +964,8 @@ class ReleaseGateGpuTest(unittest.TestCase):
         payload = plan["serve_soak_payload"]
         self.assertEqual(payload["family"], "magi2")
         self.assertIn("--start-free", payload["serve_cmd"])
-        self.assertIn(["frames", "65"], payload["request_fields"])
-        self.assertIn(["fps", "12.5"], payload["request_fields"])
+        self.assertIn(["frames", "126"], payload["request_fields"])
+        self.assertIn(["fps", "25.0"], payload["request_fields"])
         self.assertNotIn("seconds", [k for k, _ in payload["request_fields"]])
         self.assertIn(["options", "resolution=540p"], payload["request_fields"])
         self.assertIn(["options", "aspect-ratio=9:16"], payload["request_fields"])
@@ -1002,8 +1004,8 @@ class ReleaseGateGpuTest(unittest.TestCase):
             "        raw = self.rfile.read(ln).decode('latin1') if ln else ''\n"
             "        if self.headers.get('Authorization') != f'Bearer {api_key}': self._send(401, b'{}'); return\n"
             "        if self.path == '/v1/videos':\n"
-            "            if 'name=\"seconds\"' in raw or 'name=\"frames\"\\r\\n\\r\\n65\\r\\n' not in raw:\n"
-            "                self._send(400, b'{\"error\":\"expected frames=65 without conflicting seconds\"}'); return\n"
+            "            if 'name=\"seconds\"' in raw or 'name=\"frames\"\\r\\n\\r\\n126\\r\\n' not in raw:\n"
+            "                self._send(400, b'{\"error\":\"expected frames=126 without conflicting seconds\"}'); return\n"
             "            if 'resolution=540p' not in raw or 'aspect-ratio=9:16' not in raw or 'name=\"image\"' not in raw:\n"
             "                self._send(400, b'{\"error\":\"missing magi2 options\"}'); return\n"
             "            state['renders'] += 1; vid = f'm_{state[\"renders\"]}'; state['jobs'][vid] = True\n"
@@ -1019,7 +1021,7 @@ class ReleaseGateGpuTest(unittest.TestCase):
         )
         soak_cfg = {**payload, "serve_cmd": [sys.executable, str(mock_magi2_srv)], "work_dir": str(self.tmp / "magi2_soak")}
         good_magi_media = {
-            "probed": True, "actual_nb_read_frames": 65, "video_duration_s": 5.2, "audio_duration_s": 5.2,
+            "probed": True, "actual_nb_read_frames": 126, "video_duration_s": 5.04, "audio_duration_s": 5.04,
             "audio_sample_rate": 44100, "audio_channels": 2, "resolved_codec": "h264",
             "noise_floor": {"luma_std": 35.0, "chroma_std": 10.0, "laplacian_energy": 14.0, "nan_inf_count": 0},
             "audio_comb_40hz_db": 0.4, "audio_rms_dbfs": -22.0, "failures": [],
@@ -1041,6 +1043,8 @@ class ReleaseGateGpuTest(unittest.TestCase):
         self.assertTrue(res["clean_shutdown"])
         self.assertEqual(res["media_failures"], [])
         self.assertEqual(len(seen_probe_kwargs), 2)
+        self.assertEqual(seen_probe_kwargs[0]["expected_frames"], 126)
+        self.assertAlmostEqual(float(seen_probe_kwargs[0]["fps"]), 25.0)
         self.assertEqual(seen_probe_kwargs[0]["expected_audio_rate"], 44100)
         self.assertEqual(seen_probe_kwargs[0]["expected_audio_channels"], 2)
         self.assertAlmostEqual(float(seen_probe_kwargs[0]["max_audio_comb_40hz_db"]), 1.5)
