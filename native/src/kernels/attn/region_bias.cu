@@ -34,8 +34,10 @@ using namespace tela::attn::ptx;
 
 __device__ __forceinline__ std::uint32_t swiz128(int r, int c) { return swizzle_xor8(r, c, k_row_bytes); }
 
-__device__ __forceinline__ void dot_qk_bf16(std::uint32_t k_smem, const std::uint32_t (&qa)[k_iters][4],
-                                            int k_key_in_16, int k_chunk_half, float (&s)[8][4]) {
+__device__ __forceinline__ void dot_qk_bf16(std::uint32_t k_smem, const std::uint32_t (&qa)[k_iters][4], int lane,
+                                            float (&s)[8][4]) {
+  const int k_key_in_16 = (lane >> 4) * 8 + (lane & 7);
+  const int k_chunk_half = (lane >> 3) & 1;
 #pragma unroll
   for (int nt = 0; nt < 8; ++nt) s[nt][0] = s[nt][1] = s[nt][2] = s[nt][3] = 0.f;
   std::uint32_t b[2][4];
@@ -57,34 +59,27 @@ __device__ __forceinline__ void dot_qk_bf16(std::uint32_t k_smem, const std::uin
   }
 }
 
-__device__ __forceinline__ void accumulate_pv_bf16(std::uint32_t v_smem, const float (&s)[8][4], const float (&m)[2],
-                                                   float (&l)[2], int lane, std::uint32_t (&pa)[2][4], float (&sum)[2],
-                                                   float (&o)[k_out_tiles][4]) {
-  const int v_key_in_16 = ((lane >> 3) & 1) * 8 + (lane & 7);
-  const int v_chunk_half = lane >> 4;
-  const float ref0 = -m[0], ref1 = -m[1];
+__device__ __forceinline__ void accumulate_pv_packed(std::uint32_t v_smem, const std::uint32_t (&pa)[4][4], int lane,
+                                                     float (&o)[k_out_tiles][4]) {
+  const int v_key = ((lane >> 3) & 1) * 8 + (lane & 7);
+  const int v_half = lane >> 4;
   std::uint32_t b[2][4];
-  ldsm4_t(b[0], v_smem + swiz128(v_key_in_16, v_chunk_half));
+  ldsm4_t(b[0], v_smem + swiz128(v_key, v_half));
 #pragma unroll
   for (int kk = 0; kk < 4; ++kk) {
-    const int pcur = kk & 1;
 #pragma unroll
     for (int dp = 0; dp < k_iters; ++dp) {
-      const int idx = kk * k_iters + dp;
-      const int bcur = idx & 1;
-      const int nxt = idx + 1;
-      if (nxt < 4 * k_iters) {
-        const int nkk = nxt / k_iters;
-        const int ndp = nxt - nkk * k_iters;
-        ldsm4_t(b[bcur ^ 1], v_smem + swiz128(16 * nkk + v_key_in_16, 2 * ndp + v_chunk_half));
+      const int cur = dp & 1;
+      const int nxt = cur ^ 1;
+      if (dp + 1 < k_iters) {
+        ldsm4_t(b[nxt], v_smem + swiz128(16 * kk + v_key, 2 * (dp + 1) + v_half));
+      } else if (kk + 1 < 4) {
+        ldsm4_t(b[nxt], v_smem + swiz128(16 * (kk + 1) + v_key, v_half));
       }
-      if (dp == 0 && kk + 1 < 4) pack_p_chunk<pack_bf16>(s, kk + 1, 1.f, ref0, ref1, sum, pa[pcur ^ 1]);
-      mma_bf16(o[2 * dp], pa[pcur], b[bcur][0], b[bcur][1]);
-      mma_bf16(o[2 * dp + 1], pa[pcur], b[bcur][2], b[bcur][3]);
+      mma_bf16(o[2 * dp], pa[kk], b[cur][0], b[cur][1]);
+      mma_bf16(o[2 * dp + 1], pa[kk], b[cur][2], b[cur][3]);
     }
   }
-  l[0] += sum[0];
-  l[1] += sum[1];
 }
 
 __device__ __forceinline__ void issue_kv_tile(const __nv_bfloat16* src_base, int k0, int row_limit,
@@ -105,9 +100,14 @@ __device__ __forceinline__ void issue_kv_tile(const __nv_bfloat16* src_base, int
 }
 
 __device__ __forceinline__ void apply_text_bias_tile(const RegionBiasPlan& pl, int k0, int text_end, int t4,
-                                                     float scale_log2, const float* bias_row0, const float* bias_row1,
-                                                     bool has_v0, bool has_v1, float (&s)[8][4]) {
+                                                     float scale_log2, int v_idx0, int v_idx1, float (&s)[8][4]) {
+  const bool has_v0 = v_idx0 >= 0;
+  const bool has_v1 = v_idx1 >= 0;
   const bool has_table = (pl.text_col_to_slot != nullptr && pl.bias_table_log2 != nullptr && pl.active_text_count > 0);
+  const float* bias_row0 =
+      (has_v0 && has_table) ? (pl.bias_table_log2 + std::int64_t(v_idx0) * pl.active_text_count) : nullptr;
+  const float* bias_row1 =
+      (has_v1 && has_table) ? (pl.bias_table_log2 + std::int64_t(v_idx1) * pl.active_text_count) : nullptr;
 #pragma unroll
   for (int nt = 0; nt < 8; ++nt) {
     const int c0 = k0 + nt * 8 + 2 * t4;
@@ -134,15 +134,15 @@ __device__ __forceinline__ void apply_text_bias_tile(const RegionBiasPlan& pl, i
   }
 }
 
+template <bool BiasedText>
 __device__ __forceinline__ void run_range_flash(const __nv_bfloat16* k_head, const __nv_bfloat16* v_head,
                                                 long long kv_row_stride, int range_begin, int range_end,
-                                                bool biased_text, const RegionBiasPlan& pl,
-                                                const std::uint32_t (&qa)[k_iters][4], std::uint32_t base,
-                                                float scale_log2, int tid, int lane, int t4, int k_key_in_16,
-                                                int k_chunk_half, const float* bias_row0, const float* bias_row1,
-                                                bool has_v0, bool has_v1, float (&m)[2], float (&l)[2],
-                                                float (&o)[k_out_tiles][4]) {
+                                                const RegionBiasPlan& pl, const std::uint32_t (&qa)[k_iters][4],
+                                                std::uint32_t base, float scale_log2, int tid, int v_idx0, int v_idx1,
+                                                float (&m)[2], float (&l)[2], float (&o)[k_out_tiles][4]) {
   if (range_begin >= range_end) return;
+  const int lane = tid & 31;
+  const int t4 = lane & 3;
   const int n_tiles = (range_end - range_begin + k_tile - 1) / k_tile;
   issue_kv_tile(k_head, range_begin, range_end, kv_row_stride, base, tid);
   cp_commit();
@@ -159,30 +159,35 @@ __device__ __forceinline__ void run_range_flash(const __nv_bfloat16* k_head, con
     }
     cp_commit();
 
-    float s[8][4];
-    dot_qk_bf16(base + std::uint32_t(sk * k_half_bytes), qa, k_key_in_16, k_chunk_half, s);
-    const int k0 = range_begin + t * k_tile;
-    if (biased_text) {
-      apply_text_bias_tile(pl, k0, range_end, t4, scale_log2, bias_row0, bias_row1, has_v0, has_v1, s);
-    } else {
-      const bool has_tail = (k0 + k_tile > range_end);
+    std::uint32_t pa[4][4];
+    {
+      float s[8][4];
+      dot_qk_bf16(base + std::uint32_t(sk * k_half_bytes), qa, lane, s);
+      const int k0 = range_begin + t * k_tile;
+      if constexpr (BiasedText) {
+        apply_text_bias_tile(pl, k0, range_end, t4, scale_log2, v_idx0, v_idx1, s);
+      } else {
+        const bool has_tail = (k0 + k_tile > range_end);
 #pragma unroll
-      for (int nt = 0; nt < 8; ++nt) {
-        const int c0 = k0 + nt * 8 + 2 * t4;
-        const int c1 = c0 + 1;
-        const bool v0 = !has_tail || (c0 < range_end);
-        const bool v1 = !has_tail || (c1 < range_end);
-        s[nt][0] = v0 ? (s[nt][0] * scale_log2) : -INFINITY;
-        s[nt][1] = v1 ? (s[nt][1] * scale_log2) : -INFINITY;
-        s[nt][2] = v0 ? (s[nt][2] * scale_log2) : -INFINITY;
-        s[nt][3] = v1 ? (s[nt][3] * scale_log2) : -INFINITY;
+        for (int nt = 0; nt < 8; ++nt) {
+          const int c0 = k0 + nt * 8 + 2 * t4;
+          const int c1 = c0 + 1;
+          const bool v0 = !has_tail || (c0 < range_end);
+          const bool v1 = !has_tail || (c1 < range_end);
+          s[nt][0] = v0 ? (s[nt][0] * scale_log2) : -INFINITY;
+          s[nt][1] = v1 ? (s[nt][1] * scale_log2) : -INFINITY;
+          s[nt][2] = v0 ? (s[nt][2] * scale_log2) : -INFINITY;
+          s[nt][3] = v1 ? (s[nt][3] * scale_log2) : -INFINITY;
+        }
       }
+      online_softmax_rescale<k_out_tiles>(s, 1.f, m, l, o);
+      float sum[2] = {0.f, 0.f};
+      const float ref0 = -m[0], ref1 = -m[1];
+#pragma unroll
+      for (int kk = 0; kk < 4; ++kk) pack_p_chunk<pack_bf16>(s, kk, 1.f, ref0, ref1, sum, pa[kk]);
+      l[0] += sum[0];
+      l[1] += sum[1];
     }
-
-    online_softmax_rescale<k_out_tiles>(s, 1.f, m, l, o);
-    std::uint32_t pa[2][4];
-    float sum[2] = {0.f, 0.f};
-    pack_p_chunk<pack_bf16>(s, 0, 1.f, -m[0], -m[1], sum, pa[0]);
 
     cp_wait<1>();
     __syncthreads();
@@ -192,7 +197,7 @@ __device__ __forceinline__ void run_range_flash(const __nv_bfloat16* k_head, con
     }
     cp_commit();
 
-    accumulate_pv_bf16(base + std::uint32_t(sv * k_half_bytes), s, m, l, lane, pa, sum, o);
+    accumulate_pv_packed(base + std::uint32_t(sv * k_half_bytes), pa, lane, o);
     const int old_sk = sk, old_sv = sv, old_sf = sf;
     sk = old_sf;
     sv = old_sk;
@@ -204,14 +209,15 @@ __device__ __forceinline__ void run_range_flash(const __nv_bfloat16* k_head, con
 
 __device__ __forceinline__ void run_record_pass(const RegionBiasArgs& a, const __nv_bfloat16* k_head,
                                                 const std::uint32_t (&qa)[k_iters][4], std::uint32_t base,
-                                                float scale_log2, int tid, int t4, int k_key_in_16, int k_chunk_half,
-                                                const int (&v_idx)[2], const float* bias_row0, const float* bias_row1,
+                                                float scale_log2, int tid, int v_idx0, int v_idx1,
                                                 const float (&lse)[2]) {
-  const int text_end = a.plan.text_rows;
+  const int lane = tid & 31;
+  const int t4 = lane & 3;
+  const int text_end = min(a.plan.text_rows, a.kv_rows);
   const int n_tiles = (text_end + k_tile - 1) / k_tile;
   const float inv_h = 1.f / float(a.q_heads);
-  const bool has_v0 = (v_idx[0] >= 0) && (lse[0] > k_valid_floor);
-  const bool has_v1 = (v_idx[1] >= 0) && (lse[1] > k_valid_floor);
+  const bool has_v0 = (v_idx0 >= 0) && (lse[0] > k_valid_floor);
+  const bool has_v1 = (v_idx1 >= 0) && (lse[1] > k_valid_floor);
 
   issue_kv_tile(k_head, 0, text_end, a.kv_row_stride, base, tid);
   cp_commit();
@@ -227,9 +233,9 @@ __device__ __forceinline__ void run_record_pass(const RegionBiasArgs& a, const _
 
     if (__any_sync(0xffffffffu, has_v0 || has_v1)) {
       float s[8][4];
-      dot_qk_bf16(base + std::uint32_t(cur * k_half_bytes), qa, k_key_in_16, k_chunk_half, s);
+      dot_qk_bf16(base + std::uint32_t(cur * k_half_bytes), qa, lane, s);
       const int k0 = t * k_tile;
-      apply_text_bias_tile(a.plan, k0, text_end, t4, scale_log2, bias_row0, bias_row1, has_v0, has_v1, s);
+      apply_text_bias_tile(a.plan, k0, text_end, t4, scale_log2, has_v0 ? v_idx0 : -1, has_v1 ? v_idx1 : -1, s);
 #pragma unroll
       for (int nt = 0; nt < 8; ++nt) {
         const int c0 = k0 + nt * 8 + 2 * t4;
@@ -238,11 +244,11 @@ __device__ __forceinline__ void run_record_pass(const RegionBiasArgs& a, const _
           const int rec = a.plan.record_col_to_rec[c0];
           if (rec >= 0 && rec < a.plan.num_records) {
             if (has_v0) {
-              atomicAdd(a.plan.record_mass + std::size_t(rec) * std::size_t(a.plan.video_rows) + std::size_t(v_idx[0]),
+              atomicAdd(a.plan.record_mass + std::size_t(rec) * std::size_t(a.plan.video_rows) + std::size_t(v_idx0),
                         ex2(s[nt][0] - lse[0]) * inv_h);
             }
             if (has_v1) {
-              atomicAdd(a.plan.record_mass + std::size_t(rec) * std::size_t(a.plan.video_rows) + std::size_t(v_idx[1]),
+              atomicAdd(a.plan.record_mass + std::size_t(rec) * std::size_t(a.plan.video_rows) + std::size_t(v_idx1),
                         ex2(s[nt][2] - lse[1]) * inv_h);
             }
           }
@@ -251,11 +257,11 @@ __device__ __forceinline__ void run_record_pass(const RegionBiasArgs& a, const _
           const int rec = a.plan.record_col_to_rec[c1];
           if (rec >= 0 && rec < a.plan.num_records) {
             if (has_v0) {
-              atomicAdd(a.plan.record_mass + std::size_t(rec) * std::size_t(a.plan.video_rows) + std::size_t(v_idx[0]),
+              atomicAdd(a.plan.record_mass + std::size_t(rec) * std::size_t(a.plan.video_rows) + std::size_t(v_idx0),
                         ex2(s[nt][1] - lse[0]) * inv_h);
             }
             if (has_v1) {
-              atomicAdd(a.plan.record_mass + std::size_t(rec) * std::size_t(a.plan.video_rows) + std::size_t(v_idx[1]),
+              atomicAdd(a.plan.record_mass + std::size_t(rec) * std::size_t(a.plan.video_rows) + std::size_t(v_idx1),
                         ex2(s[nt][3] - lse[1]) * inv_h);
             }
           }
@@ -267,25 +273,18 @@ __device__ __forceinline__ void run_record_pass(const RegionBiasArgs& a, const _
   cp_wait<0>();
 }
 
+template <bool WithRecord>
 __global__ void __launch_bounds__(k_threads, 2)
     attend_region_bias_kernel(TELA_GRID_CONSTANT RegionBiasArgs a, float scale_log2) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
   tela::kernels::pdl_wait();
   extern __shared__ __align__(128) unsigned char smem[];
   const std::uint32_t base = to_smem(smem);
-
   const int tid = int(threadIdx.x);
-  const int warp = tid >> 5;
-  const int lane = tid & 31;
-  const int gid = lane >> 2;
-  const int t4 = lane & 3;
-  const int q_block0 = int(blockIdx.x) * k_br;
-
-  const int h = int(blockIdx.y);
-  const int kv_h = h / (a.q_heads / a.kv_heads);
 
   {
-    const __nv_bfloat16* q_head = a.q + std::int64_t(h) * a.head_stride;
+    const int q_block0 = int(blockIdx.x) * k_br;
+    const __nv_bfloat16* q_head = a.q + std::int64_t(int(blockIdx.y)) * a.head_stride;
     constexpr int q_chunks = k_br * k_chunks;
 #pragma unroll
     for (int idx = tid; idx < q_chunks; idx += k_threads) {
@@ -303,6 +302,8 @@ __global__ void __launch_bounds__(k_threads, 2)
 
   std::uint32_t qa[k_iters][4];
   {
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     const int row_in_16 = ((lane >> 3) & 1) * 8 + (lane & 7);
     const int half = lane >> 4;
 #pragma unroll
@@ -310,27 +311,9 @@ __global__ void __launch_bounds__(k_threads, 2)
   }
   __syncthreads();
 
-  const int q_row[2] = {q_block0 + warp * 16 + gid, q_block0 + warp * 16 + gid + 8};
-  int v_idx[2] = {-1, -1};
-#pragma unroll
-  for (int r = 0; r < 2; ++r) {
-    if (q_row[r] < a.q_rows && q_row[r] >= a.plan.video_begin && q_row[r] < a.plan.video_begin + a.plan.video_rows) {
-      v_idx[r] = q_row[r] - a.plan.video_begin;
-    }
-  }
-  const float* bias_row0 =
-      (v_idx[0] >= 0 && a.plan.bias_table_log2 != nullptr && a.plan.active_text_count > 0)
-          ? (a.plan.bias_table_log2 + std::int64_t(v_idx[0]) * a.plan.active_text_count)
-          : nullptr;
-  const float* bias_row1 =
-      (v_idx[1] >= 0 && a.plan.bias_table_log2 != nullptr && a.plan.active_text_count > 0)
-          ? (a.plan.bias_table_log2 + std::int64_t(v_idx[1]) * a.plan.active_text_count)
-          : nullptr;
-
+  const int kv_h = int(blockIdx.y) / (a.q_heads / a.kv_heads);
   const __nv_bfloat16* k_head = a.k + std::int64_t(kv_h) * a.head_stride;
   const __nv_bfloat16* v_head = a.v + std::int64_t(kv_h) * a.head_stride;
-  const int k_key_in_16 = (lane >> 4) * 8 + (lane & 7);
-  const int k_chunk_half = (lane >> 3) & 1;
 
   float o[k_out_tiles][4];
 #pragma unroll
@@ -339,39 +322,49 @@ __global__ void __launch_bounds__(k_threads, 2)
   float l[2] = {0.f, 0.f};
 
   const int text_end = min(a.plan.text_rows, a.kv_rows);
-  run_range_flash(k_head, v_head, a.kv_row_stride, text_end, a.kv_rows, false, a.plan, qa, base, scale_log2, tid, lane,
-                  t4, k_key_in_16, k_chunk_half, nullptr, nullptr, false, false, m, l, o);
-  run_range_flash(k_head, v_head, a.kv_row_stride, 0, text_end, true, a.plan, qa, base, scale_log2, tid, lane, t4,
-                  k_key_in_16, k_chunk_half, bias_row0, bias_row1, v_idx[0] >= 0, v_idx[1] >= 0, m, l, o);
+  run_range_flash<false>(k_head, v_head, a.kv_row_stride, text_end, a.kv_rows, a.plan, qa, base, scale_log2, tid, -1,
+                         -1, m, l, o);
+
+  const int q_row0 = int(blockIdx.x) * k_br + (tid >> 5) * 16 + ((tid & 31) >> 2);
+  const int q_row1 = q_row0 + 8;
+  const int v_end = a.plan.video_begin + a.plan.video_rows;
+  const int v_idx0 = (q_row0 < a.q_rows && q_row0 >= a.plan.video_begin && q_row0 < v_end) ? (q_row0 - a.plan.video_begin) : -1;
+  const int v_idx1 = (q_row1 < a.q_rows && q_row1 >= a.plan.video_begin && q_row1 < v_end) ? (q_row1 - a.plan.video_begin) : -1;
+
+  run_range_flash<true>(k_head, v_head, a.kv_row_stride, 0, text_end, a.plan, qa, base, scale_log2, tid, v_idx0, v_idx1,
+                        m, l, o);
 
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1);
     l[r] += __shfl_xor_sync(0xffffffffu, l[r], 2);
   }
+  {
+    const int t4 = tid & 3;
+    const int h = int(blockIdx.y);
+    const int q_rows_pair[2] = {q_row0, q_row1};
 #pragma unroll
-  for (int rr = 0; rr < 2; ++rr) {
-    const int qr = q_row[rr];
-    if (qr >= a.q_rows) continue;
-    const float inv = l[rr] > 0.f ? (1.f / l[rr]) : 0.f;
-    __nv_bfloat16* dst = a.out + std::int64_t(qr) * a.out_row_stride + std::int64_t(h) * a.head_stride + 2 * t4;
+    for (int rr = 0; rr < 2; ++rr) {
+      const int qr = q_rows_pair[rr];
+      if (qr >= a.q_rows) continue;
+      const float inv = l[rr] > 0.f ? (1.f / l[rr]) : 0.f;
+      __nv_bfloat16* dst = a.out + std::int64_t(qr) * a.out_row_stride + std::int64_t(h) * a.head_stride + 2 * t4;
 #pragma unroll
-    for (int nt = 0; nt < k_out_tiles; ++nt) {
-      *reinterpret_cast<__nv_bfloat162*>(dst + nt * 8) =
-          __floats2bfloat162_rn(o[nt][2 * rr] * inv, o[nt][2 * rr + 1] * inv);
+      for (int nt = 0; nt < k_out_tiles; ++nt) {
+        *reinterpret_cast<__nv_bfloat162*>(dst + nt * 8) =
+            __floats2bfloat162_rn(o[nt][2 * rr] * inv, o[nt][2 * rr + 1] * inv);
+      }
     }
   }
 
-  const bool want_rec = a.plan.record_mass != nullptr && a.plan.record_col_to_rec != nullptr &&
-                        a.plan.num_records > 0 && text_end > 0 &&
-                        __syncthreads_or(v_idx[0] >= 0 || v_idx[1] >= 0);
-  if (want_rec) {
-    const float lse[2] = {
-        (l[0] > 0.f && m[0] > k_valid_floor) ? (m[0] + log2f(l[0])) : k_neg_sentinel,
-        (l[1] > 0.f && m[1] > k_valid_floor) ? (m[1] + log2f(l[1])) : k_neg_sentinel,
-    };
-    run_record_pass(a, k_head, qa, base, scale_log2, tid, t4, k_key_in_16, k_chunk_half, v_idx, bias_row0, bias_row1,
-                    lse);
+  if constexpr (WithRecord) {
+    if (__syncthreads_or(v_idx0 >= 0 || v_idx1 >= 0)) {
+      const float lse[2] = {
+          (l[0] > 0.f && m[0] > k_valid_floor) ? (m[0] + log2f(l[0])) : k_neg_sentinel,
+          (l[1] > 0.f && m[1] > k_valid_floor) ? (m[1] + log2f(l[1])) : k_neg_sentinel,
+      };
+      run_record_pass(a, k_head, qa, base, scale_log2, tid, v_idx0, v_idx1, lse);
+    }
   }
   tela::kernels::pdl_launch_dependents();
 #else
@@ -450,10 +443,17 @@ void region_bias(const RegionBiasArgs& args, cudaStream_t stream) {
   const float eff_scale = norm.scale > 0.f ? norm.scale : (1.f / std::sqrt(float(k_dim)));
   const float scale_log2 = eff_scale * k_log2_e;
 
-  configure_smem<attend_region_bias_kernel, true>(k_smem_bytes);
   const dim3 grid(std::uint32_t(div_up(norm.q_rows, k_br)), std::uint32_t(norm.q_heads));
-  CUDA_CHECK(tela::kernels::pdl_launch(attend_region_bias_kernel, grid, dim3(k_threads), k_smem_bytes, stream,
-                                       tela::kernels::device_supports_pdl(), norm, scale_log2));
+  const bool want_rec = pl.has_record() && pl.text_rows > 0 && pl.video_rows > 0;
+  if (want_rec) {
+    configure_smem<attend_region_bias_kernel<true>, true>(k_smem_bytes);
+    CUDA_CHECK(tela::kernels::pdl_launch(attend_region_bias_kernel<true>, grid, dim3(k_threads), k_smem_bytes, stream,
+                                         tela::kernels::device_supports_pdl(), norm, scale_log2));
+  } else {
+    configure_smem<attend_region_bias_kernel<false>, true>(k_smem_bytes);
+    CUDA_CHECK(tela::kernels::pdl_launch(attend_region_bias_kernel<false>, grid, dim3(k_threads), k_smem_bytes, stream,
+                                         tela::kernels::device_supports_pdl(), norm, scale_log2));
+  }
 }
 
 }  // namespace tela::attn
