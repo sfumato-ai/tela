@@ -301,6 +301,121 @@ void test_gqa_sinks_oracles(Rng& rng, cudaStream_t stream) {
   }
 }
 
+const char* path_name(attn::Path path) {
+  switch (path) {
+    case attn::Path::mma_int8_f16: return "mma_int8_f16";
+    case attn::Path::mma_int8: return "mma_int8";
+    case attn::Path::mma_fp8: return "mma_fp8";
+    case attn::Path::mma_fp4: return "mma_fp4";
+  }
+  return "unknown";
+}
+
+bool expect_supported(attn::Path path, const gpu::Facts& facts) {
+  if (path == attn::Path::mma_fp4) return facts.has_fp4;
+  if (path == attn::Path::mma_fp8) return facts.has_fp8;
+  return true;
+}
+
+void test_dense_wholesale_sink_pruning_oracles(Rng& rng, cudaStream_t stream) {
+  constexpr int D = attn::head_dim;
+  const gpu::Facts facts = gpu::read(0);
+  const attn::Device dev = gpu::device(facts);
+  const attn::Path all_paths[] = {attn::Path::mma_int8_f16, attn::Path::mma_int8, attn::Path::mma_fp8,
+                                  attn::Path::mma_fp4};
+
+  struct CaseSpec {
+    int q_rows;
+    int kv_rows;
+    int heads;
+    int kv_heads;
+    float sink_offset;
+  };
+  const CaseSpec cases[] = {
+      {.q_rows = 17, .kv_rows = 4096, .heads = 16, .kv_heads = 2, .sink_offset = 0.0f},
+      {.q_rows = 19, .kv_rows = 4099, .heads = 64, .kv_heads = 8, .sink_offset = -0.35f},
+      {.q_rows = 17, .kv_rows = 8192, .heads = 16, .kv_heads = 2, .sink_offset = 0.45f},
+      {.q_rows = 5, .kv_rows = 32768, .heads = 2, .kv_heads = 1, .sink_offset = 0.30f},
+  };
+
+  for (const CaseSpec& cs : cases) {
+    const std::size_t q_row_elems = sz(cs.heads, D);
+    std::vector<__nv_bfloat16> q_h(sz(cs.q_rows, q_row_elems), __float2bfloat16_rn(0.0f));
+    for (int r = 1; r < cs.q_rows - 1; ++r) {
+      const double sigma = (r % 4 != 0) ? 0.05 : 0.65;
+      const auto row = randn_bf16(rng, q_row_elems, sigma);
+      std::copy(row.begin(), row.end(), q_h.data() + sz(r, q_row_elems));
+    }
+
+    std::vector<__nv_bfloat16> k_h = randn_bf16(rng, sz(cs.kv_rows, cs.kv_heads * D), 0.55);
+    std::vector<__nv_bfloat16> v_h = randn_bf16(rng, sz(cs.kv_rows, cs.kv_heads * D), 0.55);
+    for (std::size_t i = 0; i < k_h.size(); ++i) {
+      k_h[i] = __float2bfloat16_rn(float(to_f64(k_h[i]) + 0.85));
+      v_h[i] = __float2bfloat16_rn(float(to_f64(v_h[i]) - 0.65));
+    }
+
+    std::vector<float> sinks_h(static_cast<std::size_t>(cs.heads));
+    const float base_sink = std::log(float(cs.kv_rows)) + cs.sink_offset;
+    for (int h = 0; h < cs.heads; ++h) {
+      sinks_h[static_cast<std::size_t>(h)] = base_sink + 0.02f * float(h - cs.heads / 2);
+    }
+
+    const std::vector<double> ref =
+        fp64_gqa_sinks_oracle(q_h, k_h, v_h, cs.q_rows, cs.kv_rows, cs.heads, cs.kv_heads, &sinks_h);
+
+    const DeviceArray<__nv_bfloat16> q_d(q_h), k_d(k_h), v_d(v_h);
+    const DeviceArray<float> sinks_d(sinks_h);
+    auto out_d = DeviceArray<__nv_bfloat16>::guarded(sz(cs.q_rows, q_row_elems));
+
+    for (attn::Path path : all_paths) {
+      const bool supported = expect_supported(path, facts);
+      require(gpu::supported(path, facts) == supported,
+              std::string("gpu::supported mismatch for ") + path_name(path));
+      const std::size_t ws_bytes = attn::workspace_bytes(path, cs.q_rows, cs.heads, cs.kv_rows, cs.kv_heads);
+      auto ws_d = DeviceArray<std::byte>::uninit(ws_bytes);
+      attn::Args args{.rows = cs.q_rows,
+                      .heads = cs.heads,
+                      .device = dev,
+                      .path = path,
+                      .workspace = ws_d.get(),
+                      .workspace_bytes = ws_bytes,
+                      .out = out_d.get(),
+                      .q = q_d.get(),
+                      .k = k_d.get(),
+                      .v = v_d.get(),
+                      .kv_rows = cs.kv_rows,
+                      .kv_heads = cs.kv_heads,
+                      .sinks = sinks_d.get(),
+                      .center_v = false};
+      const attn::Plan plan{.keys = attn::Keys::all, .rows = {.active_rows = cs.q_rows}};
+      if (!supported) {
+        const std::string err = error_of([&] { attn::attend(args, plan, stream); });
+        std::printf("wholesale_sink_prune q=%d kv=%d GQA=%d:%d path=%s: unsupported fail-closed ok\n", cs.q_rows,
+                    cs.kv_rows, cs.heads, cs.kv_heads, path_name(path));
+        require(!err.empty(), std::string("unsupported path must fail closed: ") + path_name(path));
+      } else {
+        out_d.poison_nan(stream);
+        attn::attend(args, plan, stream);
+        gpu::sync_download(stream);
+        out_d.check_guards("wholesale_sink_prune");
+        const std::vector<__nv_bfloat16> got = out_d.download();
+        const double rl2 = rel_l2(got, ref);
+        const double mabs = max_abs(got, ref);
+        const double cos_sim = cosine(got, ref);
+        std::printf("wholesale_sink_prune q=%d kv=%d GQA=%d:%d path=%s: rel_l2=%.5f max_abs=%.5f cos=%.6f\n",
+                    cs.q_rows, cs.kv_rows, cs.heads, cs.kv_heads, path_name(path), rl2, mabs, cos_sim);
+        const double rel_bar = (path == attn::Path::mma_fp4) ? 0.09 : ((path == attn::Path::mma_fp8) ? 2.5e-2 : 6e-3);
+        const double abs_bar = (path == attn::Path::mma_fp4) ? 0.35 : ((path == attn::Path::mma_fp8) ? 8e-2 : 3e-2);
+        const double cos_bar = (path == attn::Path::mma_fp4) ? 0.994 : ((path == attn::Path::mma_fp8) ? 0.9995 : 0.9999);
+        require(rl2 <= rel_bar && mabs <= abs_bar && cos_sim >= cos_bar,
+                "wholesale_sink_prune failed at kv_rows=" + std::to_string(cs.kv_rows) + " path=" + path_name(path) +
+                    " rel_l2=" + std::to_string(rl2) + " max_abs=" + std::to_string(mabs) +
+                    " cos=" + std::to_string(cos_sim));
+      }
+    }
+  }
+}
+
 void test_blackwell_fallback_note_if_supported(Rng& rng, cudaStream_t stream) {
   const gpu::Facts facts = gpu::read(0);
   if (!facts.has_fp4) return;
@@ -348,13 +463,15 @@ void test_blackwell_fallback_note_if_supported(Rng& rng, cudaStream_t stream) {
 
 int main() {
   return run_gpu("magi2_attn_sinks_oracle", [] {
-    VramScope vram;
     auto stream = gpu::Stream::create();
     Rng rng(0xA774514CULL);
     test_pick_dense_kernel_router_and_guards(stream);
     test_gqa_zero_q_and_no_sinks(rng, stream);
     test_gqa_sinks_oracles(rng, stream);
+    test_dense_wholesale_sink_pruning_oracles(rng, stream);
+    VramScope vram;
     test_blackwell_fallback_note_if_supported(rng, stream);
+    test_gqa_zero_q_and_no_sinks(rng, stream);
     stream.reset();
     vram.check_clean("magi2_attn_sinks_oracle");
     cuda::memory_ledger().verify();

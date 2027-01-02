@@ -76,12 +76,12 @@ struct Fp4Smem {
 
 template <Fp4PvMode PvMode, int Warps, int Stages>
 constexpr int fp4_smem_base =
-    Fp4Smem<PvMode, Stages>::kv_bytes > (Warps * 16 * (k_row_bytes + 16) + 128)
+    Fp4Smem<PvMode, Stages>::kv_bytes > (Warps * 16 * (k_row_bytes + 12) + 128)
         ? Fp4Smem<PvMode, Stages>::kv_bytes
-        : (Warps * 16 * (k_row_bytes + 16) + 128);
+        : (Warps * 16 * (k_row_bytes + 12) + 128);
 
 template <Fp4PvMode PvMode, int Warps, int Stages>
-constexpr int fp4_smem_bytes = fp4_smem_base<PvMode, Warps, Stages> + 16;
+constexpr int fp4_smem_bytes = fp4_smem_base<PvMode, Warps, Stages> + 16 + Warps * 16 * int(sizeof(float));
 
 template <Fp4PvMode PvMode, int Warps, int Stages>
 constexpr int fp4_min_ctas =
@@ -558,6 +558,7 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
   static_assert(threads % 128 == 0, "copy offsets assume multiple of 128 threads");
 
   int* meta = reinterpret_cast<int*>(smem + fp4_smem_base<PvMode, Warps, Stages>);
+  float* q_sink_all = reinterpret_cast<float*>(meta + 4);
   if (tid == 0) meta[0] = int(blockIdx.x);
   __syncthreads();
 
@@ -575,7 +576,6 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
     std::uint32_t qa[2][4];
     std::uint32_t sfa[2];
     float qs[2];
-    float eff_sink[2] = {0.f, 0.f};
     bool any_query = false;
     {
       constexpr float k_log2e = 1.4426950408889634f;
@@ -587,7 +587,7 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
       auto* q_sf1 = q_sf0 + 16;
       auto* q_s2_base = reinterpret_cast<float*>(q_sf_all + block_rows * 2);
       auto* q_s2 = q_s2_base + warp_q * 16;
-      auto* q_sink = q_s2_base + block_rows + warp_q * 16;
+      float* q_sink = q_sink_all + warp_q * 16;
       const bool use_sinks = (p.sinks != nullptr);
       const float sink_log2 = use_sinks ? (p.sinks[h] * k_log2e) : 0.f;
       if (p.ops.q) {
@@ -700,10 +700,6 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
       const int gid_q = lane >> 2;
       qs[0] = q_s2[gid_q];
       qs[1] = q_s2[gid_q + 8];
-      if (use_sinks) {
-        eff_sink[0] = q_sink[gid_q];
-        eff_sink[1] = q_sink[gid_q + 8];
-      }
     }
     const unsigned live_q = (qs[0] >= 0.f ? 1u : 0u) | (qs[1] >= 0.f ? 2u : 0u);
     qs[0] = fmaxf(qs[0], 0.f);
@@ -745,11 +741,8 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
 
     const bool has_sinks = (p.sinks != nullptr);
     const bool live0 = (live_q & 1u) != 0u, live1 = (live_q & 2u) != 0u;
-    constexpr float k_sink_l_init = (PvMode == Fp4PvMode::fp4) ? 256.f : 32.f;
-    float m[2] = {live0 ? (has_sinks ? eff_sink[0] : -INFINITY) : 1e30f,
-                  live1 ? (has_sinks ? eff_sink[1] : -INFINITY) : 1e30f};
-    float l[2] = {(has_sinks && live0) ? k_sink_l_init : 0.f,
-                  (has_sinks && live1) ? k_sink_l_init : 0.f};
+    float m[2] = {live0 ? -INFINITY : 1e30f, live1 ? -INFINITY : 1e30f};
+    float l[2] = {0.f, 0.f};
     // Fixed reverse KV scan keeps online softmax bit-identical across CTA shapes and locks concurrent CTAs onto shared L2 tiles.
     auto kv_tile_of = [&](int j) { return p.tiles - 1 - j; };
 
@@ -805,13 +798,19 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
         slot = (Stages == 2) ? (slot ^ 1) : (slot + 1 == Stages ? 0 : slot + 1);
       }
       cp_wait<0>();
-      const int h_ep = meta[1], kv_h_ep = meta[3], row0_ep = meta[2] + (tid >> 5) * 16;
+      const int warp_ep = tid >> 5, gid_ep = lane >> 2;
+      const volatile int* mv = meta;
+      const int h_ep = mv[1], row0_ep = mv[2] + warp_ep * 16, kv_h_ep = mv[3];
+      const float* q_sink_ep = q_sink_all + warp_ep * 16;
+      const float sink0 = has_sinks ? q_sink_ep[gid_ep] : 0.f;
+      const float sink1 = has_sinks ? q_sink_ep[gid_ep + 8] : 0.f;
       const int next_tile = tela::kernels::fetch_next_tile(p.tile_counter, p.total_tiles, &meta[0], tid);
       if (next_tile >= p.total_tiles) tela::kernels::pdl_launch_dependents();
       store_dense_output<true, true>(
-          o, l, row0_ep, lane >> 2, lane & 3, h_ep, p.rows, p.src.queries, p.out_heads, p.order, p.out,
+          o, l, row0_ep, gid_ep, lane & 3, h_ep, p.rows, p.src.queries, p.out_heads, p.order, p.out,
           [&](int d) { return *reinterpret_cast<const float2*>(p.ops.v_scale + std::size_t(kv_h_ep) * head_dim + d); },
-          p.center_v ? (p.ops.v_mean + std::size_t(kv_h_ep) * head_dim) : nullptr);
+          p.center_v ? (p.ops.v_mean + std::size_t(kv_h_ep) * head_dim) : nullptr, has_sinks, m[0], m[1], sink0, sink1,
+          Fp4Traits<Fp4PvMode::fp4>::shift);
       if (next_tile < p.total_tiles) __syncthreads();
     } else {
       std::uint32_t o16[16][2];
@@ -858,8 +857,10 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
         slot = (Stages == 2) ? (slot ^ 1) : (slot + 1 == Stages ? 0 : slot + 1);
       }
       cp_wait<0>();
-      const int h_ep = meta[1], kv_h_ep = meta[3], row0_ep = meta[2] + (tid >> 5) * 16;
-      const int gid_ep = lane >> 2, t4_ep = lane & 3;
+      const int warp_ep = tid >> 5, gid_ep = lane >> 2, t4_ep = lane & 3;
+      const volatile int* mv = meta;
+      const int h_ep = mv[1], row0_ep = mv[2] + warp_ep * 16, kv_h_ep = mv[3];
+      const float* q_sink_ep = q_sink_all + warp_ep * 16;
       const int next_tile = tela::kernels::fetch_next_tile(p.tile_counter, p.total_tiles, &meta[0], tid);
       if (next_tile >= p.total_tiles) tela::kernels::pdl_launch_dependents();
 #pragma unroll
@@ -873,7 +874,11 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
         if (row >= p.rows) continue;
         const int e = p.order ? p.order[std::size_t(h_ep) * p.rows + row] : row;
         if (e >= p.src.queries) continue;
-        const float inv = l[r] > 0.f ? (1.f / l[r]) : 0.f;
+        const float sig =
+            (has_sinks && l[r] > 0.f)
+                ? sink_sigmoid_log2(m[r] + log2f(l[r]) - Fp4Traits<Fp4PvMode::fp8>::shift, q_sink_ep[gid_ep + 8 * r])
+                : 1.f;
+        const float inv = l[r] > 0.f ? (sig / l[r]) : 0.f;
         __nv_bfloat16* dst = p.out + (std::size_t(e) * p.out_heads + h_ep) * head_dim;
 #pragma unroll
         for (int nt = 0; nt < 16; ++nt) {

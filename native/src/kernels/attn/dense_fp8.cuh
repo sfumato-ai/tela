@@ -142,11 +142,13 @@ struct Smem {
   static constexpr int scales = stages * stage;
   static constexpr int per_stage = tile * 8 + (Pv::has_tile_v ? head_dim * 4 : 0);
   static constexpr int bytes = scales + stages * per_stage;
-  static constexpr int total_bytes = bytes + (std::is_same_v<Pv, PvFp8> ? 16 : 0);
+  static constexpr int sink_off = bytes + (std::is_same_v<Pv, PvFp8> ? 16 : 0);
+  static constexpr int total_bytes = sink_off + 12 * 16 * int(sizeof(float));
 };
 
 template <class Pv, int warps, int stages>
-constexpr int min_ctas = (2 * (Smem<Pv, stages>::total_bytes + 1024) <= 100 * 1024 && 2 * warps <= 8) ? 2 : 1;
+constexpr int min_ctas =
+    (2 * (Smem<Pv, stages>::sink_off + warps * 16 * int(sizeof(float)) + 1024) <= 100 * 1024 && 2 * warps <= 8) ? 2 : 1;
 
 // Speculative half-0 pack uses ex2_pinned so ptxas overlaps MUFU.EX2 with row-max SHFL/FMNMX/VOTE
 // instead of sinking it past the active/rescale branches; recomputed on the cold rescale path.
@@ -289,11 +291,10 @@ __device__ __forceinline__ void process_fp8_tile(std::uint32_t kt, std::uint32_t
 template <int warps, bool no_unroll_q, bool with_sinks = false>
 __device__ __forceinline__ bool load_q_stage(const DenseParams& p, unsigned char* smem, int h, int kv_h, int row0,
                                              int warp, int lane, int gid, std::uint32_t (&qa)[4][4], float (&qs)[2],
-                                             float* eff_sink = nullptr) {
+                                             float* qsink = nullptr) {
   constexpr int block_rows = warps * 16;
   unsigned char* q8 = smem + warp * 16 * head_dim;
   float* qscale = reinterpret_cast<float*>(smem + block_rows * head_dim) + warp * 16;
-  float* qsink = reinterpret_cast<float*>(smem + block_rows * head_dim) + block_rows + warp * 16;
   bool any_query = false;
   if (p.ops.q) {
     float km_rot[4] = {0.f, 0.f, 0.f, 0.f};
@@ -383,14 +384,7 @@ __device__ __forceinline__ bool load_q_stage(const DenseParams& p, unsigned char
     ptx::ldsm4(qa[kc], ptx::to_smem(q8) + ptx::swizzle_xor8(row, 2 * kc + (lane >> 4), head_dim));
   qs[0] = qscale[gid];
   qs[1] = qscale[gid + 8];
-  if constexpr (with_sinks) {
-    if (p.sinks != nullptr && eff_sink != nullptr) {
-      eff_sink[0] = qsink[gid];
-      eff_sink[1] = qsink[gid + 8];
-    }
-  } else {
-    (void)eff_sink;
-  }
+  (void)qsink;
   return __syncthreads_or(any_query);
 }
 

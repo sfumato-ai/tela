@@ -36,7 +36,7 @@ using Params = detail::DenseParams;
 using namespace tela::attn::ptx;
 
 struct PvF16 {
-  static constexpr float pv_tau = -11.0f, limit = 32768.f;
+  static constexpr float shift = 0.0f, pv_tau = -11.0f, limit = 32768.f;
   static constexpr int v_bytes = tile * head_dim * 2;
   static constexpr bool has_tile_v = false, has_f16_buf = false;
 
@@ -67,7 +67,6 @@ struct PvF16 {
 struct PvInt8 {
   static constexpr int v_bytes = tile * head_dim;
   static constexpr float shift = 7.99435344f, pv_tau = -12.5f;
-  static constexpr float k_sink_l_init = 255.f * 0.25f;
   static constexpr float k_l_rescale_limit = 2000000.f;
   static constexpr float k_max_tile_pv = 2100000.f;
   static constexpr float k_oi_rescale_limit = 900000000.f;
@@ -332,33 +331,28 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
   const uint32_t base = to_smem(smem);
 
   static_assert(threads % 128 == 0, "the copy offsets assume a multiple of 128 threads");
-  static_assert(block_rows * head_dim + 2 * block_rows * int(sizeof(float)) <= S::bytes,
-                "q8 + qscale + qsink must fit inside stage smem");
+  static_assert(block_rows * head_dim + block_rows * int(sizeof(float)) <= S::bytes,
+                "q8 + qscale must fit inside stage smem");
 
   tela::kernels::pdl_wait();
 
   if constexpr (std::is_same_v<Pv, PvF16>) {
-    const int warp = tid >> 5, gid = lane >> 2, t4 = lane & 3;
-    const int h = blockIdx.y, row0 = blockIdx.x * block_rows + warp * 16;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1200
+    if constexpr (warps == 12) return;
+#endif
     uint32_t qa[4][4];
-    float qs[2], eff_sink[2] = {0.f, 0.f};
-    if (!load_q_stage<warps, false, true>(p, smem, h, detail::kv_head_of(p, h), row0, warp, lane, gid, qa, qs,
-                                          eff_sink))
+    float qs[2];
+    if (!load_q_stage<warps, false, true>(p, smem, int(blockIdx.y), detail::kv_head_of(p, int(blockIdx.y)),
+                                          int(blockIdx.x) * block_rows + (tid >> 5) * 16, tid >> 5, lane, lane >> 2, qa,
+                                          qs, reinterpret_cast<float*>(smem + S::sink_off) + (tid >> 5) * 16))
       return;
     const bool live0 = qs[0] >= 0.f, live1 = qs[1] >= 0.f;
-    const bool has_sinks = (p.sinks != nullptr);
-    float m[2] = {
-        live0 ? (has_sinks ? eff_sink[0] : -INFINITY) : 1e30f,
-        live1 ? (has_sinks ? eff_sink[1] : -INFINITY) : 1e30f,
-    };
-    float l[2] = {
-        (has_sinks && live0) ? 0.25f : 0.f,
-        (has_sinks && live1) ? 0.25f : 0.f,
-    };
+    float m[2] = {live0 ? -INFINITY : 1e30f, live1 ? -INFINITY : 1e30f};
+    float l[2] = {0.f, 0.f};
     qs[0] = fmaxf(qs[0], 0.f);
     qs[1] = fmaxf(qs[1], 0.f);
 
-    const int kv_h0 = detail::kv_head_of(p, h);
+    const int kv_h0 = detail::kv_head_of(p, int(blockIdx.y));
     const std::size_t t0 = std::size_t(kv_h0) * p.tiles + std::size_t(p.tiles - 1);
     const char* ksrc = reinterpret_cast<const char*>(p.ops.k) + t0 * k_bytes + 16 * tid;
     const char* vsrc = static_cast<const char*>(p.ops.v) + t0 * Pv::v_bytes + 16 * tid;
@@ -413,8 +407,16 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
     }
     cp_wait<0>();
     tela::kernels::pdl_launch_dependents();
-    store_dense_output<true, false>(o, l, row0, gid, t4, h, p.rows, p.src.queries, p.out_heads, p.order, p.out,
-                                    [&](int d) { return Pv::v_scale2(p.ops, detail::kv_head_of(p, h), d); });
+    const int h_ep = int(blockIdx.y), warp_ep = int(threadIdx.x) >> 5, lane_ep = int(threadIdx.x) & 31;
+    const int gid_ep = lane_ep >> 2, row0_ep = int(blockIdx.x) * block_rows + warp_ep * 16;
+    const bool has_sinks = (p.sinks != nullptr);
+    const float* qsink_ep = reinterpret_cast<const float*>(smem + S::sink_off) + warp_ep * 16;
+    const float sink0 = has_sinks ? qsink_ep[gid_ep] : 0.f;
+    const float sink1 = has_sinks ? qsink_ep[gid_ep + 8] : 0.f;
+    store_dense_output<true, false>(o, l, row0_ep, gid_ep, lane_ep & 3, h_ep, p.rows, p.src.queries, p.out_heads,
+                                    p.order, p.out,
+                                    [&](int d) { return Pv::v_scale2(p.ops, detail::kv_head_of(p, h_ep), d); }, nullptr,
+                                    has_sinks, m[0], m[1], sink0, sink1, Pv::shift);
     return;
   }
 
@@ -435,23 +437,17 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
     const int h_init = meta[1], kv_h_init = meta[3], warp_init = tid >> 5, row0_init = meta[2] + warp_init * 16;
 
     uint32_t qa[4][4];
-    float qs[2], eff_sink[2] = {0.f, 0.f};
+    float qs[2];
     if (!load_q_stage<warps, true, true>(p, smem, h_init, kv_h_init, row0_init, warp_init, lane, lane >> 2, qa, qs,
-                                         eff_sink)) {
+                                         reinterpret_cast<float*>(smem + S::sink_off) + warp_init * 16)) {
       const int next_tile = tela::kernels::fetch_next_tile(p.tile_counter, p.total_tiles, &meta[0], tid);
       if (next_tile >= p.total_tiles) tela::kernels::pdl_launch_dependents();
       continue;
     }
     const bool has_sinks = (p.sinks != nullptr);
     const bool live0 = qs[0] >= 0.f, live1 = qs[1] >= 0.f;
-    float m[2] = {
-        live0 ? (has_sinks ? eff_sink[0] : -INFINITY) : 1e30f,
-        live1 ? (has_sinks ? eff_sink[1] : -INFINITY) : 1e30f,
-    };
-    float l[2] = {
-        (has_sinks && live0) ? 64.f : 0.f,
-        (has_sinks && live1) ? 64.f : 0.f,
-    };
+    float m[2] = {live0 ? -INFINITY : 1e30f, live1 ? -INFINITY : 1e30f};
+    float l[2] = {0.f, 0.f};
     qs[0] = fmaxf(qs[0], 0.f);
     qs[1] = fmaxf(qs[1], 0.f);
 
@@ -517,11 +513,17 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<Pv, warps, stages>)) att
     }
     if (acc_n > 0) flush_f16(o16, o);
     cp_wait<0>();
+    const int warp_ep = tid >> 5, gid_ep = lane >> 2;
+    const float* qsink_ep = reinterpret_cast<const float*>(smem + S::sink_off) + warp_ep * 16;
+    const float sink0 = has_sinks ? qsink_ep[gid_ep] : 0.f;
+    const float sink1 = has_sinks ? qsink_ep[gid_ep + 8] : 0.f;
+    const volatile int* mv = meta;
+    const int h_ep = mv[1], row0_ep = mv[2] + warp_ep * 16, kv_h_ep = mv[3];
     const int next_tile = tela::kernels::fetch_next_tile(p.tile_counter, p.total_tiles, &meta[0], tid);
-    const int h_ep = meta[1], kv_h_ep = meta[3], row0_ep = meta[2] + (tid >> 5) * 16;
     if (next_tile >= p.total_tiles) tela::kernels::pdl_launch_dependents();
-    store_dense_output<true, false, true>(o, l, row0_ep, lane >> 2, lane & 3, h_ep, p.rows, p.src.queries, p.out_heads,
-                                          p.order, p.out, [&](int d) { return Pv::v_scale2(p.ops, kv_h_ep, d); });
+    store_dense_output<true, false, true>(o, l, row0_ep, gid_ep, lane & 3, h_ep, p.rows, p.src.queries, p.out_heads,
+                                          p.order, p.out, [&](int d) { return Pv::v_scale2(p.ops, kv_h_ep, d); },
+                                          nullptr, has_sinks, m[0], m[1], sink0, sink1, Pv::shift);
     if (next_tile < p.total_tiles) __syncthreads();
   }
 }
@@ -539,23 +541,21 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<PvInt8, warps, stages>))
   const uint32_t base = to_smem(smem);
 
   static_assert(threads % 128 == 0, "the copy offsets assume a multiple of 128 threads");
-  static_assert(block_rows * head_dim + 2 * block_rows * int(sizeof(float)) <= S::bytes,
-                "q8 + qscale + qsink must fit inside stage smem");
+  static_assert(block_rows * head_dim + block_rows * int(sizeof(float)) <= S::bytes,
+                "q8 + qscale must fit inside stage smem");
 
   tela::kernels::pdl_wait();
 
   uint32_t qa[4][4];
-  float qs[2], eff_sink[2] = {0.f, 0.f};
+  float qs[2];
   if (!load_q_stage<warps, false, true>(p, smem, int(blockIdx.y), detail::kv_head_of(p, int(blockIdx.y)),
                                         int(blockIdx.x) * block_rows + (tid >> 5) * 16, tid >> 5, lane, lane >> 2, qa,
-                                        qs, eff_sink))
+                                        qs, reinterpret_cast<float*>(smem + S::sink_off) + (tid >> 5) * 16))
     return;
   const bool has_sinks = (p.sinks != nullptr);
   const bool live0 = qs[0] >= 0.f, live1 = qs[1] >= 0.f;
-  float m[2] = {live0 ? (has_sinks ? eff_sink[0] : -INFINITY) : 1e30f,
-                live1 ? (has_sinks ? eff_sink[1] : -INFINITY) : 1e30f};
-  float l[2] = {(has_sinks && live0) ? PvInt8::k_sink_l_init : 0.f,
-                (has_sinks && live1) ? PvInt8::k_sink_l_init : 0.f};
+  float m[2] = {live0 ? -INFINITY : 1e30f, live1 ? -INFINITY : 1e30f};
+  float l[2] = {0.f, 0.f};
   qs[0] = fmaxf(qs[0], 0.f);
   qs[1] = fmaxf(qs[1], 0.f);
 
@@ -717,13 +717,20 @@ __global__ void __launch_bounds__(warps * 32, (min_ctas<PvInt8, warps, stages>))
   }
   const int h_ep = int(blockIdx.y);
   const int kv_h_ep = detail::kv_head_of(p, h_ep);
-  const int row0_ep = int(blockIdx.x) * block_rows + (int(threadIdx.x) >> 5) * 16;
+  const int warp_ep = int(threadIdx.x) >> 5;
+  const int row0_ep = int(blockIdx.x) * block_rows + warp_ep * 16;
   const int lane_ep = int(threadIdx.x) & 31;
-  store_dense_output<true, false>(o, l, row0_ep, lane_ep >> 2, lane_ep & 3, h_ep, p.rows, p.src.queries, p.out_heads,
-                                  p.order, p.out, [&](int d) {
-                                    const float2 vs = PvInt8::v_scale2(p.ops, kv_h_ep, d);
-                                    return make_float2(vs.x * cur_gain, vs.y * cur_gain);
-                                  });
+  const int gid_ep = lane_ep >> 2;
+  const float* qsink_ep = reinterpret_cast<const float*>(smem + S::sink_off) + warp_ep * 16;
+  const float sink0 = has_sinks ? qsink_ep[gid_ep] : 0.f;
+  const float sink1 = has_sinks ? qsink_ep[gid_ep + 8] : 0.f;
+  store_dense_output<true, false>(
+      o, l, row0_ep, gid_ep, lane_ep & 3, h_ep, p.rows, p.src.queries, p.out_heads, p.order, p.out,
+      [&](int d) {
+        const float2 vs = PvInt8::v_scale2(p.ops, kv_h_ep, d);
+        return make_float2(vs.x * cur_gain, vs.y * cur_gain);
+      },
+      nullptr, has_sinks, m[0], m[1], sink0, sink1, PvInt8::shift);
 }
 
 template <class Pv, int warps, int stages>
@@ -732,7 +739,7 @@ void launch(Params p, bool allow_tma, cudaStream_t stream) {
     if (allow_tma && tela::kernels::device_has_fp4() && detail::try_launch_dense_fp8_tma_120a(p, stream)) return;
   }
   (void)allow_tma;
-  constexpr int bytes = Smem<Pv, stages>::total_bytes;
+  constexpr int bytes = Smem<Pv, stages>::sink_off + warps * 16 * int(sizeof(float));
   p.q_blocks = div_up(detail::active_dense_rows(p), warps * 16);
   p.total_tiles = p.q_blocks * p.heads;
   p.q_blocks_div = tela::kernels::FastDiv::make(std::uint32_t(p.q_blocks));
@@ -807,16 +814,16 @@ void dispatch(const Params& p, Shape shape, bool allow_tma, cudaStream_t stream)
     case 82: return launch<Pv, 8, 2>(p, allow_tma, stream);
     case 83: return launch<Pv, 8, 3>(p, allow_tma, stream);
     case 122:
-      if constexpr (std::is_same_v<Pv, PvInt8>) {
+      if constexpr (!Pv::has_f16_buf) {
         if (tela::kernels::device_cc() >= 120) return launch<Pv, 8, 2>(p, allow_tma, stream);
+        return launch<Pv, 12, 2>(p, allow_tma, stream);
       }
-      if constexpr (!Pv::has_f16_buf) return launch<Pv, 12, 2>(p, allow_tma, stream);
       return launch<Pv, 4, 2>(p, allow_tma, stream);
     case 123:
-      if constexpr (std::is_same_v<Pv, PvInt8>) {
+      if constexpr (!Pv::has_f16_buf) {
         if (tela::kernels::device_cc() >= 120) return launch<Pv, 8, 3>(p, allow_tma, stream);
+        return launch<Pv, 12, 3>(p, allow_tma, stream);
       }
-      if constexpr (!Pv::has_f16_buf) return launch<Pv, 12, 3>(p, allow_tma, stream);
       return launch<Pv, 4, 2>(p, allow_tma, stream);
   }
   throw std::runtime_error("dense attention: no kernel for " + std::to_string(shape.warps) + " warps x " +

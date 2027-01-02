@@ -495,6 +495,52 @@ bool expect_supported(const gpu::Facts& facts) {
   return gpu::supported(attn::Path::mma_fp4, facts);
 }
 
+void test_dense_sink_zero_q_no_wholesale_prune(const gpu::Facts& facts) {
+  constexpr int heads = 2;
+  constexpr int queries = 128;
+  constexpr int rows = 4096;
+  const std::size_t q_elems = std::size_t(heads) * queries * attn::head_dim;
+  const std::size_t kv_elems = std::size_t(heads) * rows * attn::head_dim;
+  const std::vector<__nv_bfloat16> zeros_q(q_elems, __float2bfloat16_rn(0.0f));
+  const std::vector<__nv_bfloat16> zeros_k(kv_elems, __float2bfloat16_rn(0.0f));
+  const std::vector<__nv_bfloat16> ones_v(kv_elems, __float2bfloat16_rn(1.0f));
+  const std::vector<float> hsinks(heads, std::log(float(rows)));
+  const DeviceBuf<__nv_bfloat16> dq(zeros_q), dk(zeros_k), dv(ones_v);
+  const DeviceBuf<float> dsinks(hsinks);
+  DeviceBuf<__nv_bfloat16> dout(q_elems);
+  const std::size_t ws_bytes = attn::dense_bytes(attn::Path::mma_fp4, rows, heads);
+  DeviceBuf<char> dws(ws_bytes);
+  const attn::Source src{.q = dq.ptr,
+                         .k = dk.ptr,
+                         .v = dv.ptr,
+                         .row_stride = 1LL * heads * attn::head_dim,
+                         .head_stride = attn::head_dim,
+                         .input = attn::Input::normed,
+                         .queries = queries,
+                         .kv_row_stride = 1LL * heads * attn::head_dim};
+  const attn::Device dev = gpu::device(facts);
+  for (attn::Fp4PvMode mode : {attn::Fp4PvMode::fp4, attn::Fp4PvMode::fp8}) {
+    const attn::DenseOperands ops = attn::carve_dense(attn::Path::mma_fp4, dws.ptr, rows, heads);
+    attn::prepare_dense_fp4_120a(src, nullptr, rows, heads, ops, mode, nullptr, false);
+    const attn::Shape shape = attn::pick_fp4_shape_120a(dev, mode);
+    CUDA_CHECK(cudaMemset(dout.ptr, 0, q_elems * sizeof(__nv_bfloat16)));
+    attn::run_dense_fp4_120a(src, nullptr, rows, heads, ops, shape, mode, dout.ptr, nullptr, 0, rows, false, heads,
+                             dsinks.ptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto out = dout.download();
+    double sum = 0.0, max_err = 0.0;
+    for (const auto& v : out) {
+      const double g = check::scalar_f64(v);
+      sum += g;
+      max_err = std::max(max_err, std::fabs(g - 0.5));
+    }
+    const double mean = sum / double(out.size());
+    std::printf("dense zero-Q sink (mode=%s shape=%dx%d rows=%d sink=ln(%d)): mean=%.6f max_err=%.6f\n",
+                mode == attn::Fp4PvMode::fp4 ? "fp4" : "fp8", shape.warps, shape.stages, rows, rows, mean, max_err);
+    require(max_err < 0.05, "dense fp4 zero-Q sink output wrong (wholesale pv_tau pruning?)");
+  }
+}
+
 void test_unsupported_reject(const gpu::Facts& facts) {
   constexpr int heads = 4;
   constexpr int rows = 128;
@@ -552,6 +598,7 @@ int main() {
     test_dense_accuracy(facts, 8, 1024);
     test_dense_accuracy(facts, 8, 1053);
     test_dense_gqa_sinks_accuracy(facts, 64, 8, 1053);
+    test_dense_sink_zero_q_no_wholesale_prune(facts);
     test_spark_accuracy(8, 2077, 1920);
     test_spark_gqa_sinks_accuracy(64, 8, 2077, 1920);
   });

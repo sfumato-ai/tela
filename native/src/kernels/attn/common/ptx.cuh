@@ -241,11 +241,20 @@ __device__ __forceinline__ void rescale_o16(bool up0, bool up1, float top0, floa
   }
 }
 
+__device__ __forceinline__ float sink_sigmoid_log2(float lse_log2, float eff_sink_log2) {
+  const float diff = lse_log2 - eff_sink_log2;
+  if (diff >= 0.f) return 1.0f / (1.0f + exp2f(-diff));
+  const float e = exp2f(diff);
+  return e / (1.0f + e);
+}
+
 template <bool ClampDen, bool AddMean, bool CsStore = false, class ScaleFn>
 __device__ __forceinline__ void store_dense_output(const float (&o)[16][4], float (&l)[2], int row0, int gid, int t4,
                                                    int h, int rows, int queries, int out_heads, const std::int32_t* order,
                                                    __nv_bfloat16* out, ScaleFn v_scale2,
-                                                   const float* v_mean_head = nullptr) {
+                                                   const float* v_mean_head = nullptr, bool has_sinks = false,
+                                                   float m0 = 0.f, float m1 = 0.f, float sink0 = 0.f, float sink1 = 0.f,
+                                                   float sink_shift = 0.f) {
 #pragma unroll
   for (int r = 0; r < 2; ++r) {
     l[r] += __shfl_xor_sync(0xffffffffu, l[r], 1);
@@ -255,7 +264,12 @@ __device__ __forceinline__ void store_dense_output(const float (&o)[16][4], floa
   for (int rr = 0; rr < 2; ++rr) {
     const int r = row0 + gid + 8 * rr, e = r < rows ? (order ? order[std::size_t(h) * rows + r] : r) : -1;
     if (e < 0 || e >= queries) continue;
-    const float inv = ClampDen ? (1.f / fmaxf(l[rr], 1e-30f)) : (1.f / l[rr]);
+    float inv = ClampDen ? (1.f / fmaxf(l[rr], 1e-30f)) : (1.f / l[rr]);
+    if (has_sinks) {
+      const float mr = (rr == 0) ? m0 : m1;
+      const float sr = (rr == 0) ? sink0 : sink1;
+      inv *= (l[rr] > 0.f) ? sink_sigmoid_log2(mr + log2f(l[rr]) - sink_shift, sr) : 0.f;
+    }
     __nv_bfloat16* dst = out + std::size_t(e) * (out_heads * 128) + h * 128 + 2 * t4;
 #pragma unroll
     for (int nt = 0; nt < 16; ++nt) {
