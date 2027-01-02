@@ -2,4 +2,4 @@
 // sccache entries across internal TUs that only need engine.h types.
 #pragma once
 
-#define TELA_VERSION "0.6.4"
+#define TELA_VERSION "0.6.5"

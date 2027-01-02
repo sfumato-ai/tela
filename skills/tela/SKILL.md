@@ -1,6 +1,6 @@
 ---
 name: tela
-version: 0.6.4
+version: 0.6.5
 description: Run bare-metal multi-model video, audio, high-resolution image generation, multi-ref image editing, and 2D/3D upscaling with sfumato-ai/tela. Supports MAGI-2 482B, MiniMax-H3, Ideogram 4.6, RelayVSR, and SeedVR2.
 ---
 
