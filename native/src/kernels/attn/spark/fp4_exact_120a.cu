@@ -746,48 +746,12 @@ __device__ __forceinline__ void tile_softmax_pv_fp4_mode(const float (&p)[8][4],
   std::uint32_t vb[2][4];
   ptx::ldsm4(vb[0], sv_base + v_off0);
 
-  const float ref0 = (IsGuarded && !has[0]) ? -3.0e38f : (T::shift - m_r[0]);
-  const float ref1 = (IsGuarded && !has[1]) ? -3.0e38f : (T::shift - m_r[1]);
-  const std::uint16_t sf0_p = fp4::encode_ue4m3x2_nonneg(
-      ptx::ex2(fmaf(b0_lo, q_eff[0], ref0)) * (1.f / fp4::k_e2m1_max),
-      ptx::ex2(fmaf(b0_hi, q_eff[0], ref0)) * (1.f / fp4::k_e2m1_max));
-  const std::uint16_t sf1_p = fp4::encode_ue4m3x2_nonneg(
-      ptx::ex2(fmaf(b1_lo, q_eff[1], ref1)) * (1.f / fp4::k_e2m1_max),
-      ptx::ex2(fmaf(b1_hi, q_eff[1], ref1)) * (1.f / fp4::k_e2m1_max));
-  const std::uint8_t sf0_lo = static_cast<std::uint8_t>(sf0_p & 0xFFu);
-  const std::uint8_t sf0_hi = static_cast<std::uint8_t>(sf0_p >> 8);
-  const std::uint8_t sf1_lo = static_cast<std::uint8_t>(sf1_p & 0xFFu);
-  const std::uint8_t sf1_hi = static_cast<std::uint8_t>(sf1_p >> 8);
-
-  const float2 dec0 = fp4::decode_ue4m3x2(sf0_p);
-  const float2 dec1 = fp4::decode_ue4m3x2(sf1_p);
-  const float inv0_lo = sf0_lo ? fp4::rcp_approx(dec0.x) : 0.f;
-  const float inv0_hi = sf0_hi ? fp4::rcp_approx(dec0.y) : 0.f;
-  const float inv1_lo = sf1_lo ? fp4::rcp_approx(dec1.x) : 0.f;
-  const float inv1_hi = sf1_hi ? fp4::rcp_approx(dec1.y) : 0.f;
-
-  auto exp_pack8 = [&](int n0, int e_off, float qe, float ref, float inv, float& sum_acc) -> std::uint32_t {
-    const float e0 = ptx::ex2(fmaf(p[n0 + 0][e_off + 0], qe, ref));
-    const float e1 = ptx::ex2(fmaf(p[n0 + 0][e_off + 1], qe, ref));
-    const float e2 = ptx::ex2(fmaf(p[n0 + 1][e_off + 0], qe, ref));
-    const float e3 = ptx::ex2(fmaf(p[n0 + 1][e_off + 1], qe, ref));
-    const float e4 = ptx::ex2(fmaf(p[n0 + 2][e_off + 0], qe, ref));
-    const float e5 = ptx::ex2(fmaf(p[n0 + 2][e_off + 1], qe, ref));
-    const float e6 = ptx::ex2(fmaf(p[n0 + 3][e_off + 0], qe, ref));
-    const float e7 = ptx::ex2(fmaf(p[n0 + 3][e_off + 1], qe, ref));
-    sum_acc += (e0 + e1) + (e2 + e3) + (e4 + e5) + (e6 + e7);
-    return fp4::pack_e2m1x8(e0 * inv, e1 * inv, e2 * inv, e3 * inv, e4 * inv, e5 * inv, e6 * inv, e7 * inv);
-  };
-
-  float sum0 = 0.f, sum1 = 0.f;
+  const float off0 = (IsGuarded && !has[0]) ? -3.0e38f : (T::shift - m_r[0]);
+  const float off1 = (IsGuarded && !has[1]) ? -3.0e38f : (T::shift - m_r[1]);
   std::uint32_t pa[4];
-  pa[0] = exp_pack8(0, 0, q_eff[0], ref0, inv0_lo, sum0);
-  pa[1] = exp_pack8(0, 2, q_eff[1], ref1, inv1_lo, sum1);
-  pa[2] = exp_pack8(4, 0, q_eff[0], ref0, inv0_hi, sum0);
-  pa[3] = exp_pack8(4, 2, q_eff[1], ref1, inv1_hi, sum1);
-  l_r[0] += sum0;
-  l_r[1] += sum1;
-  fp4::accumulate_pv_fp4(pa, vb, sv_base, v_off0, vsf4, sf0_lo, sf0_hi, sf1_lo, sf1_hi, lane, o_acc);
+  std::uint32_t sfa_p = 0u;
+  fp4::encode_sol_exp_tile_and_rowsum(p, q_eff, b0_lo, b0_hi, b1_lo, b1_hi, off0, off1, lane, pa, sfa_p, l_r);
+  fp4::accumulate_pv_fp4(pa, vb, sv_base, v_off0, vsf4, sfa_p, lane, o_acc);
 }
 
 template <bool IsGuarded>
@@ -893,13 +857,14 @@ __device__ __forceinline__ void store_epilogue(const ExactFp4Params& pm, int h, 
   const int qd = lane & 3;
   constexpr float v_rescale = (PvMode == Fp4PvMode::fp8) ? (127.0f / k_fp8_v_max) : 1.0f;
   float sig0 = 1.0f, sig1 = 1.0f;
+  constexpr float lse_shift = (PvMode == Fp4PvMode::fp4) ? (T::shift + fp4::k_sol_exp_log2_ratio) : T::shift;
   if (pm.q_sink != nullptr) {
     if (q_row0 < pm.active_rows) {
-      const float lse0 = m_r[0] + log2f(fmaxf(l_r[0], 1e-30f)) - T::shift;
+      const float lse0 = m_r[0] + log2f(fmaxf(l_r[0], 1e-30f)) - lse_shift;
       sig0 = sink_sigmoid_log2(lse0, pm.q_sink[std::size_t(h) * pm.rows + q_row0]);
     }
     if (q_row0 + 8 < pm.active_rows) {
-      const float lse1 = m_r[1] + log2f(fmaxf(l_r[1], 1e-30f)) - T::shift;
+      const float lse1 = m_r[1] + log2f(fmaxf(l_r[1], 1e-30f)) - lse_shift;
       sig1 = sink_sigmoid_log2(lse1, pm.q_sink[std::size_t(h) * pm.rows + q_row0 + 8]);
     }
   }

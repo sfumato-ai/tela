@@ -444,40 +444,12 @@ __device__ __forceinline__ void softmax_and_pv_fp4(const float (&t)[8][4], const
   std::uint32_t vb[2][4];
   ldsm4(vb[0], v + v_off0);
 
-  const float ref0 = Fp4Traits<Fp4PvMode::fp4>::shift - m[0];
-  const float ref1 = Fp4Traits<Fp4PvMode::fp4>::shift - m[1];
-  const std::uint8_t sf0_lo = encode_ue4m3(ex2(fmaf(b0_lo, q_eff[0], ref0)) * (1.f / k_e2m1_max));
-  const std::uint8_t sf0_hi = encode_ue4m3(ex2(fmaf(b0_hi, q_eff[0], ref0)) * (1.f / k_e2m1_max));
-  const std::uint8_t sf1_lo = encode_ue4m3(ex2(fmaf(b1_lo, q_eff[1], ref1)) * (1.f / k_e2m1_max));
-  const std::uint8_t sf1_hi = encode_ue4m3(ex2(fmaf(b1_hi, q_eff[1], ref1)) * (1.f / k_e2m1_max));
-
-  const float inv0_lo = sf0_lo ? rcp_approx(decode_ue4m3(sf0_lo)) : 0.f;
-  const float inv0_hi = sf0_hi ? rcp_approx(decode_ue4m3(sf0_hi)) : 0.f;
-  const float inv1_lo = sf1_lo ? rcp_approx(decode_ue4m3(sf1_lo)) : 0.f;
-  const float inv1_hi = sf1_hi ? rcp_approx(decode_ue4m3(sf1_hi)) : 0.f;
-
-  auto exp_pack8 = [&](int n0, int e_off, float qe, float ref, float inv, float& sum_acc) -> std::uint32_t {
-    const float p0 = ex2(fmaf(t[n0 + 0][e_off + 0], qe, ref));
-    const float p1 = ex2(fmaf(t[n0 + 0][e_off + 1], qe, ref));
-    const float p2 = ex2(fmaf(t[n0 + 1][e_off + 0], qe, ref));
-    const float p3 = ex2(fmaf(t[n0 + 1][e_off + 1], qe, ref));
-    const float p4 = ex2(fmaf(t[n0 + 2][e_off + 0], qe, ref));
-    const float p5 = ex2(fmaf(t[n0 + 2][e_off + 1], qe, ref));
-    const float p6 = ex2(fmaf(t[n0 + 3][e_off + 0], qe, ref));
-    const float p7 = ex2(fmaf(t[n0 + 3][e_off + 1], qe, ref));
-    sum_acc += (p0 + p1) + (p2 + p3) + (p4 + p5) + (p6 + p7);
-    return pack_e2m1x8(p0 * inv, p1 * inv, p2 * inv, p3 * inv, p4 * inv, p5 * inv, p6 * inv, p7 * inv);
-  };
-
-  float sum0 = 0.f, sum1 = 0.f;
+  const float off0 = Fp4Traits<Fp4PvMode::fp4>::shift - m[0];
+  const float off1 = Fp4Traits<Fp4PvMode::fp4>::shift - m[1];
   std::uint32_t a[4];
-  a[0] = exp_pack8(0, 0, q_eff[0], ref0, inv0_lo, sum0);
-  a[1] = exp_pack8(0, 2, q_eff[1], ref1, inv1_lo, sum1);
-  a[2] = exp_pack8(4, 0, q_eff[0], ref0, inv0_hi, sum0);
-  a[3] = exp_pack8(4, 2, q_eff[1], ref1, inv1_hi, sum1);
-  l[0] += sum0;
-  l[1] += sum1;
-  accumulate_pv_fp4(a, vb, v, v_off0, vsf4, sf0_lo, sf0_hi, sf1_lo, sf1_hi, lane, o);
+  std::uint32_t sfa_p = 0u;
+  encode_sol_exp_tile_and_rowsum(t, q_eff, b0_lo, b0_hi, b1_lo, b1_hi, off0, off1, lane, a, sfa_p, l);
+  accumulate_pv_fp4(a, vb, v, v_off0, vsf4, sfa_p, lane, o);
 }
 
 __device__ __forceinline__ void softmax_and_pv_fp8_o16(const float (&t)[8][4], const float (&q_eff)[2],
@@ -745,7 +717,7 @@ __global__ void __launch_bounds__(Warps * 32, (fp4_min_ctas<PvMode, Warps, Stage
 
     const bool has_sinks = (p.sinks != nullptr);
     const bool live0 = (live_q & 1u) != 0u, live1 = (live_q & 2u) != 0u;
-    constexpr float k_sink_l_init = (PvMode == Fp4PvMode::fp4) ? 256.f : 32.f;
+    constexpr float k_sink_l_init = (PvMode == Fp4PvMode::fp4) ? k_sol_exp_sink_l_quarter : 32.f;
     float m[2] = {live0 ? (has_sinks ? eff_sink[0] : -INFINITY) : 1e30f,
                   live1 ? (has_sinks ? eff_sink[1] : -INFINITY) : 1e30f};
     float l[2] = {(has_sinks && live0) ? k_sink_l_init : 0.f,
