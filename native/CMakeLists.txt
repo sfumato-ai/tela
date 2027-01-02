@@ -101,7 +101,7 @@ if(TELA_ENABLE_CUDA)
       list(APPEND _tela_archs ${_arch})
       continue()
     endif()
-    foreach(_cc 120 121)
+    foreach(_cc 110 120 121)
       try_compile(_compiled SOURCE_FROM_CONTENT sm_${_cc}.cu
                   "#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == ${_cc}0\n#error tela: sm_${_cc} is built\n#endif\nint main() { return 0; }\n"
                   NO_CACHE LOG_DESCRIPTION "Does ${_arch} build sm_${_cc}?"
