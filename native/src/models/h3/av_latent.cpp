@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <format>
 #include <limits>
 #include <numbers>
@@ -219,8 +220,11 @@ Info probe(const Safetensors& st, std::string_view tag) {
   }
   if (st.has("step_index")) {
     const TensorView& sv = st.at("step_index");
-    if (sv.dtype != Dtype::i64 || !sv.shape.empty()) fail(tag, "'step_index' must be scalar I64");
-    info.step_index = int(read_as<std::int64_t>(st, "step_index").front());
+    if (sv.dtype != Dtype::i64 || !sv.shape.empty() || sv.bytes != sizeof(std::int64_t) || sv.data == nullptr)
+      fail(tag, "'step_index' must be scalar I64");
+    std::int64_t step_i64 = -1;
+    std::memcpy(&step_i64, sv.data, sizeof(step_i64));
+    info.step_index = int(step_i64);
     info.has_step_state = true;
   }
   if (st.has("sigma")) {
