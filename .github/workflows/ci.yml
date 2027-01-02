@@ -120,12 +120,12 @@ jobs:
             -DTELA_WARNINGS_AS_ERRORS=ON \
             -DTELA_TESTS=ON
 
-      - name: Configure CMake (arch-partition probe: 75, mixed, 120a, all)
+      - name: "Configure CMake (arch-partition probe: 75, mixed, 120a, all)"
         shell: bash
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import json, shutil, subprocess, sys
+          import json, shutil, subprocess
           from pathlib import Path
 
           def probe(tag: str, archs: str):
