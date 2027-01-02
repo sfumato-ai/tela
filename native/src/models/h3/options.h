@@ -107,6 +107,7 @@ struct Options : engine::Options {
   std::filesystem::path canvas;
   std::filesystem::path dub;
   engine::MaskSpec mask;
+  engine::MaskSpec temporal_align_mask;
   bool has_explicit_audio_mode = false;
   bool has_explicit_knots = false;
   bool has_explicit_video_vae = false;

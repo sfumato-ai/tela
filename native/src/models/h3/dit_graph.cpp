@@ -134,8 +134,36 @@ int current_graph_device(const Model& model) {
 WarmShapeKey make_warm_shape_key(const Model& model, int rows, bool liteca_accum) {
   const Buffers& b = model.buffers;
   const gpu::Precision& p = model.profile.precision;
-  return {current_graph_device(model), rows, b.qkv_chunk, b.head_groups, b.swiglu_chunk,
-          b.swiglu_quant, liteca_accum, p.weights, p.linear, p.dense, p.sparse};
+  return {
+      .device = current_graph_device(model),
+      .rows = rows,
+      .qkv_chunk = b.qkv_chunk,
+      .head_groups = b.head_groups,
+      .swiglu_chunk = b.swiglu_chunk,
+      .swiglu_quant = b.swiglu_quant,
+      .liteca_accum = liteca_accum,
+      .attn_redistribute = b.ta_plan.active(),
+      .weights = p.weights,
+      .linear = p.linear,
+      .dense = p.dense,
+      .sparse = p.sparse,
+  };
+}
+
+RedistributeGraphKey make_redistribute_graph_key(const attn::RedistributePlan& p) noexcept {
+  if (!p.active()) return {};
+  RedistributeGraphKey out{};
+  out.query_bin = reinterpret_cast<std::uintptr_t>(p.query_bin);
+  out.key_bin = reinterpret_cast<std::uintptr_t>(p.key_bin);
+  out.penalty_log2 = reinterpret_cast<std::uintptr_t>(p.penalty_log2);
+  out.mass_log2 = reinterpret_cast<std::uintptr_t>(p.mass_log2);
+  out.query_bins = p.query_bins;
+  out.key_bins = p.key_bins;
+  const int n_spans = std::min(p.key_span_count, attn::k_max_redistribute_spans);
+  for (int i = 0; i < n_spans; ++i) out.key_spans[std::size_t(i)] = p.key_spans[i];
+  out.key_span_count = n_spans;
+  out.default_mass_log2_bits = std::bit_cast<std::uint32_t>(p.default_mass_log2);
+  return out;
 }
 
 GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool has_lagged, cudaStream_t stream,
@@ -184,6 +212,7 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .liteca_w_ptr = (liteca && liteca->cache) ? liteca->cache->w_ptr() : 0,
       .liteca_accum_ptr = (liteca && liteca->cache) ? liteca->cache->accum_ptr() : 0,
       .liteca_active_hash = (liteca && liteca->cache) ? liteca->cache->graph_hash() : 0,
+      .redistribute = make_redistribute_graph_key(b.ta_plan),
       .weights_hash = hash_weights(model),
   };
 }

@@ -90,4 +90,22 @@ std::size_t workspace_bytes(Path path, int rows, int heads, int kv_rows = 0, int
 
 void attend(const Args& args, const Plan& plan, cudaStream_t stream);
 
+struct QkPrepArgs {
+  __nv_bfloat16* q = nullptr;
+  __nv_bfloat16* k = nullptr;
+  const __nv_bfloat16* q_norm = nullptr;
+  const __nv_bfloat16* k_norm = nullptr;
+  const __nv_bfloat16* rope = nullptr;
+  long long q_row_stride = 0;
+  long long k_row_stride = 0;
+  long long head_stride = 0;
+  float eps = 0.f;
+  int q_rows = 0;
+  int k_rows = 0;
+  int heads = 0;
+  int head_dim = 128;
+};
+
+void norm_rope_qk(const QkPrepArgs& args, cudaStream_t stream);
+
 }

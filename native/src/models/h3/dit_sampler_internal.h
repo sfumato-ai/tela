@@ -59,7 +59,7 @@ struct DitScratchBytes {
 
 DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int ref_rows,
                                     const plan::Settings& attention, int max_sparse_rows,
-                                    const H3Mode& mode = {});
+                                    const H3Mode& mode = {}, bool all_redistribute = false);
 
 bool prefer_liteca_host_history(const vram::Pick& vram_pick, const H3Mode* vram_mode,
                                 const vram::Pick& host_pick, const H3Mode* host_mode,
@@ -126,5 +126,9 @@ void mask_input_at(const Request& request, const Latents& latents, const EvalPoi
 
 void init_text_tables(Model& model, int n_text, cudaStream_t stream);
 void init_render_tables(Model& model, const Request& request, const plan::Settings& attention, cudaStream_t stream);
+attn::RedistributePlan bind_temporal_align(const Buffers& b, const TemporalAlign& ta,
+                                           const TemporalAlignLayout& lay,
+                                           std::int32_t* q_dst, std::int32_t* k_dst, float* m_dst,
+                                           cudaStream_t stream);
 
 }

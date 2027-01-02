@@ -156,6 +156,29 @@ void rebind_layout(Model& model, const plan::Settings& attention, const layout::
   plan::begin(attention, lay.plan, k_plan_dims, res, state, stream);
 }
 
+attn::RedistributePlan bind_temporal_align(const Buffers& b, const TemporalAlign& ta,
+                                           const TemporalAlignLayout& lay,
+                                           std::int32_t* q_dst, std::int32_t* k_dst, float* m_dst,
+                                           cudaStream_t stream) {
+  if (!ta.spec.is_redistribute() || !lay.active() || q_dst == nullptr || k_dst == nullptr) return {};
+  upload(q_dst, lay.query_bin, stream);
+  upload(k_dst, lay.key_bin, stream);
+  const bool use_mass = (m_dst != nullptr && !lay.mass_log2.empty());
+  if (use_mass) upload(m_dst, lay.mass_log2, stream);
+  attn::RedistributePlan plan{};
+  plan.query_bin = q_dst;
+  plan.key_bin = k_dst;
+  plan.penalty_log2 = ta.penalty_log2.empty() ? nullptr : b.ta_penalty_log2;
+  plan.mass_log2 = use_mass ? m_dst : nullptr;
+  plan.query_bins = ta.query_bins;
+  plan.key_bins = ta.key_bins;
+  const int n_spans = std::min(lay.key_span_count, attn::k_max_redistribute_spans);
+  for (int i = 0; i < n_spans; ++i) plan.key_spans[i] = lay.key_spans[std::size_t(i)];
+  plan.key_span_count = n_spans;
+  plan.default_mass_log2 = ta.default_mass_log2;
+  return plan;
+}
+
 }
 
 namespace {
@@ -346,6 +369,10 @@ struct CfgState {
   norm::Range* ranges = nullptr;
   std::int32_t* row_mod = nullptr;
   void* plan_state = nullptr;
+  std::int32_t* ta_query_bin = nullptr;
+  std::int32_t* ta_key_bin = nullptr;
+  float* ta_mass_log2 = nullptr;
+  attn::RedistributePlan ta_plan{};
   int range_count = 0;
   int row_mod_stride = 0;
   Request req;
@@ -379,6 +406,7 @@ struct CfgSwapGuard {
     std::swap(b.row_mod, cfg.row_mod);
     std::swap(b.row_mod_stride, cfg.row_mod_stride);
     std::swap(b.plan_state, cfg.plan_state);
+    std::swap(b.ta_plan, cfg.ta_plan);
     std::swap(model.plan, cfg.plan);
   }
   CfgSwapGuard(Model& m, CfgState& c) noexcept : model(m), cfg(c) {
@@ -392,13 +420,16 @@ struct CfgSwapGuard {
 };
 
 void carve_cfg_arena(Bump& b, CfgState& cfg, std::size_t floats, int text_u, int u_rows, int steps,
-                     std::size_t plan_state_bytes) {
+                     std::size_t plan_state_bytes, bool has_ta, bool has_ta_mass) {
   cfg.denoised = b.alloc<float>(floats, 256);
   cfg.text = b.alloc<__nv_bfloat16>(std::size_t(text_u) * hidden, 256);
   cfg.rope = b.alloc<__nv_bfloat16>(std::size_t(u_rows) * 3 * rope_freqs * 4, 256);
   cfg.ranges = b.alloc<norm::Range>(std::size_t(steps) * cfg.range_count, 256);
   cfg.row_mod = cfg.row_mod_stride > 0 ? b.alloc<std::int32_t>(std::size_t(steps) * cfg.row_mod_stride, 256) : nullptr;
   cfg.plan_state = b.alloc<std::byte>(plan_state_bytes, 256);
+  cfg.ta_query_bin = has_ta ? b.alloc<std::int32_t>(std::size_t(u_rows), 256) : nullptr;
+  cfg.ta_key_bin = has_ta ? b.alloc<std::int32_t>(std::size_t(u_rows), 256) : nullptr;
+  cfg.ta_mass_log2 = (has_ta && has_ta_mass) ? b.alloc<float>(std::size_t(u_rows), 256) : nullptr;
 }
 
 std::size_t measure_cfg_arena(const Request& u_req, const plan::Settings& attention,
@@ -419,7 +450,8 @@ std::size_t measure_cfg_arena(const Request& u_req, const plan::Settings& attent
   probe.range_count = range_count_out;
   probe.row_mod_stride = row_mod_stride_out;
   Bump cm = Bump::measure();
-  carve_cfg_arena(cm, probe, floats, text_u, u_rows, int(evals.size()), state_bytes_out);
+  carve_cfg_arena(cm, probe, floats, text_u, u_rows, int(evals.size()), state_bytes_out,
+                  u_req.temporal_align.is_redistribute(), u_req.temporal_align.has_mass_map());
   return cm.bytes();
 }
 
@@ -458,7 +490,7 @@ void prepare_cfg_state(Model& model, const Request& request, const plan::Setting
                                      u_plan_state_bytes));
   Bump ca = Bump::over(cfg.arena.at(0), cfg.arena.capacity());
   carve_cfg_arena(ca, cfg, floats, text_u, std::max(cfg.req.layout.rows, cfg.req.layout_no_kf.rows), eval_count,
-                  u_plan_state_bytes);
+                  u_plan_state_bytes, request.temporal_align.is_redistribute(), request.temporal_align.has_mass_map());
 
   upload(model.buffers.positions, u_layout.positions, stream);
   embed::build_rope(model.buffers.positions, u_layout.rows, model.weights.inv_freq, cfg.rope, stream);
@@ -477,6 +509,14 @@ void prepare_cfg_state(Model& model, const Request& request, const plan::Setting
   cfg.plan = plan::open(attention);
   cfg.plan_open = true;
   plan::begin(attention, u_layout.plan, k_plan_dims, cfg.plan, cfg.plan_state, stream);
+  if (request.temporal_align.is_redistribute()) {
+    const bool no_kf = cfg.req.use_no_kf_layout(request.sigmas.front());
+    const TemporalAlignLayout& u_ta = no_kf ? request.temporal_align.uncond_no_kf : request.temporal_align.uncond;
+    cfg.ta_plan = detail::bind_temporal_align(model.buffers, request.temporal_align, u_ta, cfg.ta_query_bin,
+                                              cfg.ta_key_bin, cfg.ta_mass_log2, stream);
+  } else {
+    cfg.ta_plan = {};
+  }
 }
 
 void upload_request_inputs(Model& model, const Request& request, cudaStream_t stream) {
@@ -500,6 +540,15 @@ void upload_request_inputs(Model& model, const Request& request, cudaStream_t st
   upload(b.cond_video, request.cond_video, stream);
   upload(b.cond_audio, request.cond_audio, stream);
   if (b.control_latent != nullptr) upload(b.control_latent, request.control_latent, stream);
+  if (request.temporal_align.is_redistribute()) {
+    const TemporalAlign& ta = request.temporal_align;
+    if (!ta.penalty_log2.empty() && b.ta_penalty_log2 != nullptr) upload(b.ta_penalty_log2, ta.penalty_log2, stream);
+    const bool no_kf = !request.sigmas.empty() && request.use_no_kf_layout(request.sigmas.front());
+    const TemporalAlignLayout& lay = no_kf ? ta.no_kf : ta.cond;
+    b.ta_plan = detail::bind_temporal_align(b, ta, lay, b.ta_query_bin, b.ta_key_bin, b.ta_mass_log2, stream);
+  } else {
+    b.ta_plan = {};
+  }
 }
 
 struct StepCacheRunner {
@@ -653,6 +702,9 @@ struct DitShape {
   int steps = 1, timesteps = 4, range_count = 0, step_ranges_cap = 0, hist = 1, video_head_rows = 0, audio_head_rows = 0;
   std::size_t floats = 0, video_floats = 0, audio_floats = 0, cond_video = 0, cond_audio = 0;
   bool has_mask = false, has_step_noise = false, has_dyn_layout = false, use_row_mod = false, has_cfg = false;
+  int ta_rows = 0;
+  std::size_t ta_penalty_floats = 0;
+  bool ta_has_mass = false;
   coarse::Footprint spectral;
 };
 
@@ -804,14 +856,27 @@ DitShape make_dit_shape(const Request& request, std::span<const EvalPoint> evals
   s.max_sparse_rows = max_over_layouts(request, s.has_cfg, [](const layout::Layout& l) {
     return plan::spark::sparse_rows(l.plan);
   });
+  if (request.temporal_align.is_redistribute()) {
+    s.ta_rows = s.rows;
+    s.ta_penalty_floats = request.temporal_align.penalty_log2.size();
+    s.ta_has_mass = request.temporal_align.has_mass_map();
+  }
   return s;
 }
 
 void layout_dit_slots(const Model& model, const DitShape& s, const Request* request, const plan::Settings& attention,
                       const H3Mode& mode, Buffers& b, plan::StepCacheState& step_cache, Slots& slots) {
   const plan::Settings mode_attn = apply_skip_reuse(attention, mode.skip_reuse);
-  const detail::DitScratchBytes sc =
-      detail::measure_dit_scratch(model, s.rows, s.text, s.ref_rows, mode_attn, s.max_sparse_rows, mode);
+  bool all_redistribute = false;
+  if (request != nullptr && request->temporal_align.is_redistribute() &&
+      !request->temporal_align.partial_window_coverage && request->extra_layouts.empty()) {
+    const TemporalAlign& ta = request->temporal_align;
+    all_redistribute = (request->layout_no_kf.rows == 0 || ta.no_kf.active()) &&
+                       (!s.has_cfg ||
+                        (ta.uncond.active() && (request->layout_uncond_no_kf.rows == 0 || ta.uncond_no_kf.active())));
+  }
+  const detail::DitScratchBytes sc = detail::measure_dit_scratch(model, s.rows, s.text, s.ref_rows, mode_attn,
+                                                                 s.max_sparse_rows, mode, all_redistribute);
 
   const int inner = heads * head_dim;
   const bool has_control = request != nullptr && !request->control_latent.empty();
@@ -880,6 +945,12 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.zeros, hidden, setup, head);
   slots.add(b.ones, hidden, setup, head);
   slots.add(b.dial_shift, hidden, setup, head);
+  if (s.ta_rows > 0) {
+    slots.add(b.ta_query_bin, std::size_t(s.ta_rows), setup, head);
+    slots.add(b.ta_key_bin, std::size_t(s.ta_rows), setup, head);
+    slots.add(b.ta_penalty_log2, s.ta_penalty_floats, setup, head);
+    slots.add(b.ta_mass_log2, s.ta_has_mass ? std::size_t(s.ta_rows) : 0, setup, head);
+  }
   if (b.qkv_chunk > 0) {
     const int stat_blocks = block_count + (has_control ? max_control_blocks : 0);
     slots.add(b.qkv_stats, std::size_t(stat_blocks * k_qkv_branches) * attn::chunked::stats_floats_per_slot(heads),
@@ -1388,6 +1459,15 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
       if (has_cfg && cfg.req.layout_no_kf.rows > 0)
         rebind(cfg.req.active_layout(ev.sigma), cfg.rope, cfg.plan, cfg.plan_state);
       rebind(request.active_layout(ev.sigma), b.rope, model.plan, b.plan_state);
+      if (request.temporal_align.is_redistribute()) {
+        const TemporalAlign& ta = request.temporal_align;
+        b.ta_plan = detail::bind_temporal_align(b, ta, cur_no_kf ? ta.no_kf : ta.cond, b.ta_query_bin, b.ta_key_bin,
+                                                b.ta_mass_log2, stream);
+        if (has_cfg && cfg.req.layout_no_kf.rows > 0) {
+          cfg.ta_plan = detail::bind_temporal_align(b, ta, cur_no_kf ? ta.uncond_no_kf : ta.uncond, cfg.ta_query_bin,
+                                                    cfg.ta_key_bin, cfg.ta_mass_log2, stream);
+        }
+      }
       b.qkv_stats_valid.fill(false);
       prev_no_kf = cur_no_kf;
     }
@@ -1589,12 +1669,31 @@ const char* liteca_disable_reason(const StepCacheCheck& check) noexcept {
   if (check.has_control) return "controlnet";
   if (check.has_heterogeneous_mask) return "heterogeneous_mask";
   if (check.has_sigma_lora) return "sigma_lora";
+  if (check.has_temporal_align_redistribute) return "temporal_align_redistribute";
   return nullptr;
 }
 
 plan::Settings effective_step_attention(const StepCacheCheck& check, const plan::Settings& attention,
                                         bool log_disable) {
   plan::Settings out = attention;
+  if (check.has_temporal_align_redistribute) {
+    const bool had_overrides = out.variant != plan::Variant::dense || out.qkv_chunk > 0 ||
+                               out.ref_cache != plan::RefCache::off || out.reuse_blocks > 0 || out.reuse_adaptive ||
+                               out.step_cache != plan::StepCache::off;
+    out.variant = plan::Variant::dense;
+    out.qkv_chunk = 0;
+    out.ref_cache = plan::RefCache::off;
+    out.ref_cache_mask = 0;
+    out.reuse_blocks = 0;
+    out.reuse_adaptive = false;
+    out.step_cache = plan::StepCache::off;
+    if (log_disable && had_overrides) {
+      perf::state().note(
+          "temporal_align",
+          "redistribute uses exact dense BF16 attention (disables spark, qkv-chunk, reuse, step-cache)");
+    }
+    return out;
+  }
   if (out.step_cache == plan::StepCache::liteca) {
     const char* reason = liteca_disable_reason(check);
     if (reason != nullptr) {
@@ -1649,6 +1748,7 @@ plan::Settings effective_step_attention(const Request& request, const plan::Sett
       .has_keyframe_until = request.layout_no_kf.rows > 0,
       .has_heterogeneous_mask = has_heterogeneous_va_mask(request),
       .has_sigma_lora = has_sigma_lora,
+      .has_temporal_align_redistribute = request.temporal_align.is_redistribute(),
   };
   return effective_step_attention(check, attention, log_disable);
 }

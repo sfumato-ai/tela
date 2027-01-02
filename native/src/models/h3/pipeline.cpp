@@ -214,6 +214,7 @@ void check_files(const model::Options& opts, bool check_render_inputs = false) {
   if (!check_render_inputs) return;
   if (!opts.codec_opsd.lora.empty()) engine::check_file(opts.codec_opsd.lora, "Ref LoRA");
   if (!opts.codec_opsd.ref_mask.empty()) engine::check_file(opts.codec_opsd.ref_mask, "ref_mask");
+  if (!opts.temporal_align_mask.empty()) engine::check_file(opts.temporal_align_mask.path, "temporal-align-mask");
   if (!opts.first_frame.empty()) engine::check_file(opts.first_frame, "first_frame");
   if (!opts.last_frame.empty()) engine::check_file(opts.last_frame, "last_frame");
   for (const refmod::Spec& rm : opts.refmods) engine::check_file(rm.path, "RefMod");

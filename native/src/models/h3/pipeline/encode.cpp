@@ -515,13 +515,31 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
   const auto mark = Clock::now();
   std::optional<engine::Encoded> augmented;
   const engine::Encoded* src_encoded = &encoded;
-  if (s.canvas.active || !s.refmod_blocks.empty() || !s.guide_clip_keyframes.empty()) {
+  const bool need_ta_mask = opts.pack.temporal_align.is_redistribute() && !opts.temporal_align_mask.empty();
+  if (s.canvas.active || !s.refmod_blocks.empty() || !s.guide_clip_keyframes.empty() || need_ta_mask) {
     augmented = encoded;
     if (s.canvas.active) augmented->canvas = s.canvas.encoded;
     if (!s.refmod_blocks.empty()) augmented->refmods = s.refmod_blocks;
     if (!s.guide_clip_keyframes.empty())
       augmented->keyframes.insert(augmented->keyframes.end(), s.guide_clip_keyframes.begin(),
                                   s.guide_clip_keyframes.end());
+    if (need_ta_mask) {
+      const engine::Geometry& g = s.geometry;
+      const std::vector<float> px_mask =
+          engine::inpaint::load_mask(opts.temporal_align_mask, g.frames, g.height, g.width);
+      std::vector<int> starts;
+      engine::inpaint::MaskGrid grid = engine::h3_mask_grid(g.frames, starts);
+      grid.latent_channels = 1;
+      grid.spatial_stride = model::latent_pixels * model::patch;
+      grid.reduce = engine::inpaint::Reduce::mean;
+      augmented->temporal_align_mask =
+          engine::inpaint::reduce_mask_to_latent(px_mask, g.frames, g.height, g.width, grid);
+      log("temporal_align",
+          std::format("mask={} patches={} mass={:g} inside_mass={:g}",
+                      parse::utf8_from_path(opts.temporal_align_mask.path.filename()),
+                      augmented->temporal_align_mask.size(), s.eff_pack.temporal_align.mass,
+                      s.eff_pack.temporal_align.effective_inside_mass()));
+    }
     src_encoded = &*augmented;
   }
   if (!s.geometry.standalone_audios.empty()) {
@@ -594,7 +612,8 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
     s.ctx_windows.push_back({std::move(s.wpacked.windows[wi].layout), std::move(s.wpacked.windows[wi].cond_video),
                              std::move(s.wpacked.windows[wi].cond_audio), w.video_begin, w.video_len,
                              w.audio_begin, w.audio_len, w.video_weights, w.audio_weights,
-                             std::move(s.wpacked.windows[wi].text), pins[wi].video, pins[wi].audio});
+                             std::move(s.wpacked.windows[wi].text), pins[wi].video, pins[wi].audio,
+                             std::move(s.wpacked.windows[wi].temporal_align)});
   }
   const auto& br = s.wpacked.base_request;
   s.request.video_t = br.video_t, s.request.video_h = br.video_h, s.request.video_w = br.video_w;
@@ -727,6 +746,7 @@ WindowPlanChoice plan_h3_windows(const model::Options& opts, const model::Model&
       .has_sigma_lora = std::any_of(opts.loras.begin(), opts.loras.end(), [](const lora::File& f) {
         return f.apply == lora::Apply::branch && f.strength != 0.f && f.sigma.active();
       }),
+      .has_temporal_align_redistribute = pack.temporal_align.is_redistribute(),
   };
   return plan_windows_for_attention(
       g.video_t, g.audio_t, g.total_ref_audio_t(), opts.window_frames, opts.window_overlap, cache_check, attn,
@@ -765,6 +785,8 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
       s.keyframes.last = {s.last_frame_pic.rgb.data(), s.last_frame_pic.width, s.last_frame_pic.height, 0.0};
     }
   }
+  if (!opts.temporal_align_mask.empty())
+    engine::check_file(opts.temporal_align_mask.path, "temporal-align-mask");
   for (const engine::GuideClipSpec& gc : opts.guide_clips) engine::check_file(gc.path, "extend");
   if (!opts.guide_clips.empty()) {
     const fs::path& first_clip = opts.guide_clips.front().path;
@@ -923,6 +945,7 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
        .steps = steps,
        .stop_after_step = stop_step,
        .has_guidance = !s.eff_pack.guidance.is_default(),
+       .temporal_align = s.eff_pack.temporal_align.mode,
        .guide_clips = opts.guide_clips});
   if (s.relay.fn) {
     s.relay.base.frames = s.geometry.frames, s.relay.base.width = s.geometry.width, s.relay.base.height = s.geometry.height;

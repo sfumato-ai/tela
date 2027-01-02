@@ -168,6 +168,7 @@ Request build_window_request(const Request& base, const ContextWindow& win, bool
   r.shift_video = base.shift_video;
   r.shift_audio = base.shift_audio;
   r.diff_diffusion = base.diff_diffusion;
+  r.temporal_align = win.temporal_align;
   return r;
 }
 
@@ -272,6 +273,7 @@ struct WindowContext {
   std::size_t shared_cond_v = 0, shared_cond_a = 0, tail_cond_v = 0, tail_cond_a = 0;
   bool audio_forced = false, has_audio_mask = false, has_per_win_text = false, has_any_pin = false, has_video_mask = false;
   bool is_shared_rope = true, need_per_win_tables = false, phase2_shared_tables = false, phase2_disable_mask = false;
+  bool has_temporal_align = false;
   int phase1_reblock_sparse = 0;
   plan::Settings win_attn;
   std::vector<Request> win_reqs;
@@ -439,17 +441,27 @@ void refine_window_prompts(Model& model, const Request& base, std::span<const Co
   ctx.refiner_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
+void apply_window_temporal_align(Buffers& b, const TemporalAlign& ta, cudaStream_t stream) {
+  if (ta.is_redistribute()) {
+    if (!ta.penalty_log2.empty() && b.ta_penalty_log2) detail::upload(b.ta_penalty_log2, ta.penalty_log2, stream);
+    b.ta_plan = detail::bind_temporal_align(b, ta, ta.cond, b.ta_query_bin, b.ta_key_bin, b.ta_mass_log2, stream);
+  } else {
+    b.ta_plan = {};
+  }
+}
+
 void activate_window(Model& model, std::span<const ContextWindow> windows, WindowContext& ctx, std::size_t wi,
                      cudaStream_t stream, bool is_phase1) {
   if (!ctx.need_per_win_tables || int(wi) == ctx.active_win_idx) return;
   const ContextWindow& win = windows[wi];
   const ContextWindow& prev = windows[ctx.active_win_idx];
-  if (is_phase1 && ctx.is_shared_rope && !ctx.has_per_win_text && !ctx.has_video_mask && !ctx.has_audio_mask && same_pin_span(win, prev)) {
+  if (is_phase1 && ctx.is_shared_rope && !ctx.has_per_win_text && !ctx.has_video_mask && !ctx.has_audio_mask &&
+      !ctx.has_temporal_align && same_pin_span(win, prev)) {
     ctx.active_win_idx = int(wi);
     return;
   }
   using detail::upload;
-  const Buffers& b = model.buffers;
+  Buffers& b = model.buffers;
   if (ctx.has_per_win_text) upload(b.text, ctx.win_refined_text[wi], stream);
   if (!ctx.is_shared_rope) {
     upload(b.positions, win.layout.positions, stream);
@@ -457,6 +469,7 @@ void activate_window(Model& model, std::span<const ContextWindow> windows, Windo
     if (!same_layout_plan(win.layout, prev.layout))
       plan::begin(ctx.win_attn, win.layout.plan, k_plan_dims, model.plan, b.plan_state, stream, false);
   }
+  if (ctx.has_temporal_align) apply_window_temporal_align(b, win.temporal_align, stream);
   upload(b.curve_t, ctx.win_curve_t[wi], stream);
   embed::sample_curve(model.weights.curve_table, b.curve_t, int(ctx.win_curve_t[wi].size()), b.curve, stream,
                       model.weights.curve_dim);
@@ -498,13 +511,27 @@ WindowContext prepare_window_tables(Model& model, const Request& base, std::span
   ctx.win_attn = windowed_attention(attention);
 
   ctx.win_reqs.reserve(windows.size());
-  for (const ContextWindow& w : windows)
+  for (const ContextWindow& w : windows) {
     ctx.win_reqs.push_back(build_window_request(base, w, seq_steps > 0, false));
-  ctx.need_per_win_tables = ctx.has_per_win_text || ctx.has_any_pin || ctx.has_video_mask || ctx.has_audio_mask || !ctx.is_shared_rope;
+    ctx.has_temporal_align = ctx.has_temporal_align || w.temporal_align.is_redistribute();
+  }
+  if (ctx.has_temporal_align) {
+    const auto it = std::find_if(ctx.win_reqs.begin(), ctx.win_reqs.end(),
+                                 [](const Request& r) { return r.temporal_align.is_redistribute(); });
+    ctx.win_attn =
+        effective_step_attention(*it, ctx.win_attn, true, lora::has_sigma_gate(model.weights.branch_factors));
+  }
+  ctx.need_per_win_tables = ctx.has_per_win_text || ctx.has_any_pin || ctx.has_video_mask || ctx.has_audio_mask ||
+                            !ctx.is_shared_rope || ctx.has_temporal_align;
   build_window_modulations(b, base, windows, ctx);
 
   reset_device_masks(b, ctx, true, stream);
   detail::init_render_tables(model, ctx.win_reqs[0], ctx.win_attn, stream);
+  if (ctx.has_temporal_align) {
+    apply_window_temporal_align(model.buffers, windows[0].temporal_align, stream);
+  } else {
+    model.buffers.ta_plan = {};
+  }
   ctx.phase1_reblock_sparse = plan::spark::sparse_rows(w0.layout.plan);
   restore_reblock.phase1 = std::move(model.plan.reblock_cache);
 
@@ -843,7 +870,8 @@ void prepare_phase2_state(Model& model, const Request& base, std::span<const Con
       }
     }
   }
-  ctx.phase2_shared_tables = ctx.is_shared_rope && !ctx.has_per_win_text && !ctx.has_video_mask && !ctx.has_audio_mask;
+  ctx.phase2_shared_tables = ctx.is_shared_rope && !ctx.has_per_win_text && !ctx.has_video_mask && !ctx.has_audio_mask &&
+                             !ctx.has_temporal_align;
   if (ctx.phase2_shared_tables && ctx.active_win_idx != 0)
     activate_window(model, windows, ctx, 0, stream, false);
 
@@ -1179,6 +1207,24 @@ Request make_window_request(const Request& base, std::span<const ContextWindow> 
   }
   Request out = build_window_request(base, tmpl, seq_steps > 0, true);
   if (out.text.size() < max_text) out.text.resize(max_text, __nv_bfloat16{});
+  std::size_t max_ta_pen = out.temporal_align.penalty_log2.size();
+  bool any_ta_mass = out.temporal_align.has_mass_map();
+  bool all_win_ta = true;
+  for (const ContextWindow& w : windows) {
+    if (!w.temporal_align.is_redistribute()) {
+      all_win_ta = false;
+      continue;
+    }
+    if (!out.temporal_align.is_redistribute()) out.temporal_align = w.temporal_align;
+    max_ta_pen = std::max(max_ta_pen, w.temporal_align.penalty_log2.size());
+    any_ta_mass = any_ta_mass || w.temporal_align.has_mass_map();
+  }
+  if (out.temporal_align.is_redistribute()) {
+    out.temporal_align.partial_window_coverage = !all_win_ta;
+    if (out.temporal_align.penalty_log2.size() < max_ta_pen) out.temporal_align.penalty_log2.resize(max_ta_pen, 0.f);
+    if (any_ta_mass && out.temporal_align.cond.mass_log2.empty())
+      out.temporal_align.cond.mass_log2.assign(std::size_t(out.layout.rows), out.temporal_align.default_mass_log2);
+  }
   for (std::size_t i = 0; i < windows.size(); ++i) {
     if (i == best || same_layout_plan(windows[i].layout, out.layout)) continue;
     if (std::none_of(out.extra_layouts.begin(), out.extra_layouts.end(),

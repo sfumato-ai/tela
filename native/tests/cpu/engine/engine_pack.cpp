@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iterator>
 #include <numeric>
 #include <string>
@@ -78,7 +79,7 @@ void expect_stats(const char* name, const std::vector<float>& noise, double mean
 }  // namespace
 
 int main() {
-  return check::run("engine_pack", [] {
+  const int rc = check::run("engine_pack", [] {
     {
       auto pos_of = [](const layout::Layout& lay, int row) -> std::array<double, 3> {
         const double* p = lay.positions.data() + std::size_t(lay.engine_row[row]) * 3;
@@ -1869,6 +1870,684 @@ int main() {
                        "ineligible liteca must not be charged to fit_fn or trigger dropped_cache");
       }
       std::printf("window step-cache planner: bare_fit_fn, 9 StepCacheCheck guards, atomic drop, stage2 isolation ok\n");
+    }
+  });
+  if (rc != 0) return rc;
+  return check::run("pack_temporal_align", [] {
+    {
+      auto pos_of = [](const layout::Layout& lay, int row) -> std::array<double, 3> {
+        const double* ptr = lay.positions.data() + std::size_t(lay.engine_row[row]) * 3;
+        return {ptr[0], ptr[1], ptr[2]};
+      };
+      auto find_seg = [](const layout::Layout& lay, Kind kind, bool want_guide = false) -> layout::Segment {
+        for (const auto& seg : lay.segments) {
+          if (seg.kind != kind) continue;
+          if (kind == Kind::ref_img && (seg.t > 1) != want_guide) continue;
+          return seg;
+        }
+        check::require(false, "missing expected segment");
+        return {};
+      };
+      auto check_full_grid = [&](const layout::Layout& lay, const layout::Segment& guide_seg,
+                                 const layout::Segment& video_seg, const std::vector<double>& want_row,
+                                 const std::vector<double>& want_col, const char* label) {
+        const int video_cells = video_seg.h * video_seg.w;
+        check::require(guide_seg.t > 0 && guide_seg.t <= video_seg.t && guide_seg.h == int(want_row.size()) &&
+                           guide_seg.w == int(want_col.size()),
+                       std::string(label) + ": guide/target dimensions");
+        for (int frame = 0; frame < guide_seg.t; ++frame) {
+          const double target_t = pos_of(lay, video_seg.begin + frame * video_cells)[0];
+          for (int row = 0; row < guide_seg.h; ++row) {
+            for (int col = 0; col < guide_seg.w; ++col) {
+              const int token = guide_seg.begin + (frame * guide_seg.h + row) * guide_seg.w + col;
+              const auto pos = pos_of(lay, token);
+              check::require(std::fabs(pos[0] - target_t) < 1e-12,
+                             std::string(label) + ": guide temporal coordinate matches target");
+              check::require(std::fabs(pos[1] - want_row[std::size_t(row)]) < 1e-12 &&
+                                 std::fabs(pos[2] - want_col[std::size_t(col)]) < 1e-12,
+                             std::string(label) + ": full spatial RoPE grid matches expected axis");
+            }
+          }
+        }
+      };
+      auto require_temporal_align_error = [](const std::function<void()>& fn, const char* needle, const char* label) {
+        bool caught = false;
+        try {
+          fn();
+        } catch (const engine::ValidationError& err) {
+          caught = true;
+          check::require(err.param == "temporal-align" && std::string(err.what()).find(needle) != std::string::npos,
+                         std::string(label) + ": got param='" + err.param + "' msg='" + err.what() + "'");
+        }
+        check::require(caught, std::string(label) + ": expected ValidationError(temporal-align)");
+      };
+
+      constexpr int k_text = 16, k_frames = 22, k_video_t = 7;
+      constexpr int k_guide_width = 128, k_guide_height = 128, k_target_width = 256, k_target_height = 256;
+      constexpr int k_guide_latent_w = k_guide_width / 16, k_guide_latent_h = k_guide_height / 16;
+      constexpr int k_target_latent_w = k_target_width / 16, k_target_latent_h = k_target_height / 16;
+      std::vector<std::uint8_t> guide_rgb(std::size_t(k_frames) * k_guide_height * k_guide_width * 3, 64);
+      std::vector<std::uint8_t> sheet_rgb(std::size_t(k_target_height) * k_target_width * 3, 96);
+      std::vector<float> audio_pcm(32000 * 2, 0.1f);
+      const tela_video guide_video{guide_rgb.data(), k_frames, k_guide_width, k_guide_height, 24.f, 0.0,
+                                   audio_pcm.data(), 32000,    32000,         2,              0};
+      const tela_picture sheet_picture{sheet_rgb.data(), k_target_width, k_target_height, 0.0};
+
+      tela_inputs align_inputs{};
+      align_inputs.prompt = "temporal align clock";
+      align_inputs.guides = &guide_video, align_inputs.guide_count = 1;
+      align_inputs.sheets = &sheet_picture, align_inputs.sheet_count = 1;
+      align_inputs.width = k_target_width, align_inputs.height = k_target_height;
+      align_inputs.frames = k_frames, align_inputs.seed = 7;
+
+      engine::PackSettings settings_off;
+      settings_off.knots = {1.f, 0.5f, 0.f};
+      settings_off.audio_mode = engine::AudioMode::generate;
+      settings_off.guide_megapixels = double(k_guide_width) * k_guide_height / (1024.0 * 1024.0);
+      settings_off.has_explicit_guide_megapixels = true;
+      settings_off.sheet_megapixels = double(k_target_width) * k_target_height / (1024.0 * 1024.0);
+      const engine::Geometry base_geom = engine::geometry(align_inputs, settings_off);
+      check::require(base_geom.guides.size() == 1 && base_geom.guides[0].width == k_guide_width &&
+                         base_geom.guides[0].height == k_guide_height && base_geom.video_t == k_video_t,
+                     "temporal_align test geometry matches expected guide and target dims");
+
+      engine::Encoded encoded_base;
+      encoded_base.prompt.tags.assign(k_text, 1);
+      encoded_base.prompt.states.resize(std::size_t(k_text) * model::text_dim, __nv_bfloat16(0.1f));
+      encoded_base.prompt_neg.tags.assign(10, 1);
+      encoded_base.prompt_neg.states.resize(std::size_t(10) * model::text_dim, __nv_bfloat16(0.05f));
+      encoded_base.sheets = {
+          {std::vector<float>(std::size_t(24) * k_target_latent_h * k_target_latent_w, 0.2f), k_target_latent_h,
+           k_target_latent_w}};
+      encoded_base.guides = {
+          {std::vector<float>(std::size_t(24) * k_video_t * k_guide_latent_h * k_guide_latent_w, 0.3f), k_video_t,
+           k_guide_latent_h, k_guide_latent_w}};
+      const int guide_ref_audio_t = base_geom.guides[0].audio.reference_t;
+      if (guide_ref_audio_t > 0) {
+        encoded_base.sound.guide_refs = {
+            {std::vector<float>(std::size_t(32) * 2 * guide_ref_audio_t, 0.05f), guide_ref_audio_t}};
+      }
+
+      const std::vector<double> aligned_row =
+          layout::aligned_spatial_axis(k_target_latent_h, k_target_latent_h, k_target_latent_w, k_guide_latent_h);
+      const std::vector<double> aligned_col =
+          layout::aligned_spatial_axis(k_target_latent_w, k_target_latent_h, k_target_latent_w, k_guide_latent_w);
+      const std::vector<double> unaligned_row =
+          layout::spatial_axis(k_guide_latent_h, k_guide_latent_h, k_guide_latent_w);
+      const std::vector<double> unaligned_col =
+          layout::spatial_axis(k_guide_latent_w, k_guide_latent_h, k_guide_latent_w);
+
+      const model::Request request_off = engine::pack(encoded_base, align_inputs, settings_off);
+      engine::PackSettings settings_clock = settings_off;
+      settings_clock.temporal_align.mode = model::TemporalAlignMode::clock;
+      const model::Request request_clock = engine::pack(encoded_base, align_inputs, settings_clock);
+
+      const auto guide_off_seg = find_seg(request_off.layout, Kind::ref_img, true);
+      const auto video_off_seg = find_seg(request_off.layout, Kind::video);
+      check::require(pos_of(request_off.layout, guide_off_seg.begin)[0] <
+                         pos_of(request_off.layout, video_off_seg.begin)[0],
+                     "default temporal_align=off places guide earlier than target");
+
+      const auto sheet_seg = find_seg(request_clock.layout, Kind::ref_img, false);
+      const auto guide_seg = find_seg(request_clock.layout, Kind::ref_img, true);
+      const auto ref_audio_seg = find_seg(request_clock.layout, Kind::ref_audio);
+      const auto audio_seg = find_seg(request_clock.layout, Kind::audio);
+      const auto video_seg = find_seg(request_clock.layout, Kind::video);
+      check_full_grid(request_clock.layout, guide_seg, video_seg, aligned_row, aligned_col, "single-pass clock");
+      check::require(pos_of(request_clock.layout, sheet_seg.begin)[0] <
+                         pos_of(request_clock.layout, video_seg.begin)[0],
+                     "sheet stays before target clock");
+      check::require(pos_of(request_clock.layout, ref_audio_seg.begin)[0] <
+                         pos_of(request_clock.layout, audio_seg.begin)[0],
+                     "ref_audio stays disjoint from target audio clock");
+
+      {
+        engine::Encoded encoded_kf = encoded_base;
+        engine::Keyframe kf{};
+        kf.frame_index = 0, kf.t = 1, kf.h = k_target_latent_h, kf.w = k_target_latent_w;
+        kf.latent.assign(std::size_t(24) * k_target_latent_h * k_target_latent_w, 0.15f);
+        encoded_kf.keyframes = {kf};
+        tela_inputs cfg_kf_inputs = align_inputs;
+        cfg_kf_inputs.cfg_scale = 2.0f;
+        engine::PackSettings settings_kf = settings_clock;
+        settings_kf.keyframe_until = 0.7f;
+        const model::Request request_kf = engine::pack(encoded_kf, cfg_kf_inputs, settings_kf);
+        check::require(request_kf.layout_no_kf.rows > 0 && request_kf.layout_uncond.rows > 0 &&
+                           request_kf.layout_uncond_no_kf.rows > 0,
+                       "CFG + keyframe_until builds all four layouts");
+        check_full_grid(request_kf.layout, find_seg(request_kf.layout, Kind::ref_img, true),
+                        find_seg(request_kf.layout, Kind::video), aligned_row, aligned_col, "cfg+kf cond");
+        check_full_grid(request_kf.layout_no_kf, find_seg(request_kf.layout_no_kf, Kind::ref_img, true),
+                        find_seg(request_kf.layout_no_kf, Kind::video), aligned_row, aligned_col, "cfg+kf no_kf");
+        check_full_grid(request_kf.layout_uncond, find_seg(request_kf.layout_uncond, Kind::ref_img, true),
+                        find_seg(request_kf.layout_uncond, Kind::video), aligned_row, aligned_col, "cfg+kf uncond");
+        check_full_grid(request_kf.layout_uncond_no_kf,
+                        find_seg(request_kf.layout_uncond_no_kf, Kind::ref_img, true),
+                        find_seg(request_kf.layout_uncond_no_kf, Kind::video), aligned_row, aligned_col,
+                        "cfg+kf uncond_no_kf");
+      }
+
+      {
+        engine::PackSettings settings_remake = settings_off;
+        settings_remake.is_remake = true;
+        settings_remake.audio_mode = engine::AudioMode::forced;
+        const engine::Geometry remake_geom = engine::geometry(align_inputs, settings_remake);
+        check::require(remake_geom.is_remake && remake_geom.guides.size() == 1 &&
+                           remake_geom.guides[0].width == k_guide_width &&
+                           remake_geom.guides[0].height == k_guide_height,
+                       "remake geometry matches expected guide dims");
+        engine::Encoded encoded_remake = encoded_base;
+        encoded_remake.sound.guide_refs.clear();
+        encoded_remake.sound.target = {std::vector<float>(std::size_t(64) * remake_geom.audio_t, 0.1f),
+                                       remake_geom.audio_t};
+        const model::Request remake_off = engine::pack(encoded_remake, align_inputs, settings_remake);
+        const auto remake_off_guide = find_seg(remake_off.layout, Kind::ref_img, true);
+        const auto remake_off_sheet = find_seg(remake_off.layout, Kind::ref_img, false);
+        const auto remake_off_video = find_seg(remake_off.layout, Kind::video);
+        check::require(pos_of(remake_off.layout, remake_off_guide.begin)[0] <
+                               pos_of(remake_off.layout, remake_off_sheet.begin)[0] &&
+                           pos_of(remake_off.layout, remake_off_sheet.begin)[0] <
+                               pos_of(remake_off.layout, remake_off_video.begin)[0],
+                       "remake without clock puts guide before sheet before target");
+
+        settings_remake.temporal_align.mode = model::TemporalAlignMode::clock;
+        const model::Request remake_clock = engine::pack(encoded_remake, align_inputs, settings_remake);
+        const auto remake_clock_guide = find_seg(remake_clock.layout, Kind::ref_img, true);
+        const auto remake_clock_sheet = find_seg(remake_clock.layout, Kind::ref_img, false);
+        const auto remake_clock_video = find_seg(remake_clock.layout, Kind::video);
+        check_full_grid(remake_clock.layout, remake_clock_guide, remake_clock_video, aligned_row, aligned_col,
+                        "remake clock");
+        check::require(pos_of(remake_clock.layout, remake_clock_sheet.begin)[0] <
+                           pos_of(remake_clock.layout, remake_clock_video.begin)[0],
+                       "remake clock keeps sheet strictly before target");
+      }
+
+      {
+        engine::Encoded encoded_pcrg = encoded_base;
+        const int guide_patch_h = k_guide_latent_h / 2, guide_patch_w = k_guide_latent_w / 2;
+        const std::size_t total_tokens = std::size_t(k_video_t) * guide_patch_h * guide_patch_w;
+        encoded_pcrg.guides[0].keep.assign(total_tokens, 0);
+        encoded_pcrg.guides[0].cache.assign(total_tokens, 0);
+        for (int frame = 0; frame < k_video_t; ++frame) {
+          for (int row = 0; row < guide_patch_h; ++row) {
+            for (int col = 0; col < guide_patch_w; ++col) {
+              const std::size_t idx = (std::size_t(frame) * guide_patch_h + row) * guide_patch_w + col;
+              if ((row + col) % 2 == 0) {
+                encoded_pcrg.guides[0].keep[idx] = 1;
+                if (row >= guide_patch_h / 2) encoded_pcrg.guides[0].cache[idx] = 1;
+              }
+            }
+          }
+        }
+        const model::Request request_pcrg = engine::pack(encoded_pcrg, align_inputs, settings_clock);
+        layout::Segment pcrg_cond_seg{};
+        layout::Segment pcrg_cache_seg{};
+        bool found_cond = false, found_cache = false;
+        for (const auto& seg : request_pcrg.layout.segments) {
+          if (seg.kind == Kind::cond && seg.is_sparse) pcrg_cond_seg = seg, found_cond = true;
+          if (seg.kind == Kind::ref_img && seg.is_sparse) pcrg_cache_seg = seg, found_cache = true;
+        }
+        check::require(found_cond && found_cache, "PCRG emits both sparse cond and sparse cache segments");
+        const auto pcrg_video_seg = find_seg(request_pcrg.layout, Kind::video);
+        const int video_cells = pcrg_video_seg.h * pcrg_video_seg.w;
+        int cond_cursor = pcrg_cond_seg.begin, cache_cursor = pcrg_cache_seg.begin;
+        for (int frame = 0; frame < k_video_t; ++frame) {
+          const double target_t = pos_of(request_pcrg.layout, pcrg_video_seg.begin + frame * video_cells)[0];
+          for (int row = 0; row < guide_patch_h; ++row) {
+            for (int col = 0; col < guide_patch_w; ++col) {
+              const std::size_t idx = (std::size_t(frame) * guide_patch_h + row) * guide_patch_w + col;
+              if (!encoded_pcrg.guides[0].keep[idx]) continue;
+              const int token = encoded_pcrg.guides[0].cache[idx] ? cache_cursor++ : cond_cursor++;
+              const auto pos = pos_of(request_pcrg.layout, token);
+              check::require(std::fabs(pos[0] - target_t) < 1e-12 &&
+                                 std::fabs(pos[1] - aligned_row[std::size_t(row)]) < 1e-12 &&
+                                 std::fabs(pos[2] - aligned_col[std::size_t(col)]) < 1e-12,
+                             "PCRG keep and cache tokens preserve temporal and spatial alignment");
+            }
+          }
+        }
+        check::require(cond_cursor == pcrg_cond_seg.end && cache_cursor == pcrg_cache_seg.end,
+                       "PCRG checked every kept and cached token");
+      }
+
+      {
+        const tela_video guide_pair[2] = {guide_video, guide_video};
+        tela_inputs multi_inputs = align_inputs;
+        multi_inputs.guides = guide_pair, multi_inputs.guide_count = 2;
+        engine::Encoded encoded_multi = encoded_base;
+        encoded_multi.guides = {encoded_base.guides[0], encoded_base.guides[0]};
+        encoded_multi.sound.guide_refs = {encoded_base.sound.guide_refs[0], encoded_base.sound.guide_refs[0]};
+        const model::Request request_multi = engine::pack(encoded_multi, multi_inputs, settings_clock);
+        std::vector<layout::Segment> multi_guide_segs;
+        for (const auto& seg : request_multi.layout.segments)
+          if (seg.kind == Kind::ref_img && seg.t > 1) multi_guide_segs.push_back(seg);
+        check::require(multi_guide_segs.size() == 2, "multi-guide emits two guide segments");
+        const auto multi_video_seg = find_seg(request_multi.layout, Kind::video);
+        check_full_grid(request_multi.layout, multi_guide_segs[0], multi_video_seg, aligned_row, aligned_col,
+                        "multi-guide guide[0] aligned");
+        const double guide1_t = pos_of(request_multi.layout, multi_guide_segs[1].begin)[0];
+        const double video_t0 = pos_of(request_multi.layout, multi_video_seg.begin)[0];
+        check::require(guide1_t < video_t0, "multi-guide guide[1] stays disjoint before target");
+        for (int row = 0; row < multi_guide_segs[1].h; ++row) {
+          for (int col = 0; col < multi_guide_segs[1].w; ++col) {
+            const int token = multi_guide_segs[1].begin + row * multi_guide_segs[1].w + col;
+            const auto pos = pos_of(request_multi.layout, token);
+            check::require(std::fabs(pos[1] - unaligned_row[std::size_t(row)]) < 1e-12 &&
+                               std::fabs(pos[2] - unaligned_col[std::size_t(col)]) < 1e-12,
+                           "multi-guide guide[1] keeps unaligned spatial grid");
+          }
+        }
+
+        engine::PackSettings settings_prompt_g0 = settings_clock;
+        settings_prompt_g0.prompt_refs.guides = {0};
+        const engine::Geometry prompt_g0_geom = engine::geometry(multi_inputs, settings_prompt_g0);
+        const engine::WindowPlan prompt_g0_plan =
+            engine::plan_windows(prompt_g0_geom.video_t, prompt_g0_geom.audio_t, prompt_g0_geom.total_ref_audio_t(), 0, 0);
+        require_temporal_align_error(
+            [&] {
+              engine::check_render_compat(
+                  prompt_g0_geom, prompt_g0_plan,
+                  {.audio_mode = engine::AudioMode::generate, .temporal_align = model::TemporalAlignMode::clock});
+            },
+            "guide video", "check_render_compat rejects guide[0]:prompt even when guide[1] is present");
+        engine::Encoded encoded_prompt_g0 = encoded_multi;
+        encoded_prompt_g0.guides[0] = {};
+        const model::Request request_prompt_g0 = engine::pack(encoded_prompt_g0, multi_inputs, settings_prompt_g0);
+        const auto stolen_check_guide = find_seg(request_prompt_g0.layout, Kind::ref_img, true);
+        const auto stolen_check_video = find_seg(request_prompt_g0.layout, Kind::video);
+        check::require(pos_of(request_prompt_g0.layout, stolen_check_guide.begin)[0] <
+                           pos_of(request_prompt_g0.layout, stolen_check_video.begin)[0],
+                       "guide[1] never steals <Video 1> clock alignment when guide[0] is :prompt");
+      }
+
+      {
+        constexpr int k_wide_width = 256, k_wide_height = 128;
+        constexpr int k_tall_width = 128, k_tall_height = 256;
+        constexpr int k_wide_latent_w = k_wide_width / 16, k_wide_latent_h = k_wide_height / 16;
+        constexpr int k_tall_latent_w = k_tall_width / 16, k_tall_latent_h = k_tall_height / 16;
+        std::vector<std::uint8_t> tall_guide_rgb(std::size_t(k_frames) * k_tall_height * k_tall_width * 3, 64);
+        std::vector<std::uint8_t> wide_sheet_rgb(std::size_t(k_wide_height) * k_wide_width * 3, 96);
+        const tela_video tall_guide{tall_guide_rgb.data(), k_frames, k_tall_width, k_tall_height, 24.f, 0.0,
+                                    audio_pcm.data(),      32000,    32000,        2,             0};
+        const tela_picture wide_sheet{wide_sheet_rgb.data(), k_wide_width, k_wide_height, 0.0};
+        tela_inputs cross_inputs{};
+        cross_inputs.prompt = "cross aspect clock";
+        cross_inputs.guides = &tall_guide, cross_inputs.guide_count = 1;
+        cross_inputs.sheets = &wide_sheet, cross_inputs.sheet_count = 1;
+        cross_inputs.width = k_wide_width, cross_inputs.height = k_wide_height;
+        cross_inputs.frames = k_frames, cross_inputs.seed = 7;
+
+        engine::PackSettings settings_cross = settings_clock;
+        settings_cross.guide_megapixels = double(k_tall_width) * k_tall_height / (1024.0 * 1024.0);
+        settings_cross.sheet_megapixels = double(k_wide_width) * k_wide_height / (1024.0 * 1024.0);
+        const engine::Geometry cross_geom = engine::geometry(cross_inputs, settings_cross);
+        check::require(cross_geom.guides[0].width == k_tall_width && cross_geom.guides[0].height == k_tall_height &&
+                           cross_geom.width == k_wide_width && cross_geom.height == k_wide_height,
+                       "cross-aspect geometry preserves tall guide and wide target");
+        engine::Encoded encoded_cross = encoded_base;
+        encoded_cross.sheets = {
+            {std::vector<float>(std::size_t(24) * k_wide_latent_h * k_wide_latent_w, 0.2f), k_wide_latent_h,
+             k_wide_latent_w}};
+        encoded_cross.guides = {
+            {std::vector<float>(std::size_t(24) * k_video_t * k_tall_latent_h * k_tall_latent_w, 0.3f), k_video_t,
+             k_tall_latent_h, k_tall_latent_w}};
+        const model::Request request_cross = engine::pack(encoded_cross, cross_inputs, settings_cross);
+        const std::vector<double> isotropic_row =
+            layout::spatial_axis(k_tall_latent_h, k_tall_latent_h, k_tall_latent_w);
+        const std::vector<double> isotropic_col =
+            layout::spatial_axis(k_tall_latent_w, k_tall_latent_h, k_tall_latent_w);
+        const std::vector<double> warped_row =
+            layout::aligned_spatial_axis(k_wide_latent_h, k_wide_latent_h, k_wide_latent_w, k_tall_latent_h);
+        check::require(std::fabs(isotropic_row[0] - warped_row[0]) > 1.0,
+                       "cross-aspect isotropic axis differs from anamorphic axis");
+        check_full_grid(request_cross.layout, find_seg(request_cross.layout, Kind::ref_img, true),
+                        find_seg(request_cross.layout, Kind::video), isotropic_row, isotropic_col,
+                        "cross-aspect clock-only isotropic");
+      }
+
+      {
+        constexpr int k_long_frames = 175, k_long_video_t = 52;
+        const int long_audio_samples = int(std::nearbyint(double(k_long_frames) / 24.0 * 32000.0));
+        std::vector<std::uint8_t> long_guide_rgb(std::size_t(k_long_frames) * k_guide_height * k_guide_width * 3, 64);
+        std::vector<float> long_audio_pcm(std::size_t(long_audio_samples) * 2, 0.1f);
+        const tela_video long_guide{long_guide_rgb.data(), k_long_frames,     k_guide_width, k_guide_height, 24.f, 0.0,
+                                    long_audio_pcm.data(), long_audio_samples, 32000,        2,              0};
+        tela_inputs long_inputs = align_inputs;
+        long_inputs.guides = &long_guide, long_inputs.guide_count = 1;
+        long_inputs.frames = k_long_frames;
+
+        const engine::Geometry long_geom = engine::geometry(long_inputs, settings_clock);
+        check::require(long_geom.video_t == k_long_video_t, "175f -> 52 latent frames");
+        const engine::WindowPlan long_plan =
+            engine::plan_windows(long_geom.video_t, long_geom.audio_t, long_geom.total_ref_audio_t(), 90, 39);
+        check::require(long_plan.is_windowed() && long_plan.window_t >= 27 && long_plan.windows.size() >= 2,
+                       "multi-window plan has window_t >= 27 and >= 2 windows");
+        engine::check_render_compat(
+            long_geom, long_plan,
+            {.audio_mode = engine::AudioMode::generate, .temporal_align = model::TemporalAlignMode::clock});
+
+        engine::Encoded encoded_long = encoded_base;
+        encoded_long.guides[0].t = k_long_video_t;
+        encoded_long.guides[0].latent.resize(std::size_t(24) * k_long_video_t * k_guide_latent_h * k_guide_latent_w);
+        for (std::size_t i = 0; i < encoded_long.guides[0].latent.size(); ++i)
+          encoded_long.guides[0].latent[i] = float(int(i % 67) - 33) * 0.02f;
+        const int long_ref_audio_t = long_geom.guides[0].audio.reference_t;
+        encoded_long.sound.guide_refs = {
+            {std::vector<float>(std::size_t(32) * 2 * long_ref_audio_t, 0.05f), long_ref_audio_t}};
+
+        const engine::WindowPackContext local_windows =
+            engine::pack_windows(encoded_long, long_inputs, settings_clock, long_plan, false);
+        const engine::WindowPackContext global_windows =
+            engine::pack_windows(encoded_long, long_inputs, settings_clock, long_plan, true);
+        check::require(local_windows.windows.size() == long_plan.windows.size() &&
+                           global_windows.windows.size() == long_plan.windows.size(),
+                       "multi-window pack produces every window");
+        for (std::size_t wi = 0; wi < long_plan.windows.size(); ++wi) {
+          const layout::Layout& local_lay = local_windows.windows[wi].layout;
+          const layout::Layout& global_lay = global_windows.windows[wi].layout;
+          check_full_grid(local_lay, find_seg(local_lay, Kind::ref_img, true), find_seg(local_lay, Kind::video),
+                          aligned_row, aligned_col, "multi-window local RoPE");
+          check_full_grid(global_lay, find_seg(global_lay, Kind::ref_img, true), find_seg(global_lay, Kind::video),
+                          aligned_row, aligned_col, "multi-window global RoPE");
+          check::require(pos_of(local_lay, find_seg(local_lay, Kind::ref_img, false).begin)[0] <
+                             pos_of(local_lay, find_seg(local_lay, Kind::video).begin)[0],
+                         "multi-window local keeps sheet before target");
+          check::require(pos_of(global_lay, find_seg(global_lay, Kind::ref_audio).begin)[0] <
+                             pos_of(global_lay, find_seg(global_lay, Kind::audio).begin)[0],
+                         "multi-window global keeps ref_audio before target audio");
+          if (wi > 0) {
+            check::require(local_windows.windows[wi].layout.positions == local_windows.windows[0].layout.positions,
+                           "multi-window local RoPE positions match across windows");
+          }
+        }
+        const int stride_t = long_plan.windows[1].video_begin - long_plan.windows[0].video_begin;
+        const auto w0_video = find_seg(global_windows.windows[0].layout, Kind::video);
+        const auto w1_video = find_seg(global_windows.windows[1].layout, Kind::video);
+        const auto w0_guide = find_seg(global_windows.windows[0].layout, Kind::ref_img, true);
+        const auto w1_guide = find_seg(global_windows.windows[1].layout, Kind::ref_img, true);
+        const int w_video_cells = w0_video.h * w0_video.w, w_guide_cells = w0_guide.h * w0_guide.w;
+        check::require(
+            std::fabs(pos_of(global_windows.windows[0].layout, w0_video.begin + stride_t * w_video_cells)[0] -
+                      pos_of(global_windows.windows[1].layout, w1_video.begin)[0]) < 1e-9 &&
+                std::fabs(pos_of(global_windows.windows[0].layout, w0_guide.begin + stride_t * w_guide_cells)[0] -
+                          pos_of(global_windows.windows[1].layout, w1_guide.begin)[0]) < 1e-9,
+            "multi-window global RoPE overlap temporal coordinates match for both target and aligned guide");
+        const std::size_t sheet_floats = std::size_t((k_target_latent_h / 2) * (k_target_latent_w / 2)) * 96;
+        const std::size_t frame_floats = std::size_t(w_guide_cells) * 96;
+        const int overlap_t = long_plan.window_t - stride_t;
+        check::require(std::memcmp(local_windows.windows[0].cond_video.data() + sheet_floats +
+                                       std::size_t(stride_t) * frame_floats,
+                                   local_windows.windows[1].cond_video.data() + sheet_floats,
+                                   std::size_t(overlap_t) * frame_floats * sizeof(float)) == 0,
+                       "multi-window overlap augmented guide rows are bit-identical");
+
+        constexpr int k_short_guide_frames = 90, k_short_guide_t = 27;
+        const int short_audio_samples = int(std::nearbyint(double(k_short_guide_frames) / 24.0 * 32000.0));
+        const tela_video short_guide{long_guide_rgb.data(), k_short_guide_frames, k_guide_width, k_guide_height,
+                                     24.f,                  0.0,                  long_audio_pcm.data(),
+                                     short_audio_samples,   32000,                2,             0};
+        tela_inputs short_inputs = long_inputs;
+        short_inputs.guides = &short_guide, short_inputs.guide_count = 1;
+        const engine::Geometry short_geom = engine::geometry(short_inputs, settings_clock);
+        check::require(engine::latent_frames(short_geom.guides[0].frames) == k_short_guide_t &&
+                           k_short_guide_t < short_geom.video_t,
+                       "shorter guide has fewer latent frames than target");
+        require_temporal_align_error(
+            [&] {
+              engine::check_render_compat(
+                  short_geom, long_plan,
+                  {.audio_mode = engine::AudioMode::generate, .temporal_align = model::TemporalAlignMode::clock});
+            },
+            "at least as long as --frames", "check_render_compat rejects shorter guide in windowed mode");
+        engine::Encoded encoded_short = encoded_long;
+        encoded_short.guides[0].t = k_short_guide_t;
+        encoded_short.guides[0].latent.resize(std::size_t(24) * k_short_guide_t * k_guide_latent_h * k_guide_latent_w);
+        const int short_ref_audio_t = short_geom.guides[0].audio.reference_t;
+        encoded_short.sound.guide_refs = {
+            {std::vector<float>(std::size_t(32) * 2 * short_ref_audio_t, 0.05f), short_ref_audio_t}};
+        require_temporal_align_error(
+            [&] { (void)engine::pack_windows(encoded_short, short_inputs, settings_clock, long_plan, false); },
+            "at least as long as --frames", "pack_windows rejects shorter guide temporal phase corruption");
+        const engine::WindowPlan single_long_plan =
+            engine::plan_windows(short_geom.video_t, short_geom.audio_t, short_geom.total_ref_audio_t(), 0, 0);
+        engine::check_render_compat(
+            short_geom, single_long_plan,
+            {.audio_mode = engine::AudioMode::generate, .temporal_align = model::TemporalAlignMode::clock});
+        const model::Request single_short_req = engine::pack(encoded_short, short_inputs, settings_clock);
+        check_full_grid(single_short_req.layout, find_seg(single_short_req.layout, Kind::ref_img, true),
+                        find_seg(single_short_req.layout, Kind::video), aligned_row, aligned_col,
+                        "single-pass shorter guide aligns prefix frames 1:1");
+
+        engine::Geometry scoped_w0_geom = long_geom;
+        scoped_w0_geom.guides[0].window_mask = std::uint64_t(1) << 0;
+        require_temporal_align_error(
+            [&] {
+              engine::check_render_compat(
+                  scoped_w0_geom, long_plan,
+                  {.audio_mode = engine::AudioMode::generate, .temporal_align = model::TemporalAlignMode::clock});
+            },
+            "every active window", "check_render_compat rejects :w0 window-scoped guide[0]");
+        engine::Geometry scoped_w1_geom = long_geom;
+        scoped_w1_geom.guides[0].window_mask = std::uint64_t(1) << 1;
+        require_temporal_align_error(
+            [&] {
+              engine::check_render_compat(
+                  scoped_w1_geom, long_plan,
+                  {.audio_mode = engine::AudioMode::generate, .temporal_align = model::TemporalAlignMode::clock});
+            },
+            "every active window", "check_render_compat rejects :w1 window-scoped guide[0]");
+        engine::Geometry scoped_all_geom = long_geom;
+        scoped_all_geom.guides[0].window_mask = (std::uint64_t(1) << long_plan.windows.size()) - 1;
+        engine::check_render_compat(
+            scoped_all_geom, long_plan,
+            {.audio_mode = engine::AudioMode::generate, .temporal_align = model::TemporalAlignMode::clock});
+
+        tela_video scoped_pair[2] = {long_guide, long_guide};
+        scoped_pair[0].window_mask = std::uint64_t(1) << 0;
+        tela_inputs scoped_multi_inputs = long_inputs;
+        scoped_multi_inputs.guides = scoped_pair, scoped_multi_inputs.guide_count = 2;
+        engine::Encoded encoded_scoped_multi = encoded_long;
+        encoded_scoped_multi.guides = {encoded_long.guides[0], encoded_long.guides[0]};
+        encoded_scoped_multi.sound.guide_refs = {encoded_long.sound.guide_refs[0], encoded_long.sound.guide_refs[0]};
+        const engine::WindowPackContext scoped_ctx =
+            engine::pack_windows(encoded_scoped_multi, scoped_multi_inputs, settings_clock, long_plan, false);
+        const auto w1_only_guide = find_seg(scoped_ctx.windows[1].layout, Kind::ref_img, true);
+        const auto w1_only_video = find_seg(scoped_ctx.windows[1].layout, Kind::video);
+        check::require(pos_of(scoped_ctx.windows[1].layout, w1_only_guide.begin)[0] <
+                           pos_of(scoped_ctx.windows[1].layout, w1_only_video.begin)[0],
+                       "window-scoped guide[0]:w0 never causes guide[1] to steal clock alignment in window 1");
+
+        // Redistribute in windowed mode: global timestamps & shorter guide allowed
+        engine::PackSettings settings_red_win = settings_off;
+        settings_red_win.temporal_align.mode = model::TemporalAlignMode::redistribute;
+        settings_red_win.temporal_align.mass = 0.8f;
+        settings_red_win.temporal_align.strength = 2.0f;
+        settings_red_win.temporal_align.cap = 10.0f;
+        settings_red_win.temporal_align.window_s = 0.2f;
+        engine::check_render_compat(
+            short_geom, long_plan,
+            {.audio_mode = engine::AudioMode::generate, .temporal_align = model::TemporalAlignMode::redistribute});
+
+        engine::Encoded encoded_long_mask = encoded_long;
+        const std::size_t cells_v = std::size_t(k_target_latent_h / 2) * std::size_t(k_target_latent_w / 2);
+        encoded_long_mask.temporal_align_mask.assign(std::size_t(k_long_video_t) * cells_v, 0.f);
+        for (int f = 0; f < k_long_video_t; ++f) {
+          encoded_long_mask.temporal_align_mask[std::size_t(f) * cells_v] = (f >= long_plan.windows[1].video_begin) ? 1.f : 0.f;
+        }
+        const engine::WindowPackContext red_windows =
+            engine::pack_windows(encoded_long_mask, long_inputs, settings_red_win, long_plan, false);
+        check::require(red_windows.windows.size() >= 2 && red_windows.windows[0].temporal_align.is_redistribute() &&
+                           red_windows.windows[1].temporal_align.is_redistribute(),
+                       "windowed redistribute builds TemporalAlign for every window");
+        const auto& w0_ta = red_windows.windows[0].temporal_align;
+        const auto& w1_ta = red_windows.windows[1].temporal_align;
+        // Global timestamps: diagonal (q==k) on window 1 has dt == 0 => penalty == 0, while window 1 frame 0 vs 1
+        // uses global index video_begin (5-token aligned) matching window 0's phase!
+        check::require(w1_ta.penalty_log2[0] == 0.f &&
+                           std::fabs(w1_ta.penalty_log2[std::size_t(w1_ta.key_bins) + 1]) < 1e-6f &&
+                           w0_ta.penalty_log2.size() == std::size_t(w0_ta.query_bins) * std::size_t(w0_ta.key_bins),
+                       "windowed redistribute uses global latent frame timestamps");
+        const auto w1_vseg = find_seg(red_windows.windows[1].layout, Kind::video);
+        const int w1_r0 = red_windows.windows[1].layout.engine_row[std::size_t(w1_vseg.begin)];
+        const int w1_r1 = red_windows.windows[1].layout.engine_row[std::size_t(w1_vseg.begin + 1)];
+        check::require(std::fabs(w1_ta.cond.mass_log2[std::size_t(w1_r0)] - std::log2(0.02f)) < 1e-5f &&
+                           std::fabs(w1_ta.cond.mass_log2[std::size_t(w1_r1)] - std::log2(0.8f)) < 1e-5f,
+                       "windowed redistribute slices temporal_align_mask to each window's video tokens");
+      }
+
+      // Redistribute unit checks: timestamps, penalty math, native RoPE preservation,
+      // dense / PCRG / CFG + keyframe_until / mask mapping / >8 span greedy merge.
+      {
+        check::require(std::fabs(engine::latent_frame_time_s(0) - 0.0) < 1e-12 &&
+                           std::fabs(engine::latent_frame_time_s(1) - 2.5 / 24.0) < 1e-12 &&
+                           std::fabs(engine::latent_frame_time_s(5) - 17.0 / 24.0) < 1e-12 &&
+                           std::fabs(engine::latent_frame_time_s(6) - 19.5 / 24.0) < 1e-12,
+                       "latent_frame_time_s matches MiniMax-H3 {1,4,4,4,4} midpoint timestamps at 24 fps");
+
+        model::TemporalAlignSpec sp{};
+        sp.mode = model::TemporalAlignMode::redistribute;
+        sp.strength = 2.0f, sp.cap = 10.0f, sp.window_s = 0.2f;
+        const std::vector<float> pen = engine::make_temporal_penalty_log2(0, 7, 0, 7, sp);
+        constexpr double k_log2_e = 1.44269504088896340736;
+        check::require(pen.size() == 49 && pen[0] == 0.f && pen[1] == 0.f,
+                       "penalty is 0 within window_s=0.2s (dt=0.104s)");
+        const double dt_0_6 = engine::latent_frame_time_s(6) - engine::latent_frame_time_s(0);
+        const double ex_0_6 = std::max(0.0, dt_0_6 - 0.2);
+        const double want_0_6 = std::min(2.0 * (ex_0_6 / 0.25) * (ex_0_6 / 0.25), 10.0) * k_log2_e;
+        check::require(std::fabs(double(pen[6]) - want_0_6) < 1e-5,
+                       "quadratic penalty matches exact double formula converted to log2");
+        sp.strength = 0.f;
+        check::require(engine::make_temporal_penalty_log2(0, 7, 0, 7, sp).empty(),
+                       "strength=0 produces empty penalty_log2 (Pass 1 skip)");
+
+        engine::PackSettings settings_red = settings_off;
+        settings_red.temporal_align.mode = model::TemporalAlignMode::redistribute;
+        settings_red.temporal_align.mass = 0.8f;
+        settings_red.temporal_align.strength = 2.0f;
+        settings_red.temporal_align.cap = 10.0f;
+        settings_red.temporal_align.window_s = 0.2f;
+        settings_red.temporal_align.inside_mass = 0.0f;
+
+        engine::Encoded encoded_red = encoded_base;
+        const int v_cells = (k_target_latent_h / 2) * (k_target_latent_w / 2);
+        encoded_red.temporal_align_mask.assign(std::size_t(k_video_t) * v_cells, 0.f);
+        encoded_red.temporal_align_mask[0] = 1.0f;  // inside => mass=0 => -inf
+        encoded_red.temporal_align_mask[1] = 0.5f;  // halfway => mass=0.4
+        const model::Request req_red = engine::pack(encoded_red, align_inputs, settings_red);
+        check::require(req_red.layout.positions == request_off.layout.positions,
+                       "redistribute keeps native H3 RoPE positions bit-identical to off");
+        check::require(req_red.temporal_align.is_redistribute() &&
+                           req_red.temporal_align.query_bins == k_video_t &&
+                           req_red.temporal_align.key_bins == k_video_t &&
+                           req_red.temporal_align.cond.key_span_count == 1,
+                       "redistribute packs exact query/key bins and single contiguous span for dense guide");
+        const auto vseg = find_seg(req_red.layout, Kind::video);
+        const int vr0 = req_red.layout.engine_row[std::size_t(vseg.begin)];
+        const int vr1 = req_red.layout.engine_row[std::size_t(vseg.begin + 1)];
+        const int vr2 = req_red.layout.engine_row[std::size_t(vseg.begin + 2)];
+        check::require(std::isinf(req_red.temporal_align.cond.mass_log2[std::size_t(vr0)]) &&
+                           req_red.temporal_align.cond.mass_log2[std::size_t(vr0)] < 0.f &&
+                           std::fabs(req_red.temporal_align.cond.mass_log2[std::size_t(vr1)] - std::log2(0.4f)) < 1e-5f &&
+                           std::fabs(req_red.temporal_align.cond.mass_log2[std::size_t(vr2)] - std::log2(0.8f)) < 1e-5f,
+                       "temporal_align_mask maps 1.0->-inf, 0.5->log2(0.4), 0.0->log2(0.8)");
+
+        // PCRG split guide (Kind::cond + Kind::ref_img) => 2 disjoint spans covering every kept guide token
+        engine::Encoded encoded_pcrg_red = encoded_base;
+        const int g_cells = (k_guide_latent_h / 2) * (k_guide_latent_w / 2);
+        const std::size_t g_total = std::size_t(k_video_t) * g_cells;
+        encoded_pcrg_red.guides[0].keep.assign(g_total, 1);
+        encoded_pcrg_red.guides[0].cache.assign(g_total, 0);
+        for (std::size_t i = 0; i < g_total; ++i) encoded_pcrg_red.guides[0].cache[i] = std::uint8_t(i & 1u);
+        const model::Request req_pcrg_red = engine::pack(encoded_pcrg_red, align_inputs, settings_red);
+        int guide_keys = 0;
+        for (std::int32_t kb : req_pcrg_red.temporal_align.cond.key_bin)
+          if (kb >= 0) ++guide_keys;
+        check::require(req_pcrg_red.temporal_align.is_redistribute() &&
+                           req_pcrg_red.temporal_align.cond.key_span_count == 2 &&
+                           guide_keys == int(g_total),
+                       "redistribute tracks split PCRG guide tokens across both Kind::cond and Kind::ref_img spans");
+
+        // CFG + keyframe_until builds all 4 TemporalAlignLayouts and mass maps
+        engine::Encoded encoded_cfg_red = encoded_red;
+        engine::Keyframe kf{};
+        kf.frame_index = 0, kf.t = 1, kf.h = k_target_latent_h, kf.w = k_target_latent_w;
+        kf.latent.assign(std::size_t(24) * k_target_latent_h * k_target_latent_w, 0.15f);
+        encoded_cfg_red.keyframes = {kf};
+        tela_inputs cfg_red_in = align_inputs;
+        cfg_red_in.cfg_scale = 2.0f;
+        engine::PackSettings settings_cfg_red = settings_red;
+        settings_cfg_red.keyframe_until = 0.7f;
+        const model::Request req_cfg_red = engine::pack(encoded_cfg_red, cfg_red_in, settings_cfg_red);
+        check::require(req_cfg_red.temporal_align.cond.active() && req_cfg_red.temporal_align.no_kf.active() &&
+                           req_cfg_red.temporal_align.uncond.active() &&
+                           req_cfg_red.temporal_align.uncond_no_kf.active() &&
+                           req_cfg_red.temporal_align.no_kf.mass_log2.size() ==
+                               std::size_t(req_cfg_red.layout_no_kf.rows) &&
+                           req_cfg_red.temporal_align.uncond.mass_log2.size() ==
+                               std::size_t(req_cfg_red.layout_uncond.rows) &&
+                           req_cfg_red.temporal_align.uncond_no_kf.mass_log2.size() ==
+                               std::size_t(req_cfg_red.layout_uncond_no_kf.rows),
+                       "redistribute builds cond/no_kf/uncond/uncond_no_kf layouts and mass maps");
+
+        // Greedy span merge when fragmented guide tokens produce > k_max_redistribute_spans (8) raw runs
+        {
+          constexpr int k_rows = 40;
+          layout::Layout frag_lay;
+          frag_lay.rows = k_rows;
+          frag_lay.engine_row.resize(k_rows);
+          for (int i = 0; i < k_rows; ++i) frag_lay.engine_row[std::size_t(i)] = i;
+          frag_lay.segments.push_back(
+              {.begin = 0, .end = 4, .kind = Kind::video, .t = 2, .h = 1, .w = 2, .is_sparse = false});
+          std::vector<std::int32_t> frag_raw(k_rows, -1);
+          for (int run = 0; run < 11; ++run) frag_raw[std::size_t(5 + run * 3)] = run % 2;
+          const model::TemporalAlignLayout merged = engine::make_temporal_align_layout(frag_lay, frag_raw, 2);
+          check::require(merged.key_span_count == attn::k_max_redistribute_spans,
+                         "make_temporal_align_layout merges >8 guide runs down to k_max_redistribute_spans");
+          for (int s = 1; s < merged.key_span_count; ++s) {
+            check::require(merged.key_spans[std::size_t(s - 1)].end < merged.key_spans[std::size_t(s)].begin,
+                           "merged key_spans remain strictly sorted and disjoint");
+          }
+          for (int e = 0; e < k_rows; ++e) {
+            if (merged.key_bin[std::size_t(e)] < 0) continue;
+            bool covered = false;
+            for (int s = 0; s < merged.key_span_count; ++s) {
+              const auto sp = merged.key_spans[std::size_t(s)];
+              if (e >= sp.begin && e < sp.end) covered = true;
+            }
+            check::require(covered, "merged key_spans cover every guide key_bin[e] >= 0");
+          }
+        }
+      }
+
+      tela_inputs no_guide_inputs = align_inputs;
+      no_guide_inputs.guides = nullptr, no_guide_inputs.guide_count = 0;
+      const engine::Geometry no_guide_geom = engine::geometry(no_guide_inputs, settings_clock);
+      const engine::WindowPlan no_guide_plan =
+          engine::plan_windows(no_guide_geom.video_t, no_guide_geom.audio_t, 0, 0, 0);
+      require_temporal_align_error(
+          [&] {
+            engine::check_render_compat(
+                no_guide_geom, no_guide_plan,
+                {.audio_mode = engine::AudioMode::generate, .temporal_align = model::TemporalAlignMode::clock});
+          },
+          "guide video", "check_render_compat rejects --temporal-align clock without a guide video");
+      require_temporal_align_error(
+          [&] {
+            engine::check_render_compat(
+                no_guide_geom, no_guide_plan,
+                {.audio_mode = engine::AudioMode::generate, .temporal_align = model::TemporalAlignMode::redistribute});
+          },
+          "guide video", "check_render_compat rejects --temporal-align redistribute without a guide video");
+
+      engine::PackSettings settings_facefix = settings_clock;
+      settings_facefix.is_facefix = true;
+      check::require(check::error_of([&] { (void)engine::geometry(align_inputs, settings_facefix); })
+                             .find("temporal-align") != std::string::npos,
+                     "geometry rejects --facefix with --temporal-align clock");
+      settings_facefix.temporal_align.mode = model::TemporalAlignMode::redistribute;
+      check::require(check::error_of([&] { (void)engine::geometry(align_inputs, settings_facefix); })
+                             .find("temporal-align") != std::string::npos,
+                     "geometry rejects --facefix with --temporal-align redistribute");
     }
   });
 }

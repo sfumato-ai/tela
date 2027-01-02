@@ -20,6 +20,7 @@ struct PackedWindow {
   std::vector<float> cond_video;
   std::vector<float> cond_audio;
   std::vector<__nv_bfloat16> text;
+  model::TemporalAlign temporal_align;
 };
 
 struct WindowPackContext {
@@ -82,6 +83,7 @@ struct RenderCompat {
   int steps = 0;
   int stop_after_step = 0;
   bool has_guidance = false;
+  model::TemporalAlignMode temporal_align = model::TemporalAlignMode::off;
   std::span<const engine::GuideClipSpec> guide_clips = {};
 };
 
@@ -96,5 +98,16 @@ int resolve_guide_frame_index(int frame_index, int total_frames, int guide_frame
 void validate_mask_bridge_span(int resolved_frame_index, int guide_frames, int total_frames, bool has_audio);
 
 layout::Layout build_uncond_layout(const layout::Layout& cond_layout, const Prompt& prompt_neg);
+
+double latent_frame_time_s(int global_latent_t) noexcept;
+
+std::vector<float> make_temporal_penalty_log2(int video_begin, int video_len, int guide_begin, int guide_len,
+                                              const model::TemporalAlignSpec& spec);
+
+model::TemporalAlignLayout make_temporal_align_layout(const layout::Layout& layout,
+                                                      std::span<const std::int32_t> guide0_raw_frames, int video_t);
+
+std::vector<float> make_temporal_mass_log2(const layout::Layout& layout, std::span<const float> patch_mask,
+                                           float outside_mass, float inside_mass);
 
 }

@@ -400,6 +400,59 @@ void test_int8_and_step_head_mutations(const gpu::Facts& facts, cudaStream_t str
     dit.model.weights.head.video_basis.scale = 2.0f;
     run_mutation_check(dit.model, req, attn_on, attn_off, basis_r1, stream, "StepHead::video_basis.scale", true);
   }
+
+  {
+    int dummy = 0;
+    auto noop_eager = [](void*, bool) {};
+    auto check_ta_miss = [&](const char* label, auto&& mutate) {
+      mutate();
+      perf::RunScope scope;
+      dispatch_dit_blocks(dit.model, req, 0, 2, 1.0f, attn_on, stream, +noop_eager, &dummy);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      require(perf::state().snapshot().graph.captures == 1,
+              std::string("RedistributeGraphKey missed mutation on ") + label);
+    };
+    const auto base_ptr = reinterpret_cast<std::uintptr_t>(dit.model.weights.blocks[0].qkv.codes);
+    auto& ta = dit.model.buffers.ta_plan;
+    ta.query_bin = reinterpret_cast<const std::int32_t*>(base_ptr + 576);
+    ta.key_bin = reinterpret_cast<const std::int32_t*>(base_ptr + 640);
+    ta.penalty_log2 = reinterpret_cast<const float*>(base_ptr + 704);
+    ta.mass_log2 = reinterpret_cast<const float*>(base_ptr + 768);
+    ta.query_bins = 4;
+    ta.key_bins = 4;
+    ta.key_span_count = 1;
+    ta.key_spans[0] = {0, 4};
+    ta.default_mass_log2 = -0.321928f;
+    {
+      perf::RunScope scope;
+      dispatch_dit_blocks(dit.model, req, 0, 2, 1.0f, attn_on, stream, +noop_eager, &dummy);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      require(perf::state().snapshot().graph.captures == 0,
+              "first active ta_plan call warms attn_redistribute WarmShapeKey");
+    }
+    check_ta_miss("buffers.ta_plan.initial_capture", [] {});
+    check_ta_miss("buffers.ta_plan.query_bin", [&] {
+      ta.query_bin = reinterpret_cast<const std::int32_t*>(base_ptr + 592);
+    });
+    check_ta_miss("buffers.ta_plan.key_bin", [&] {
+      ta.key_bin = reinterpret_cast<const std::int32_t*>(base_ptr + 656);
+    });
+    check_ta_miss("buffers.ta_plan.penalty_log2", [&] {
+      ta.penalty_log2 = reinterpret_cast<const float*>(base_ptr + 720);
+    });
+    check_ta_miss("buffers.ta_plan.mass_log2", [&] {
+      ta.mass_log2 = reinterpret_cast<const float*>(base_ptr + 784);
+    });
+    check_ta_miss("buffers.ta_plan.query_bins", [&] { ta.query_bins = 5; });
+    check_ta_miss("buffers.ta_plan.key_bins", [&] { ta.key_bins = 5; });
+    check_ta_miss("buffers.ta_plan.key_spans[0]", [&] { ta.key_spans[0] = {0, 5}; });
+    check_ta_miss("buffers.ta_plan.key_span_count", [&] {
+      ta.key_span_count = 2;
+      ta.key_spans[1] = {6, 8};
+    });
+    check_ta_miss("buffers.ta_plan.default_mass_log2", [&] { ta.default_mass_log2 = -1.0f; });
+    ta = {};
+  }
   if (dit.model.graph_cache) dit.model.graph_cache->clear(stream, true);
 }
 

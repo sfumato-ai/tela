@@ -207,6 +207,64 @@ void apply_audio(Options& options, std::string_view key, std::string_view value)
   options.has_explicit_audio_mode = true;
 }
 
+TemporalAlignSpec parse_temporal_align(std::string_view key, std::string_view value) {
+  const std::string low = ascii_lower(trim(value));
+  constexpr const char* k_usage =
+      "wanted off, clock, or redistribute[:mass=<0..4>][:strength=<0..1e6>][:cap=<0..100>][:window=<0..60>][:inside-mass=<0..4>]";
+  if (low.empty()) fail(key, value, k_usage);
+  const std::vector<std::string_view> tokens = split(low, ':');
+  const std::string_view head = trim(tokens[0]);
+  if (head == "off" || head == "none") {
+    if (tokens.size() > 1) fail(key, value, "'off' takes no modifiers");
+    return {};
+  }
+  if (head == "clock") {
+    if (tokens.size() > 1) fail(key, value, "'clock' takes no modifiers");
+    TemporalAlignSpec spec;
+    spec.mode = TemporalAlignMode::clock;
+    return spec;
+  }
+  if (head != "redistribute" && head != "on") fail(key, value, k_usage);
+  TemporalAlignSpec spec;
+  spec.mode = TemporalAlignMode::redistribute;
+  bool seen_mass = false, seen_strength = false, seen_cap = false, seen_window = false, seen_inside_mass = false;
+  for (std::size_t ti = 1; ti < tokens.size(); ++ti) {
+    const std::string_view tok = trim(tokens[ti]);
+    if (tok.empty()) fail(key, value, "empty modifier after ':'");
+    const std::size_t eq = tok.find('=');
+    if (eq == std::string_view::npos || eq == 0 || eq + 1 == tok.size())
+      fail(key, value, "modifier '" + std::string(tok) + "' must be key=value");
+    const std::string_view k = trim(tok.substr(0, eq));
+    const float v = number<float>(key, value, trim(tok.substr(eq + 1)));
+    if (!std::isfinite(v)) fail(key, value, "modifier '" + std::string(k) + "' must be finite");
+    if (k == "mass") {
+      if (seen_mass) fail(key, value, "duplicate 'mass' modifier");
+      if (!(v >= 0.f && v <= 4.f)) fail(key, value, "mass must be in [0, 4]");
+      spec.mass = v, seen_mass = true;
+    } else if (k == "strength") {
+      if (seen_strength) fail(key, value, "duplicate 'strength' modifier");
+      if (!(v >= 0.f && v <= 1e6f)) fail(key, value, "strength must be in [0, 1e6]");
+      spec.strength = v, seen_strength = true;
+    } else if (k == "cap") {
+      if (seen_cap) fail(key, value, "duplicate 'cap' modifier");
+      if (!(v >= 0.f && v <= 100.f)) fail(key, value, "cap must be in [0, 100]");
+      spec.cap = v, seen_cap = true;
+    } else if (k == "window") {
+      if (seen_window) fail(key, value, "duplicate 'window' modifier");
+      if (!(v >= 0.f && v <= 60.f)) fail(key, value, "window must be in [0, 60]");
+      spec.window_s = v, seen_window = true;
+    } else if (k == "inside-mass" || k == "inside_mass") {
+      if (seen_inside_mass) fail(key, value, "duplicate 'inside-mass' modifier");
+      if (!(v >= 0.f && v <= 4.f)) fail(key, value, "inside-mass must be in [0, 4]");
+      spec.inside_mass = v, seen_inside_mass = true;
+    } else {
+      fail(key, value,
+           "unknown modifier '" + std::string(k) + "' (expected mass, strength, cap, window, or inside-mass)");
+    }
+  }
+  return spec;
+}
+
 bool apply_h3_only_option(Options& options, std::string_view key, std::string_view value, ParseState& state) {
   if (key == "video-vae") {
     set_path(options.video_vae, key, value);
@@ -345,6 +403,10 @@ bool apply_h3_only_option(Options& options, std::string_view key, std::string_vi
     options.codec_opsd.is_vlm_drop = toggle(key, value);
   } else if (key == "remake") {
     options.pack.is_remake = toggle(key, value);
+  } else if (key == "temporal-align") {
+    options.pack.temporal_align = parse_temporal_align(key, value);
+  } else if (key == "temporal-align-mask") {
+    options.temporal_align_mask = engine::inpaint::parse_mask_spec(key, value);
   } else if (key == "pins") {
     options.pack.pins.clear();
     std::string low = ascii_lower(trim(value));
@@ -508,6 +570,8 @@ std::span<const engine::OptionDef> option_defs() noexcept {
       {"extend", K::media_input, H::upload_only, R::none, nullptr, true, false, false, true},
       {"ref-vlm-drop", K::flag, H::allow},
       {"remake", K::flag, H::allow},
+      {"temporal-align", K::text, H::allow},
+      {"temporal-align-mask", K::media_input, H::upload_only},
       {"pins", K::text, H::allow},
       {"keyframe-until", K::number, H::allow},
       {"canvas", K::media_input, H::upload_only, R::edit_canvas, nullptr, false, false, false, true},
@@ -868,6 +932,8 @@ void check_spectral(const Options& options) {
   if (options.pack.guidance.needs_cfg()) conflict("guidance");
   if (options.pack.guidance.has_slg()) conflict("slg");
   if (options.pack.is_remake) conflict("remake");
+  if (options.pack.temporal_align.active()) conflict("temporal-align");
+  if (!options.temporal_align_mask.empty()) conflict("temporal-align-mask");
   if (options.pack.diff_diffusion == engine::DiffDiffusion::on) conflict("diff-diffusion");
   if (!options.canvas.empty()) conflict("canvas");
   if (!options.mask.empty()) conflict("mask");
@@ -901,6 +967,21 @@ void check_early_stop(const Options& options) {
     throw engine::ValidationError("stop-preview: needs an early stop, pass --stop-after-step <k>", "stop-preview");
   if (!options.is_decode)
     throw engine::ValidationError("stop-preview: cannot be combined with --decode=off", "stop-preview");
+}
+
+void check_temporal_align(const Options& options) {
+  if (options.pack.temporal_align.active() && options.pack.is_facefix)
+    throw engine::ValidationError("temporal-align: cannot be combined with --facefix", "temporal-align");
+  if (!options.temporal_align_mask.empty() && !options.pack.temporal_align.is_redistribute())
+    throw engine::ValidationError(
+        "temporal-align-mask: requires --temporal-align redistribute (or on)", "temporal-align-mask");
+  if (options.pack.temporal_align.is_redistribute() && options.pack.temporal_align.inside_mass.has_value() &&
+      options.temporal_align_mask.empty())
+    throw engine::ValidationError(
+        "temporal-align: :inside-mass requires --temporal-align-mask <path>", "temporal-align");
+  if (options.pack.temporal_align.is_redistribute() && !options.save_request.empty())
+    throw engine::ValidationError(
+        "save-request: cannot be combined with --temporal-align redistribute", "save-request");
 }
 
 }
@@ -948,6 +1029,7 @@ Options parse(const engine::Options& common, bool dedupe_loras) {
   if (!common.has_explicit_preload_codecs) opts.is_preload_codecs = common.is_preload_codecs;
   opts.is_oneshot = common.is_oneshot;
   check_early_stop(opts);
+  check_temporal_align(opts);
   check_spectral(opts);
   return opts;
 }
@@ -957,6 +1039,7 @@ Options parse(std::span<const std::string_view> pairs, Options options) {
   for (const std::string_view pair : pairs) apply_h3_pair(options, pair, state);
   engine::dedupe_loras(options.loras, options.auto_preset_lora_count, false);
   check_early_stop(options);
+  check_temporal_align(options);
   return options;
 }
 

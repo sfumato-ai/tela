@@ -386,6 +386,8 @@ struct PackedGuide {
   bool pcrg_active = false;
   std::span<const std::uint8_t> pcrg_keep;
   std::span<const std::uint8_t> pcrg_cache;
+  bool align_clock = false;
+  bool is_guide0 = false;
 };
 
 struct PackedSheet {
@@ -398,6 +400,16 @@ struct PackedAudio {
   int steps = 0;
   std::span<const float> rows;
 };
+
+Frame aligned_guide_frame(const Frame& guide, const Frame& target) {
+  const int target_h = target.rows * patch, target_w = target.cols * patch;
+  const int guide_h = guide.rows * patch, guide_w = guide.cols * patch;
+  const double target_aspect = double(target_w) / double(target_h);
+  const double guide_aspect = double(guide_w) / double(guide_h);
+  if (std::abs(guide_aspect / target_aspect - 1.0) > 0.15) return guide;
+  return {guide.rows, guide.cols, layout::aligned_spatial_axis(target_h, target_h, target_w, guide_h),
+          layout::aligned_spatial_axis(target_w, target_h, target_w, guide_w)};
+}
 
 struct SequenceSlice {
   const Prompt& prompt;
@@ -417,7 +429,33 @@ struct PackedSequence {
   layout::Layout layout;
   std::vector<float> cond_video;
   std::vector<float> cond_audio;
+  std::vector<std::int32_t> guide0_raw_frames;
 };
+
+void append_guide_raw_frames(std::vector<std::int32_t>& dst, int t, const Frame& f, std::span<const std::uint8_t> keep) {
+  std::size_t idx = 0;
+  for (int k = 0; k < t; ++k) {
+    for (int i = 0; i < f.rows; ++i) {
+      for (int j = 0; j < f.cols; ++j, ++idx) {
+        if (keep.empty() || keep[idx]) dst.push_back(k);
+      }
+    }
+  }
+}
+
+float safe_mass_log2(float mass) noexcept {
+  return mass > 0.f ? std::log2(mass) : -std::numeric_limits<float>::infinity();
+}
+
+std::vector<std::int32_t> remap_raw_frames_for_uncond(std::span<const std::int32_t> cond_raw, int cond_text_rows,
+                                                      int neg_text_rows) {
+  if (cond_raw.empty()) return {};
+  if (cond_text_rows < 0 || neg_text_rows < 0 || std::size_t(cond_text_rows) > cond_raw.size())
+    fail("pack: invalid text row counts while remapping guide frames for CFG");
+  std::vector<std::int32_t> out(std::size_t(neg_text_rows), -1);
+  out.insert(out.end(), cond_raw.begin() + cond_text_rows, cond_raw.end());
+  return out;
+}
 
 double refmod_time_span(const PackedRefMod& rm) {
   if (rm.kind == refmod::Kind::image) return 1.0;
@@ -429,22 +467,24 @@ PackedSequence build_sequence(const SequenceSlice& s, bool build_cond = true) {
   const int text_rows = presented_rows(s.prompt);
   Sequence seq;
   std::vector<float> cond_video, cond_audio;
+  std::vector<std::int32_t> guide0_raw;
   seq.text(s.prompt);
 
+  const double remake_guide_cursor = double(text_rows) + s.rope_shift;
   double sheets_cursor = double(text_rows);
   std::vector<double> guide_cursors;
-  guide_cursors.reserve(s.guides.size());
   double sa_cursor = 0.0, refmod_cursor = 0.0;
   if (s.is_remake) {
-    const double guide_span = s.guides.empty() ? 0.0 : time_span(s.guides[0].t);
-    if (!s.guides.empty()) guide_cursors.push_back(double(text_rows) + s.rope_shift);
-    sheets_cursor = double(text_rows) + s.rope_shift + guide_span;
+    const double guide_span = (!s.guides.empty() && !s.guides[0].align_clock) ? time_span(s.guides[0].t) : 0.0;
+    sheets_cursor = remake_guide_cursor + guide_span;
     refmod_cursor = sheets_cursor + double(s.sheets.size());
   } else {
+    guide_cursors.reserve(s.guides.size());
     double cursor = double(text_rows) + double(s.sheets.size()) + s.rope_shift;
     for (const PackedGuide& pg : s.guides) {
       guide_cursors.push_back(cursor);
-      cursor += std::max(pg.ref_audio_t > 0 ? double(pg.ref_audio_t) : 0.0, time_span(pg.t));
+      const double video_span = pg.align_clock ? 0.0 : time_span(pg.t);
+      cursor += std::max(pg.ref_audio_t > 0 ? double(pg.ref_audio_t) : 0.0, video_span);
     }
     sa_cursor = cursor;
     for (const PackedAudio& pa : s.standalone_audios)
@@ -454,6 +494,13 @@ PackedSequence build_sequence(const SequenceSlice& s, bool build_cond = true) {
   double refmod_span = 0.0;
   for (const PackedRefMod& rm : s.refmods) refmod_span += refmod_time_span(rm);
   const double target_cursor = refmod_cursor + refmod_span;
+  auto guide_video_cursor = [&](std::size_t gi) -> double {
+    if (s.guides[gi].align_clock) return target_cursor;
+    return s.is_remake ? remake_guide_cursor : guide_cursors[gi];
+  };
+  auto guide_video_frame = [&](const PackedGuide& pg) -> Frame {
+    return pg.align_clock ? aligned_guide_frame(pg.frame, s.target) : pg.frame;
+  };
 
   for (const PackedKeyframe& kf : s.keyframes) {
     const double cond_t = target_cursor + k_frame_rescale * double(kf.frame_index);
@@ -471,7 +518,9 @@ PackedSequence build_sequence(const SequenceSlice& s, bool build_cond = true) {
     for (std::size_t gi = 0; gi < s.guides.size(); ++gi) {
       const PackedGuide& pg = s.guides[gi];
       if (pg.pcrg_active && count_kept(pg.pcrg_keep) > 0) {
-        seq.video_sparse(Kind::cond, pg.t, pg.frame, guide_cursors[gi], pg.pcrg_keep, false);
+        if (pg.is_guide0) guide0_raw.resize(std::size_t(seq.rows), -1);
+        seq.video_sparse(Kind::cond, pg.t, guide_video_frame(pg), guide_video_cursor(gi), pg.pcrg_keep, false);
+        if (pg.is_guide0) append_guide_raw_frames(guide0_raw, pg.t, pg.frame, pg.pcrg_keep);
         if (build_cond) append_filtered(cond_video, pg.rows, pg.pcrg_keep);
       }
     }
@@ -491,7 +540,9 @@ PackedSequence build_sequence(const SequenceSlice& s, bool build_cond = true) {
     const bool has_pcrg_cache = pcrg_on && count_kept(pg.pcrg_cache) > 0;
     if (pcrg_on && !has_pcrg_cache) return;
     const std::span<const std::uint8_t> tail = pcrg_on ? pg.pcrg_cache : pg.keep;
-    seq.video_sparse(Kind::ref_img, pg.t, pg.frame, guide_cursors[gi], tail, pcrg_on);
+    if (pg.is_guide0) guide0_raw.resize(std::size_t(seq.rows), -1);
+    seq.video_sparse(Kind::ref_img, pg.t, guide_video_frame(pg), guide_video_cursor(gi), tail, pcrg_on);
+    if (pg.is_guide0) append_guide_raw_frames(guide0_raw, pg.t, pg.frame, tail);
     if (build_cond) append_filtered(cond_video, pg.rows, tail);
   };
 
@@ -529,8 +580,10 @@ PackedSequence build_sequence(const SequenceSlice& s, bool build_cond = true) {
   }
   if (s.audio_t > 0) seq.audio(Kind::audio, s.audio_t, target_cursor, s.target.col_at.front(), s.target.col_at.back());
   seq.video(Kind::video, s.video_t, s.target, target_cursor);
+  if (!guide0_raw.empty()) guide0_raw.resize(std::size_t(seq.rows), -1);
 
-  return {layout::regroup(seq.segments, seq.positions, s.prompt.tags), std::move(cond_video), std::move(cond_audio)};
+  return {layout::regroup(seq.segments, seq.positions, s.prompt.tags), std::move(cond_video), std::move(cond_audio),
+          std::move(guide0_raw)};
 }
 
 std::vector<std::vector<float>> build_refmod_rows(std::span<const RefModBlock> refmods, float visual_aug,
@@ -863,11 +916,14 @@ model::Request pack(const Encoded& e, const tela_inputs& inputs, const PackSetti
 
   std::vector<PackedGuide> packed_guides;
   packed_guides.reserve(p.guides.size());
+  int guide0_t = 0;
   for (std::size_t gi = 0; gi < p.guides.size(); ++gi) {
     if (p.g.guides[gi].is_prompt_only) continue;
     const PreparedGuide& pg = p.guides[gi];
+    if (gi == 0) guide0_t = pg.t;
     packed_guides.push_back({pg.frame, pg.t, pg.rows, pg.keep, pg.ref_audio_t, pg.ref_audio_rows,
-                             pg.pcrg.active, pg.pcrg.keep_only, pg.pcrg.cache_only});
+                             pg.pcrg.active, pg.pcrg.keep_only, pg.pcrg.cache_only,
+                             settings.temporal_align.is_clock() && gi == 0, gi == 0});
   }
 
   const std::vector<PackedAudio> packed_sa = standalone_audio_views(p);
@@ -904,15 +960,46 @@ model::Request pack(const Encoded& e, const tela_inputs& inputs, const PackSetti
   r.layout = std::move(packed.layout);
   r.cond_video = std::move(packed.cond_video);
   r.cond_audio = std::move(packed.cond_audio);
+  std::vector<std::int32_t> no_kf_guide0_raw;
   if (!packed_kfs.empty() && settings.keyframe_until > 0.f) {
     SequenceSlice no_kf_slice = base_slice;
     no_kf_slice.keyframes = {};
-    r.layout_no_kf = build_sequence(no_kf_slice, false).layout;
+    PackedSequence no_kf_packed = build_sequence(no_kf_slice, false);
+    r.layout_no_kf = std::move(no_kf_packed.layout);
+    no_kf_guide0_raw = std::move(no_kf_packed.guide0_raw_frames);
     r.keyframe_until = settings.keyframe_until;
     r.cond_video_no_kf_rows = cond_v_kf_rows;
     r.cond_audio_no_kf_rows = cond_a_kf_rows;
   }
   init_request_noise(r, e, p.g, p.eff_audio, inputs, settings, true);
+  if (settings.temporal_align.is_redistribute() && guide0_t > 0 && !packed.guide0_raw_frames.empty()) {
+    model::TemporalAlign& ta = r.temporal_align;
+    ta.spec = settings.temporal_align;
+    ta.query_bins = p.g.video_t;
+    ta.key_bins = guide0_t;
+    ta.default_mass_log2 = safe_mass_log2(ta.spec.mass);
+    ta.penalty_log2 = make_temporal_penalty_log2(0, p.g.video_t, 0, guide0_t, ta.spec);
+    const float in_mass = ta.spec.effective_inside_mass();
+    auto make_branch = [&](const layout::Layout& lay, std::span<const std::int32_t> raw_frames) {
+      model::TemporalAlignLayout out = make_temporal_align_layout(lay, raw_frames, p.g.video_t);
+      if (!e.temporal_align_mask.empty())
+        out.mass_log2 = make_temporal_mass_log2(lay, e.temporal_align_mask, ta.spec.mass, in_mass);
+      return out;
+    };
+    ta.cond = make_branch(r.layout, packed.guide0_raw_frames);
+    if (r.layout_no_kf.rows > 0 && !no_kf_guide0_raw.empty())
+      ta.no_kf = make_branch(r.layout_no_kf, no_kf_guide0_raw);
+    if (r.has_cfg()) {
+      const int cond_text = int(e.prompt.tags.size());
+      const int neg_text = int(e.prompt_neg.tags.size());
+      ta.uncond = make_branch(r.layout_uncond,
+                              remap_raw_frames_for_uncond(packed.guide0_raw_frames, cond_text, neg_text));
+      if (r.layout_uncond_no_kf.rows > 0 && !no_kf_guide0_raw.empty()) {
+        ta.uncond_no_kf = make_branch(r.layout_uncond_no_kf,
+                                      remap_raw_frames_for_uncond(no_kf_guide0_raw, cond_text, neg_text));
+      }
+    }
+  }
   return r;
 }
 
@@ -964,7 +1051,8 @@ namespace {
 
 PackedWindow pack_single_window(const PreparedInputs& p, const Encoded& e, std::span<const PackedRefMod> refmods,
                                 const WindowPlan& plan, std::size_t wi, std::span<const Prompt> window_prompts,
-                                bool is_window_rope_global, std::vector<int>& first_sparse_kept) {
+                                bool is_window_rope_global, const model::TemporalAlignSpec& temporal_align,
+                                std::vector<int>& first_sparse_kept) {
   const Window& win = plan.windows[wi];
   const bool is_windowed = plan.is_windowed(), is_last = wi + 1 == plan.windows.size();
   const Prompt& win_prompt = window_prompts.empty() ? e.prompt : window_prompts[wi];
@@ -986,13 +1074,23 @@ PackedWindow pack_single_window(const PreparedInputs& p, const Encoded& e, std::
   win_guide_audio_bufs.reserve(p.guides.size());
   std::vector<PackedGuide> win_guides;
   win_guides.reserve(p.guides.size());
+  int guide0_begin = 0, guide0_len = 0;
   for (std::size_t gi = 0; gi < p.guides.size(); ++gi) {
     if (p.g.guides[gi].is_prompt_only) continue;
     const PreparedGuide& pg = p.guides[gi];
     if (!window_scope_includes(pg.window_mask, int(wi))) continue;
+    const bool align_clock = temporal_align.is_clock() && gi == 0;
     const int cells = pg.frame.rows * pg.frame.cols;
     const int g_len = std::min(win.video_len, pg.t);
     const int g_begin = (pg.t == p.g.video_t) ? win.video_begin : std::min(win.video_begin, ((pg.t - g_len) / 5) * 5);
+    if (align_clock && g_begin != win.video_begin)
+      throw ValidationError(
+          "--temporal-align clock in windowed mode requires <Video 1> to be at least as long as --frames",
+          "temporal-align");
+    if (gi == 0) {
+      guide0_begin = g_begin;
+      guide0_len = g_len;
+    }
     const std::size_t g_tok_off = std::size_t(g_begin) * cells, g_tok_cnt = std::size_t(g_len) * cells;
     auto sub = [&](std::span<const std::uint8_t> m) { return m.empty() ? std::span<const std::uint8_t>{} : m.subspan(g_tok_off, g_tok_cnt); };
     const std::span<const std::uint8_t> win_keep = sub(pg.keep);
@@ -1007,7 +1105,8 @@ PackedWindow pack_single_window(const PreparedInputs& p, const Encoded& e, std::
     auto [ra_len, ra_rows] = slice_ref_audio(pg.ref_audio_t, pg.ref_audio_rows);
     win_guide_audio_bufs.push_back(std::move(ra_rows));
     win_guides.push_back({pg.frame, g_len, std::span<const float>(pg.rows.data() + g_tok_off * k_row_floats, g_tok_cnt * k_row_floats),
-                          win_keep, ra_len, win_guide_audio_bufs.back(), pg.pcrg.active, win_pk, win_pc});
+                          win_keep, ra_len, win_guide_audio_bufs.back(), pg.pcrg.active, win_pk, win_pc, align_clock,
+                          gi == 0});
   }
 
   const int win_px_begin = pixel_frame_start(win.video_begin), win_px_end = pixel_frame_start(win.video_begin + win.video_len);
@@ -1079,8 +1178,27 @@ PackedWindow pack_single_window(const PreparedInputs& p, const Encoded& e, std::
       .guides = win_guides, .standalone_audios = win_sa,
       .refmods = refmods, .rope_shift = is_window_rope_global ? win.rope_origin : 0.0, .is_remake = p.g.is_remake,
   });
+  model::TemporalAlign ta;
+  if (temporal_align.is_redistribute() && guide0_len > 0 && !packed.guide0_raw_frames.empty()) {
+    ta.spec = temporal_align;
+    ta.query_bins = win.video_len;
+    ta.key_bins = guide0_len;
+    ta.default_mass_log2 = safe_mass_log2(ta.spec.mass);
+    ta.penalty_log2 = make_temporal_penalty_log2(win.video_begin, win.video_len, guide0_begin, guide0_len, ta.spec);
+    ta.cond = make_temporal_align_layout(packed.layout, packed.guide0_raw_frames, win.video_len);
+    if (!e.temporal_align_mask.empty()) {
+      const std::size_t cells_v = std::size_t(p.target.rows) * std::size_t(p.target.cols);
+      const std::size_t off = std::size_t(win.video_begin) * cells_v;
+      const std::size_t cnt = std::size_t(win.video_len) * cells_v;
+      if (off + cnt > e.temporal_align_mask.size())
+        fail("pack_windows: temporal_align_mask size mismatch");
+      ta.cond.mass_log2 = make_temporal_mass_log2(
+          packed.layout, std::span<const float>(e.temporal_align_mask.data() + off, cnt), ta.spec.mass,
+          ta.spec.effective_inside_mass());
+    }
+  }
   return {std::move(packed.layout), std::move(packed.cond_video), std::move(packed.cond_audio),
-          window_prompts.empty() ? std::vector<__nv_bfloat16>{} : win_prompt.states};
+          window_prompts.empty() ? std::vector<__nv_bfloat16>{} : win_prompt.states, std::move(ta)};
 }
 
 }
@@ -1168,6 +1286,24 @@ void check_render_compat(const Geometry& g, const WindowPlan& wplan, const Rende
     fail("dwd_adapter: --dwd-adapter does not support CFG (--cfg > 1.0); use --cfg 1.0 or omit --dwd-adapter");
   if (c.cfg_scale > 1.0f && parse::trim(c.prompt_neg).empty())
     throw ValidationError("cfg: --cfg > 1.0 requires a non-empty --prompt-neg (negative prompt)", "prompt-neg");
+  if (c.temporal_align != model::TemporalAlignMode::off) {
+    if (g.guides.empty() || g.guides[0].is_prompt_only)
+      throw ValidationError("--temporal-align requires a guide video (--ref <video>)", "temporal-align");
+    if (c.temporal_align == model::TemporalAlignMode::clock && wplan.is_windowed()) {
+      if (latent_frames(g.guides[0].frames) < g.video_t)
+        throw ValidationError(
+            "--temporal-align clock in windowed mode requires <Video 1> to be at least as long as --frames",
+            "temporal-align");
+      if (g.guides[0].window_mask != 0) {
+        for (std::size_t wi = 0; wi < wplan.windows.size(); ++wi) {
+          if (!window_scope_includes(g.guides[0].window_mask, int(wi)))
+            throw ValidationError(
+                "--temporal-align clock in windowed mode requires <Video 1> to cover every active window",
+                "temporal-align");
+        }
+      }
+    }
+  }
   if (c.ref_tokens_mode == RefTokensMode::pcrg && !g.guides.empty() && g.guides[0].is_prompt_only)
     fail("--ref-tokens pcrg needs VAE rows, but the first guide is :prompt; use --ref-tokens full or codec");
   if (g.guides.size() > 1) {
@@ -1247,7 +1383,8 @@ WindowPackContext pack_windows(const Encoded& e, const tela_inputs& inputs, cons
   WindowPackContext ctx;
   ctx.windows.reserve(plan.windows.size());
   for (std::size_t wi = 0; wi < plan.windows.size(); ++wi)
-    ctx.windows.push_back(pack_single_window(p, e, packed_rms, plan, wi, window_prompts, is_window_rope_global, first_sparse_kept));
+    ctx.windows.push_back(pack_single_window(p, e, packed_rms, plan, wi, window_prompts, is_window_rope_global,
+                                             settings.temporal_align, first_sparse_kept));
 
   init_request_noise(ctx.base_request, e, p.g, p.eff_audio, inputs, settings, !plan.is_windowed());
   return ctx;
@@ -1323,6 +1460,111 @@ layout::Layout build_uncond_layout(const layout::Layout& cond_layout, const Prom
     row_cursor += n;
   }
   return layout::regroup(segments, positions, prompt_neg.tags);
+}
+
+double latent_frame_time_s(int global_latent_t) noexcept {
+  if (global_latent_t <= 0) return 0.0;
+  const int start = pixel_frame_start(global_latent_t);
+  const int span = k_frames_per_token[std::size_t(global_latent_t % 5)];
+  return (double(start) + 0.5 * double(span - 1)) / 24.0;
+}
+
+std::vector<float> make_temporal_penalty_log2(int video_begin, int video_len, int guide_begin, int guide_len,
+                                              const model::TemporalAlignSpec& spec) {
+  if (!(spec.strength > 0.f) || !(spec.cap > 0.f) || video_len <= 0 || guide_len <= 0) return {};
+  constexpr double k_log2_e = 1.44269504088896340736;
+  const double ref_s = double(model::TemporalAlignSpec::k_falloff_ref_s);
+  std::vector<float> out(std::size_t(video_len) * std::size_t(guide_len), 0.f);
+  for (int q = 0; q < video_len; ++q) {
+    const double tq = latent_frame_time_s(video_begin + q);
+    for (int k = 0; k < guide_len; ++k) {
+      const double tk = latent_frame_time_s(guide_begin + k);
+      const double dt = std::abs(tq - tk);
+      const double excess = std::max(0.0, dt - double(spec.window_s));
+      const double scaled = excess / ref_s;
+      const double p_nat = std::min(double(spec.strength) * scaled * scaled, double(spec.cap));
+      out[std::size_t(q) * std::size_t(guide_len) + std::size_t(k)] = float(p_nat * k_log2_e);
+    }
+  }
+  return out;
+}
+
+model::TemporalAlignLayout make_temporal_align_layout(const layout::Layout& lay,
+                                                      std::span<const std::int32_t> guide0_raw_frames, int video_t) {
+  model::TemporalAlignLayout out;
+  if (lay.rows <= 0 || video_t <= 0 || guide0_raw_frames.size() != std::size_t(lay.rows) ||
+      lay.engine_row.size() != std::size_t(lay.rows)) {
+    return out;
+  }
+  out.query_bin.assign(std::size_t(lay.rows), -1);
+  out.key_bin.assign(std::size_t(lay.rows), -1);
+
+  for (const Segment& seg : lay.segments) {
+    if (seg.kind != Kind::video) continue;
+    const int n = seg.end - seg.begin;
+    if (n <= 0 || n % video_t != 0) fail("pack: video segment row count is not divisible by video_t");
+    const int cells = n / video_t;
+    for (int idx = 0; idx < n; ++idx) {
+      const int er = lay.engine_row[std::size_t(seg.begin + idx)];
+      out.query_bin[std::size_t(er)] = idx / cells;
+    }
+  }
+
+  for (int raw = 0; raw < lay.rows; ++raw) {
+    const std::int32_t gf = guide0_raw_frames[std::size_t(raw)];
+    if (gf >= 0) out.key_bin[std::size_t(lay.engine_row[std::size_t(raw)])] = gf;
+  }
+
+  std::vector<attn::Span> spans;
+  int run_begin = -1;
+  for (int e = 0; e < lay.rows; ++e) {
+    if (out.key_bin[std::size_t(e)] >= 0) {
+      if (run_begin < 0) run_begin = e;
+    } else if (run_begin >= 0) {
+      spans.push_back({run_begin, e});
+      run_begin = -1;
+    }
+  }
+  if (run_begin >= 0) spans.push_back({run_begin, lay.rows});
+
+  while (int(spans.size()) > attn::k_max_redistribute_spans) {
+    std::size_t best_i = 0;
+    int best_gap = std::numeric_limits<int>::max();
+    for (std::size_t i = 0; i + 1 < spans.size(); ++i) {
+      const int gap = spans[i + 1].begin - spans[i].end;
+      if (gap < best_gap) {
+        best_gap = gap;
+        best_i = i;
+      }
+    }
+    spans[best_i].end = spans[best_i + 1].end;
+    spans.erase(spans.begin() + std::ptrdiff_t(best_i + 1));
+  }
+  out.key_span_count = int(spans.size());
+  for (int i = 0; i < out.key_span_count; ++i) out.key_spans[std::size_t(i)] = spans[std::size_t(i)];
+  return out;
+}
+
+std::vector<float> make_temporal_mass_log2(const layout::Layout& lay, std::span<const float> patch_mask,
+                                           float outside_mass, float inside_mass) {
+  if (patch_mask.empty() || lay.rows <= 0) return {};
+  std::vector<float> out(std::size_t(lay.rows), safe_mass_log2(outside_mass));
+  std::size_t filled = 0;
+  for (const Segment& seg : lay.segments) {
+    if (seg.kind != Kind::video) continue;
+    const int n = seg.end - seg.begin;
+    if (std::size_t(n) != patch_mask.size())
+      fail("pack: temporal-align mask patch count (" + std::to_string(patch_mask.size()) +
+           ") does not match video token count (" + std::to_string(n) + ")");
+    for (int idx = 0; idx < n; ++idx) {
+      const float m = std::clamp(patch_mask[std::size_t(idx)], 0.f, 1.f);
+      const float eff_mass = outside_mass * (1.f - m) + inside_mass * m;
+      out[std::size_t(lay.engine_row[std::size_t(seg.begin + idx)])] = safe_mass_log2(eff_mass);
+    }
+    filled = std::size_t(n);
+  }
+  if (filled != patch_mask.size()) fail("pack: video segment missing while building temporal-align mask");
+  return out;
 }
 
 }

@@ -145,6 +145,31 @@ void test_effective_step_attention_guards() {
                    "sigma-gated LoRA must emit liteca_disable=sigma_lora note");
   }
   {
+    perf::state().reset();
+    Request req = make_valid_request(25);
+    req.temporal_align.spec.mode = TemporalAlignMode::redistribute;
+    req.temporal_align.query_bins = 2;
+    req.temporal_align.key_bins = 2;
+    req.temporal_align.cond.query_bin = {0, 1};
+    req.temporal_align.cond.key_bin = {0, 1};
+    req.temporal_align.cond.key_spans[0] = {0, 2};
+    req.temporal_align.cond.key_span_count = 1;
+    plan::Settings sp = lc;
+    sp.variant = plan::Variant::spark;
+    sp.qkv_chunk = 4096;
+    const plan::Settings eff = effective_step_attention(req, sp, true, false);
+    check::require(eff.variant == plan::Variant::dense && eff.qkv_chunk == 0 &&
+                       eff.ref_cache == plan::RefCache::off && eff.reuse_blocks == 0 && !eff.reuse_adaptive &&
+                       eff.step_cache == plan::StepCache::off,
+                   "temporal_align redistribute must force dense attention and disable qkv_chunk/ref_cache/reuse/step_cache");
+    StepCacheCheck chk{};
+    chk.steps = 25;
+    chk.sampler = Sampler::euler;
+    chk.has_temporal_align_redistribute = true;
+    check::require(std::string_view(liteca_disable_reason(chk)) == "temporal_align_redistribute",
+                   "liteca_disable_reason must report temporal_align_redistribute");
+  }
+  {
     const plan::Settings clean = windowed_attention(lc);
     check::require(clean.step_cache == plan::StepCache::off, "windowed_attention must disable liteca");
   }

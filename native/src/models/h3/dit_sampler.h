@@ -35,6 +35,7 @@ struct StepCacheCheck {
   bool has_keyframe_until = false;
   bool has_heterogeneous_mask = false;
   bool has_sigma_lora = false;
+  bool has_temporal_align_redistribute = false;
 };
 
 const char* liteca_disable_reason(const StepCacheCheck& check) noexcept;
@@ -59,6 +60,7 @@ struct ContextWindow {
   std::vector<__nv_bfloat16> text;
   PinSpan pin_video;
   PinSpan pin_audio;
+  TemporalAlign temporal_align;
 };
 
 plan::Settings windowed_attention(plan::Settings attention) noexcept;

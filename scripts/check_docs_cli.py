@@ -41,7 +41,7 @@ VALUE_ALLOW_DASH_FLAGS = frozenset(
 MEDIA_VALUE_FLAGS = frozenset(
     (
         "i", "input", "ref", "guide", "sheet", "first-frame", "last-frame",
-        "canvas", "mask", "dub", "extend", "control", "ref-mask", "audio",
+        "canvas", "mask", "dub", "extend", "control", "ref-mask", "audio", "temporal-align-mask",
     )
 )
 VIDEO_DEFAULT_FLAGS = frozenset(("dub", "extend", "guide"))

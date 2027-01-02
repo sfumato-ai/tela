@@ -5,6 +5,7 @@
 
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -19,11 +20,25 @@ struct WarmShapeKey {
   int swiglu_chunk = 0;
   bool swiglu_quant = true;
   bool liteca_accum = false;
+  bool attn_redistribute = false;
   linear::Format weights = linear::Format::int8;
   linear::Path linear = linear::Path::base;
   attn::Path dense = attn::Path::mma_int8;
   attn::Path sparse = attn::Path::mma_int8;
   bool operator==(const WarmShapeKey&) const = default;
+};
+
+struct RedistributeGraphKey {
+  std::uintptr_t query_bin = 0;
+  std::uintptr_t key_bin = 0;
+  std::uintptr_t penalty_log2 = 0;
+  std::uintptr_t mass_log2 = 0;
+  int query_bins = 0;
+  int key_bins = 0;
+  std::array<attn::Span, attn::k_max_redistribute_spans> key_spans{};
+  int key_span_count = 0;
+  std::uint32_t default_mass_log2_bits = 0;
+  bool operator==(const RedistributeGraphKey&) const = default;
 };
 
 struct GraphKey {
@@ -68,6 +83,7 @@ struct GraphKey {
   std::uintptr_t liteca_w_ptr = 0;
   std::uintptr_t liteca_accum_ptr = 0;
   std::uint64_t liteca_active_hash = 0;
+  RedistributeGraphKey redistribute;
   std::uint64_t weights_hash = 0;
   bool operator==(const GraphKey&) const = default;
 };

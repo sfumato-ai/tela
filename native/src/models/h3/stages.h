@@ -128,6 +128,7 @@ struct Encoded {
   std::vector<Keyframe> keyframes;
   Canvas canvas;
   std::vector<RefModBlock> refmods;
+  std::vector<float> temporal_align_mask;
 };
 
 enum class AudioMode : std::uint8_t { forced, generate, none, locked_latent };
@@ -169,6 +170,7 @@ struct PackSettings {
   AudioWindow audio_window{};
   bool is_image_model = false;
   bool is_remake = false;
+  model::TemporalAlignSpec temporal_align;
   PromptRefs prompt_refs;
   int visual_refmod_count = 0;
   std::vector<int> pins;

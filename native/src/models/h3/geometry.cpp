@@ -290,6 +290,8 @@ Geometry geometry(const tela_inputs& in, const PackSettings& settings, const Key
     refuse("guide video requires video generation (--frames >= 5)");
   if (settings.is_facefix && settings.is_remake)
     refuse("--facefix cannot be combined with --remake");
+  if (settings.is_facefix && settings.temporal_align.active())
+    refuse("--facefix cannot be combined with --temporal-align");
   if (settings.is_facefix && (has_first || has_last || !settings.pins.empty()))
     refuse("--facefix cannot be combined with --first-frame, --last-frame, or --pins");
   if (settings.is_remake && guides[0].frames < g.frames)

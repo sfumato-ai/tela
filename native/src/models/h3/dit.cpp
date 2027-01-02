@@ -416,6 +416,44 @@ void run_full_attn(Model& model, const Block& block, const plan::Position& at, c
     perf::Range nvtx_lin("linear");
     qkv_lin.forward_slice(ac, norm1, h, 0, rows.active_rows, qkv_full.slice(0, rows.active_rows), qkv_hooks);
   }
+  if (b.ta_plan.active()) {
+    TELA_CHECK(rows.active_rows == at.layout->rows,
+               "temporal-align redistribute requires full active rows (reuse and ref-cache must be disabled)");
+    perf::Range nvtx_attn("attention");
+    attn::norm_rope_qk(
+        {.q = qkv_full.data,
+         .k = qkv_full.data + k_inner,
+         .q_norm = block.q_norm,
+         .k_norm = block.k_norm,
+         .rope = b.rope,
+         .q_row_stride = 3LL * k_inner,
+         .k_row_stride = 3LL * k_inner,
+         .head_stride = head_dim,
+         .eps = eps,
+         .q_rows = at.layout->rows,
+         .k_rows = at.layout->rows,
+         .heads = heads,
+         .head_dim = head_dim},
+        stream);
+    attn::redistribute(
+        {.q = qkv_full.data,
+         .k = qkv_full.data + k_inner,
+         .v = qkv_full.data + 2 * k_inner,
+         .out = b.attn,
+         .q_row_stride = 3LL * k_inner,
+         .kv_row_stride = 3LL * k_inner,
+         .head_stride = head_dim,
+         .out_row_stride = k_inner,
+         .q_rows = at.layout->rows,
+         .kv_rows = at.layout->rows,
+         .q_heads = heads,
+         .kv_heads = heads,
+         .head_dim = head_dim,
+         .scale = 0.f,
+         .plan = b.ta_plan},
+        stream);
+    return;
+  }
   auto attn_ws = ac.alloc_ws(b.attn_ws_bytes);
   attn::Args args{.qkv = qkv_full.data, .q_norm = block.q_norm, .k_norm = block.k_norm, .rope = b.rope, .eps = eps,
                   .rows = at.layout->rows, .heads = heads, .device = gpu::device(model.profile.facts),
@@ -656,7 +694,7 @@ namespace detail {
 
 DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int ref_rows,
                                     const plan::Settings& attention, int max_sparse_rows,
-                                    const H3Mode& mode) {
+                                    const H3Mode& mode, bool all_redistribute) {
   const gpu::Precision& precision = model.profile.precision;
   const linear::Format format = precision.weights;
   const linear::Path lin_path = precision.linear;
@@ -674,7 +712,9 @@ DitScratchBytes measure_dit_scratch(const Model& model, int rows, int text, int 
 
   const int g_heads = heads / out.head_groups;
   const bool unaliased = out.head_groups > 1;
-  if (out.qkv_chunk > 0) {
+  if (all_redistribute && out.qkv_chunk == 0) {
+    out.attn_ws = 0;
+  } else if (out.qkv_chunk > 0) {
     out.attn_ws = attn::chunked::dense_workspace_bytes(precision.dense, rows, g_heads, unaliased);
     if (attention.variant == plan::Variant::spark)
       out.attn_ws =

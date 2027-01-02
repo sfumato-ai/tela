@@ -298,6 +298,9 @@ void check_latent_upscaler_guards(const model::Options& parsed, const engine::Op
     throw engine::ValidationError("latent-upscaler: cannot be combined with --remake", "latent-upscaler");
   if (lu.active() && parsed.pack.is_facefix)
     throw engine::ValidationError("latent-upscaler: cannot be combined with --facefix", "latent-upscaler");
+  if (lu.active() && lu.mode == model::LatentUpscaleMode::refvsr && parsed.pack.temporal_align.active())
+    throw engine::ValidationError("latent-upscaler: RefVSR mode cannot be combined with --temporal-align",
+                                  "temporal-align");
   const bool stage2_mask_lock =
       (lu.mode == model::LatentUpscaleMode::split || lu.mode == model::LatentUpscaleMode::refine) &&
       !parsed.canvas.empty() && !parsed.mask.empty() && !av_latent::is_path(parsed.canvas);
@@ -512,6 +515,7 @@ void check_two_stage_upfront(const model::Options& opts, const model::Model& mod
        .sampler = pack2.sampler,
        .window_blend = opts.window_blend,
        .steps = steps2,
+       .temporal_align = pack2.temporal_align.mode,
        .guide_clips = opts.guide_clips});
 }
 

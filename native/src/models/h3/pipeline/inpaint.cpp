@@ -115,6 +115,9 @@ void check_canvas_options(const model::Options& opts) {
       throw engine::ValidationError("inpaint: --facefix requires --mask <mask.png|mask.mp4>", "mask");
     if (opts.pack.is_remake)
       throw engine::ValidationError("inpaint: --facefix cannot be combined with --remake", "facefix");
+    if (opts.pack.temporal_align.active())
+      throw engine::ValidationError("inpaint: --facefix cannot be combined with --temporal-align",
+                                    "temporal-align");
     if (!opts.first_frame.empty() || !opts.last_frame.empty() || !opts.pack.pins.empty())
       throw engine::ValidationError("inpaint: --facefix cannot be combined with --first-frame, --last-frame, or --pins",
                                     "facefix");
