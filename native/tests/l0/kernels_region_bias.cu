@@ -3,6 +3,7 @@
 #include "core/check.h"
 #include "core/cuda_raii.h"
 #include "kernels/attn/region_bias.h"
+#include "kernels/common/launch.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -43,7 +44,7 @@ CpuOracleResult attention_fp64_oracle(const std::vector<__nv_bfloat16>& q_h, con
   if (num_records > 0 && video_rows > 0)
     res.record_mass.assign(std::size_t(num_records) * std::size_t(video_rows), 0.f);
 
-  std::vector<double> logits(std::size_t(kv_rows));
+  std::vector<double> logits(std::size_t(kv_rows), 0.0);
   for (int h = 0; h < q_heads; ++h) {
     const int kvh = h / gqa;
     for (int qr = 0; qr < q_rows; ++qr) {
