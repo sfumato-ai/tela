@@ -573,7 +573,8 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
             const int f_px = s.geometry.frames;
             const int h_px = s.geometry.height;
             const int w_px = s.geometry.width;
-            const std::vector<float> px_mask = engine::inpaint::load_mask(r.mask_path, f_px, h_px, w_px);
+            const std::vector<float> px_mask =
+                engine::inpaint::load_mask(engine::MaskSpec{.path = r.mask_path}, f_px, h_px, w_px);
             vm.assign(std::size_t(video_rows), 0.f);
             for (int ti = 0; ti < pt; ++ti) {
               const int f0 = ti == 0 ? 0 : (1 + (ti - 1) * 4);
