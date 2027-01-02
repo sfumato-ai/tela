@@ -1571,6 +1571,6 @@ int main() {
     test_sigma_and_block_gating(scratch.dir, cases);
     test_leading_singleton_3d_lora(scratch.dir, cases);
     test_concurrent_open_tsan(scratch.dir);
-    require(cases == 77, "expected 77 CPU matrix cases, ran " + std::to_string(cases));
+    require(cases == 78, "expected 78 CPU matrix cases, ran " + std::to_string(cases));
   });
 }
