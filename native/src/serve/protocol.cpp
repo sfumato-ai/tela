@@ -209,7 +209,11 @@ nlohmann::json format_video_job_json(const JobSnapshot& snap) {
     if (!is_decode || snap.seconds > 0.0 || snap.frames > 0) {
         j["seconds"] = format_seconds_str(sec_val);
     }
+    const bool latent_ready = (snap.status == JobStatus::completed && snap.has_latent);
     if (!snap.shots.empty()) j["shots_count"] = snap.shots.size();
+    j["latent_requested"] = snap.latent_requested;
+    j["latent_available"] = latent_ready;
+    j["latent_bytes"] = latent_ready ? snap.latent_bytes : std::uint64_t{0};
     if (snap.preview.png) j["preview_seq"] = snap.preview.seq;
     if (snap.meta_json.is_object()) {
         for (const auto& [k, v] : snap.meta_json.items()) j[k] = v;

@@ -675,6 +675,49 @@ void write_output_media(const tela_outputs& outputs, const fs::path& path, const
   }
 }
 
+void validate_save_latent_options(std::span<const std::string> opts, const engine::Family* family,
+                                  const engine::ModelSpec* model_spec, bool is_standalone_upscaler, int frames,
+                                  bool is_http) {
+  const std::string flag = is_http ? "save_latent" : "--save-latent";
+  const std::optional<std::string> param = is_http ? std::optional<std::string>("save_latent") : std::nullopt;
+  auto fail = [&](const std::string& msg) { throw BadRequest(msg, param, 400, "invalid_value"); };
+  auto opt_name = [&](std::string_view key) {
+    std::string out = is_http ? std::string(key) : ("--" + std::string(key));
+    if (is_http) std::replace(out.begin(), out.end(), '-', '_');
+    return out;
+  };
+
+  if (is_standalone_upscaler || (model_spec && model_spec->is_upscaler))
+    fail(flag + " cannot be combined with standalone " + opt_name("upscaler"));
+  if (model_spec && !model_spec->supports_save_latent)
+    fail(flag + " requires a model that supports video latent export");
+  if (frames == 1)
+    fail(is_http ? (flag + " requires multi-frame video generation (frames >= 5)")
+                 : (flag + " requires video generation (--frames >= 5)"));
+  if (is_decode_disabled(opts))
+    fail(is_http ? (flag + " cannot be combined with decode=off")
+                 : (flag + " cannot be combined with --decode=off (use -o <path.safetensors> directly)"));
+  if (const std::string lkey = active_latent_only_key(opts, family); !lkey.empty())
+    fail(is_http ? (flag + " cannot be combined with " + opt_name(lkey))
+                 : (flag + " cannot be combined with --" + lkey +
+                    " (early-stop renders already write latents to -o <path.safetensors>)"));
+  if (!is_falsy_option(last_effective_option(opts, "upscaler")))
+    fail(flag + " cannot be combined with pixel " + opt_name("upscaler"));
+  if (!is_falsy_option(last_effective_option(opts, "latent-upscaler")))
+    fail(flag + " cannot be combined with " + opt_name("latent-upscaler"));
+  if (!is_falsy_option(last_effective_option(opts, "resume-step")))
+    fail(flag + " cannot be combined with " + opt_name("resume-step"));
+  if (!is_falsy_option(last_effective_option(opts, "dub")))
+    fail(flag + " cannot be combined with " + opt_name("dub"));
+  const engine::OptionDef* mask_def = find_known_role(engine::OptionRole::edit_mask, family);
+  const std::string_view mask_key = mask_def ? std::string_view(mask_def->key) : std::string_view("mask");
+  if (!is_falsy_option(last_effective_option(opts, mask_key)))
+    fail(is_http ? (flag + " cannot be combined with masked canvas (" + opt_name(mask_key) + ")")
+                 : (flag + " cannot be combined with masked --canvas (--" + std::string(mask_key) + ")"));
+  if (!is_falsy_option(last_effective_option(opts, "facefix")))
+    fail(flag + " cannot be combined with " + opt_name("facefix"));
+}
+
 MetadataMode parse_metadata_mode(std::string_view raw) {
   const std::string low = ascii_lower(parse::trim(raw));
   if (low == "none") return MetadataMode::none;
@@ -1001,6 +1044,52 @@ std::string find_option_value(std::span<const std::string> opts, std::string_vie
     if (has_eq && k == key) out = std::string(v);
   }
   return out;
+}
+
+bool is_falsy_option(std::string_view v, bool allow_auto) {
+  const std::string low = ascii_lower(parse::trim(v));
+  return low.empty() || low == "0" || low == "off" || low == "none" || low == "false" ||
+         (allow_auto && low == "auto");
+}
+
+std::string last_effective_option(std::span<const std::string> opts, std::string_view key) {
+  std::string out;
+  for (const std::string& o : opts) {
+    const auto [k, v, has_eq] = parse::split_pair(o, true);
+    if (k == "reset") {
+      const std::string low = ascii_lower(parse::trim(v));
+      if (!has_eq || low.empty() || low == "on" || low == "1" || low == "true") out.clear();
+    } else if (k == key) {
+      out = has_eq ? std::string(v) : std::string("on");
+    }
+  }
+  return out;
+}
+
+std::string active_latent_only_key(std::span<const std::string> opts, const engine::Family* family) {
+  std::vector<std::pair<std::string, std::string>> last;
+  for (const std::string& o : opts) {
+    const auto [k, v, has_eq] = parse::split_pair(o, true);
+    if (k == "reset") {
+      const std::string low = ascii_lower(parse::trim(v));
+      if (!has_eq || low.empty() || low == "on" || low == "1" || low == "true") last.clear();
+      continue;
+    }
+    const engine::OptionDef* def = find_known_option(k, family);
+    if (!def || def->role != engine::OptionRole::latent_only) continue;
+    const std::string val = has_eq ? std::string(v) : std::string("1");
+    auto it = std::find_if(last.begin(), last.end(), [&](const auto& p) { return p.first == k; });
+    if (it != last.end()) it->second = val;
+    else last.emplace_back(k, val);
+  }
+  for (const auto& [k, v] : last)
+    if (!is_falsy_option(v)) return k;
+  return {};
+}
+
+bool is_decode_disabled(std::span<const std::string> opts) {
+  const std::string v = last_effective_option(opts, "decode");
+  return !v.empty() && is_falsy_option(v, false);
 }
 
 void validate_model_id(std::string_view requested) {
@@ -1588,7 +1677,8 @@ nlohmann::json scan_diffusion_models(std::span<const parse::ModelRoot> roots, st
                       {"audio", e.spec.supports_audio},
                       {"controlnet", e.spec.supports_controlnet},
                       {"dials", e.spec.supports_dials},
-                      {"spectral", e.spec.supports_spectral_trace}}},
+                      {"spectral", e.spec.supports_spectral_trace},
+                      {"save_latent", e.spec.supports_save_latent}}},
                     {"default_fps", e.spec.default_fps}});
   }
   return {{"object", "list"}, {"data", std::move(data)}};

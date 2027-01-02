@@ -96,13 +96,37 @@ Modifiers are shared with `docs/cli.md` (`--latent-upscaler`): `:<S1>+<S2>`, `:s
 `:sampler=<name>` (stage-2 solver override), `:size=<WxH>`, `:x<scale>`, `none:denoise=<d>` (same-size in-place refine),
 `off|none`. `--steps` must equal `S1+S2` (or match the `--knots` count), and `:size` needs both edges on multiples of 32.
 
+### Draft screening and two-step latent handoff (`--save-latent` + latent `--canvas`)
+
+When screening multiple seeds or prompts before paying for high-res refinement, save the first-pass `tela_av_latent_v1` tensor alongside the preview MP4 in one run with `--save-latent`, then refine only the winner by passing that `.safetensors` file on `--canvas`. Stage-1 DiT is skipped, the draft audio carries forward automatically, and the refine pass uses the same stage-2 seed offset as a single-request two-stage run.
+
+```bash
+# 1. Screen low-res draft and keep its raw latent alongside draft.mp4
+tela render \
+  --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on \
+  --ref sheet.png:0.92mp --size 960x544 --frames 73 --seed 42 \
+  --save-latent draft.safetensors \
+  --prompt @prompt.txt -o draft.mp4
+
+# 2. Refine the winning draft at 1920x1088 (skips stage-1 DiT and VAE round-trip)
+tela render \
+  --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --spark on \
+  --ref sheet.png:0.92mp --seed 42 \
+  --canvas draft.safetensors \
+  --latent-upscaler minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors:denoise=0.5:steps=4:sampler=euler:size=1920x1088 \
+  --prompt @prompt.txt -o final_1080p.mp4
+```
+
 ### TaoMate-RefVSR 2K upscaling
 
 Pass the TaoMate-RefVSR LoRA and spatial-residual latent upsampler via `--latent-upscaler upsampler.safetensors:x2`.
 `tela` auto-detects the spatial-residual checkpoint and activates RefVSR refinement with default
 `:denoise=0.5`, `2` Euler steps (`:steps=1|2`), locked audio, and automatic `--spark-warmup 0`
-whenever `--spark on` is passed without an explicit warmup. Pass `--canvas` to upscale an existing
-clip directly, or omit `--canvas` to generate stage 1 first.
+whenever `--spark on` is passed without an explicit warmup. Pass a video clip or a saved
+`tela_av_latent_v1` `.safetensors` on `--canvas` to skip stage-1 DiT (latent `.safetensors` skips
+pixel VAE re-encoding too), or omit `--canvas` to generate stage 1 first.
 
 ```bash
 # Standalone 2x RefVSR 2K video upscale with Spark

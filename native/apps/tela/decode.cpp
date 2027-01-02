@@ -1,13 +1,16 @@
 #include "cli.h"
 #include "core/fetch.h"
 #include "core/parse.h"
+#include "core/safetensors.h"
 #include "engine/options.h"
 #include "spec/render_spec.h"
 
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
+#include <format>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -143,6 +146,44 @@ int run(const std::vector<std::string>& args) {
                 s.segments == 1 ? "" : "s", ov_text.c_str(), s.has_audio ? "yes" : "no", s.decode_ms, s.elapsed_ms);
   }
   return 0;
+}
+
+}
+
+namespace tela::cli {
+
+void write_latent_output(const tela_engine* eng, const tela_outputs& out, const tela_output_spec& spec,
+                         const std::filesystem::path& dst, std::string_view metadata_json) {
+  if (!out.latent || out.latent_floats == 0 || spec.latent_c <= 0 || spec.latent_t <= 0 || spec.latent_h <= 0 ||
+      spec.latent_w <= 0)
+    throw std::runtime_error("render produced no latent tensor for " + parse::utf8_from_path(dst));
+  std::vector<std::pair<std::string, TensorView>> tensors;
+  tensors.emplace_back(
+      "video", TensorView{Dtype::f32, {spec.latent_c, spec.latent_t, spec.latent_h, spec.latent_w},
+                          reinterpret_cast<const std::byte*>(out.latent), out.latent_floats * sizeof(float)});
+  const float* audio_data = nullptr;
+  std::size_t audio_floats = 0;
+  int audio_shape[4]{};
+  int audio_ndim = 0;
+  if (tela_get_audio_latent(eng, &audio_data, &audio_floats, audio_shape, &audio_ndim) == 0 && audio_data != nullptr &&
+      audio_floats > 0 && audio_ndim > 0) {
+    std::vector<std::int64_t> ashape(audio_shape, audio_shape + audio_ndim);
+    tensors.emplace_back("audio", TensorView{Dtype::f32, std::move(ashape),
+                                             reinterpret_cast<const std::byte*>(audio_data),
+                                             audio_floats * sizeof(float)});
+  }
+  const engine::AudioStateView audio_state = engine::last_audio_state(eng);
+  if (!audio_state.data.empty() && audio_state.ndim > 0 && audio_state.ndim <= int(audio_state.shape.size())) {
+    std::vector<std::int64_t> sshape(audio_state.shape.begin(), audio_state.shape.begin() + audio_state.ndim);
+    tensors.emplace_back("audio_state", TensorView{Dtype::f32, std::move(sshape),
+                                                   reinterpret_cast<const std::byte*>(audio_state.data.data()),
+                                                   audio_state.data.size() * sizeof(float)});
+  }
+  std::vector<std::pair<std::string, std::string>> meta = {{"format", "tela_av_latent_v1"}};
+  if (spec.family && *spec.family) meta.emplace_back("family", spec.family);
+  if (spec.fps > 0.f && std::isfinite(spec.fps)) meta.emplace_back("fps", std::format("{:.6g}", spec.fps));
+  if (!metadata_json.empty()) meta.emplace_back("tela", std::string(metadata_json));
+  write_safetensors(dst, tensors, meta);
 }
 
 }

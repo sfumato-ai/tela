@@ -118,6 +118,54 @@ void test_is_path_and_dtypes(const fs::path& dir) {
   av::write(f32_path, src, "h3", R"({"seed":42})");
   const Safetensors st(f32_path);
   check::require(st.metadata().at("format") == "tela_av_latent_v1", "write sets format=tela_av_latent_v1");
+
+  {
+    const std::vector<float> vvals(std::size_t(model::latent_channels) * 2 * 2 * 2, 0.125f);
+    const std::vector<std::int64_t> vshape{model::latent_channels, 2, 2, 2};
+    const fs::path p_compat = dir / "meta_missing.safetensors";
+    write_raw_tensor(p_compat, "video", Dtype::f32, vshape, vvals);
+    check::require(av::probe(p_compat, "compat").frames == 5, "missing format/family metadata remains backward-compatible");
+
+    const fs::path p_empty = dir / "meta_empty.safetensors";
+    write_raw_tensor(p_empty, "video", Dtype::f32, vshape, vvals, {{"format", ""}, {"family", "  "}});
+    check::require(av::probe(p_empty, "empty").frames == 5, "empty format/family metadata remains backward-compatible");
+
+    const fs::path p_valid = dir / "meta_valid.safetensors";
+    write_raw_tensor(p_valid, "video", Dtype::f32, vshape, vvals, {{"format", " tela_av_latent_v1 "}, {"family", "H3"}});
+    check::require(av::probe(p_valid, "valid").frames == 5, "valid tela_av_latent_v1 + H3 metadata accepted");
+
+    const fs::path p_bad_fmt = dir / "meta_bad_fmt.safetensors";
+    write_raw_tensor(p_bad_fmt, "video", Dtype::f32, vshape, vvals, {{"format", "tela_av_latent_v2"}, {"family", "h3"}});
+    check::require(check::error_of([&] { (void)av::probe(p_bad_fmt, "bad_fmt"); }).find("unsupported latent format") !=
+                       std::string::npos,
+                   "foreign latent format metadata rejected");
+
+    const fs::path p_bad_fam = dir / "meta_bad_fam.safetensors";
+    write_raw_tensor(p_bad_fam, "video", Dtype::f32, vshape, vvals, {{"format", "tela_av_latent_v1"}, {"family", "flux"}});
+    check::require(check::error_of([&] { (void)av::probe(p_bad_fam, "bad_fam"); }).find("unsupported latent family") !=
+                       std::string::npos,
+                   "foreign latent family metadata rejected");
+
+    const std::vector<float> stub_w(16, 1.f);
+    const TensorView stub_tv{Dtype::f32, {4, 4}, reinterpret_cast<const std::byte*>(stub_w.data()),
+                             stub_w.size() * sizeof(float)};
+    const fs::path h3_vid = dir / "probe_h3_video.safetensors";
+    const std::pair<std::string, TensorView> vid_t[] = {
+        {"blocks.0.attn.qkv_proj.weight", stub_tv},
+        {"audio_patch_proj.weight", stub_tv},
+    };
+    write_safetensors(h3_vid, vid_t);
+    const auto pv = engine::probe_model(h3_vid);
+    check::require(pv && pv->spec.supports_video && pv->spec.supports_save_latent,
+                   "H3 video checkpoint reports supports_save_latent=true");
+
+    const fs::path h3_img = dir / "probe_h3_image.safetensors";
+    const std::pair<std::string, TensorView> img_t[] = {{"blocks.0.attn.qkv_proj.weight", stub_tv}};
+    write_safetensors(h3_img, img_t);
+    const auto pi = engine::probe_model(h3_img);
+    check::require(pi && !pi->spec.supports_video && !pi->spec.supports_save_latent,
+                   "H3 image-only checkpoint reports supports_save_latent=false");
+  }
   check::require(st.metadata().at("family") == "h3", "write sets family=h3");
   check::require(st.metadata().at("tela") == R"({"seed":42})", "write preserves metadata JSON");
   const av::Info probed = av::probe(f32_path, "test");
@@ -171,6 +219,19 @@ void test_corrupt_and_invalid_inputs(const fs::path& dir) {
     f << "short";
   }
   expect_err("safetensors");
+  {
+    bool caught_val = false;
+    std::string msg;
+    try {
+      (void)av::probe(p, "bad");
+    } catch (const engine::ValidationError& e) {
+      caught_val = true;
+      msg = e.what();
+    }
+    check::require(caught_val && msg.find("invalid safetensors latent file") != std::string::npos &&
+                       msg.find(parse::utf8_from_path(dir)) == std::string::npos,
+                   "av_latent::probe wraps corrupt safetensors as ValidationError without leaking path: " + msg);
+  }
 
   write_raw_tensor(p, "not_video", Dtype::f32, {model::latent_channels, 2, 2, 2},
                    std::vector<float>(model::latent_channels * 8, 0.f));
@@ -789,6 +850,117 @@ void test_latent_extend_pipeline_cpu(const fs::path& dir) {
   }
 }
 
+void test_latent_canvas_stage2_cpu(const fs::path& dir) {
+  model::Model model;
+  model.weights.has_audio = true;
+
+  auto run_resolve = [&](model::Options opts, int width, int height, int frames) {
+    if (opts.pack.knots.empty()) opts.pack.knots = {1.f, 0.5f, 0.f};
+    if (opts.window_frames == 0) opts.window_frames = frames;
+    models::h3::RenderState st;
+    st.eff.prompt = "continuation";
+    st.eff.width = width;
+    st.eff.height = height;
+    st.eff.frames = frames;
+    st.eff_pack = opts.pack;
+    models::h3::resolve_inputs(opts, model, st);
+    return st;
+  };
+
+  const fs::path draft_path = dir / "draft_canvas.safetensors";
+  av::write(draft_path, make_synthetic_latent(7, 2, 4, true, 0.2f, 0.01f), "h3");
+  const std::string canvas_arg = "canvas=" + parse::utf8_from_path(draft_path);
+
+  {
+    const std::vector<std::string_view> ref_args = {
+        canvas_arg, "latent-upscaler=up.safetensors:denoise=0.5:steps=4:sampler=euler:size=128x64"};
+    const model::Options ref_opts = model::parse(ref_args);
+    const models::h3::RenderState ref_st = run_resolve(ref_opts, 0, 0, 0);
+    check::require(ref_st.two_stage.active && ref_st.two_stage.skip_stage1_dit && ref_st.wplan.windows.empty() &&
+                       ref_st.two_stage.target_width == 128 && ref_st.two_stage.target_height == 64 &&
+                       ref_st.geometry.width == 64 && ref_st.geometry.height == 32 && ref_st.geometry.frames == 22,
+                   "latent --canvas refine skips stage-1 DiT, skips stage-1 windowing, and inherits draft geometry");
+    check::require(models::h3::planned_two_stage_bands(ref_st.two_stage, 1).size() == 1,
+                   "latent --canvas refine emits a single [0,1] progress band");
+    check::require(ref_st.eff_pack.audio_mode == engine::AudioMode::locked_latent &&
+                       !ref_st.canvas.encoded.audio_latent.empty(),
+                   "latent --canvas refine inherits draft audio as locked_latent");
+  }
+
+  {
+    const fs::path long_draft_path = dir / "long_draft_canvas.safetensors";
+    av::write(long_draft_path, make_synthetic_latent(22, 2, 4, true, 0.2f, 0.01f), "h3");
+    const std::string long_canvas_arg = "canvas=" + parse::utf8_from_path(long_draft_path);
+    const std::vector<std::string_view> win_override_args = {
+        long_canvas_arg,
+        "sampler=dpmpp_2m",
+        "window-frames=39",
+        "window-blend=average",
+        "latent-upscaler=up.safetensors:denoise=0.5:steps=4:sampler=euler:size=128x64",
+    };
+    const models::h3::RenderState win_ok = run_resolve(model::parse(win_override_args), 0, 0, 0);
+    check::require(win_ok.two_stage.skip_stage1_dit && win_ok.wplan.windows.empty() &&
+                       win_ok.two_stage.stage2_windows > 1,
+                   "skipped stage-1 does not run stage-1 compat/windowing for overridden stage-2 sampler");
+
+    const std::vector<std::string_view> win_bad_s2 = {
+        long_canvas_arg,
+        "sampler=dpmpp_2m",
+        "window-frames=39",
+        "window-blend=average",
+        "latent-upscaler=up.safetensors:denoise=0.5:steps=4:size=128x64",
+    };
+    check::require(!check::error_of([&] { (void)run_resolve(model::parse(win_bad_s2), 0, 0, 0); }).empty(),
+                   "stage-2 check_render_compat still rejects incompatible stage-2 sampler with blended windowing");
+  }
+
+  {
+    const std::vector<std::string_view> gen_args = {canvas_arg, "latent-upscaler=none:denoise=0.35", "audio=generate"};
+    const model::Options gen_opts = model::parse(gen_args);
+    const models::h3::RenderState gen_st = run_resolve(gen_opts, 0, 0, 0);
+    const bool carried = models::h3::carry_standalone_canvas_audio(
+        gen_st.two_stage.skip_stage1_dit, !gen_st.canvas.encoded.audio_latent.empty(), gen_st.eff_pack.audio_mode,
+        gen_st.eff_pack.audio_window);
+    const engine::PackSettings s2 = models::h3::stage2_pack_settings(
+        gen_opts, gen_st.two_stage, gen_st.geometry, gen_st.eff_pack, carried);
+    check::require(gen_st.eff_pack.audio_mode == engine::AudioMode::generate && !carried &&
+                       s2.audio_mode == engine::AudioMode::generate,
+                   "explicit audio=generate on latent --canvas refine overrides draft audio instead of locking it");
+  }
+
+  {
+    const std::vector<std::string_view> silent_args = {canvas_arg, "latent-upscaler=none:denoise=0.35", "audio=none"};
+    const model::Options silent_opts = model::parse(silent_args);
+    const models::h3::RenderState silent_st = run_resolve(silent_opts, 0, 0, 0);
+    check::require(silent_st.two_stage.active && silent_st.two_stage.skip_stage1_dit &&
+                       silent_st.two_stage.target_width == 64 && silent_st.two_stage.target_height == 32 &&
+                       silent_st.eff_pack.audio_mode == engine::AudioMode::none,
+                   "latent --canvas same-size refine honors audio=none and skips stage-1 DiT");
+  }
+
+  {
+    const std::vector<std::string_view> refvsr_args = {canvas_arg, "latent-upscaler=taomate.safetensors:x2"};
+    model::Options refvsr_opts = model::parse(refvsr_args);
+    models::h3::resolve_latent_upscaler_mode(refvsr_opts.latent_upscaler, true);
+    const models::h3::RenderState refvsr_st = run_resolve(refvsr_opts, 0, 0, 0);
+    check::require(refvsr_st.two_stage.active && refvsr_st.two_stage.skip_stage1_dit &&
+                       !refvsr_st.canvas.refvsr_framing.active && refvsr_st.two_stage.target_width == 128 &&
+                       refvsr_st.two_stage.target_height == 64 &&
+                       refvsr_st.eff_pack.audio_mode == engine::AudioMode::locked_latent,
+                   "latent --canvas TaoMate-RefVSR bypasses pixel framing, skips stage-1 DiT, and keeps audio");
+  }
+
+  {
+    const fs::path early_path = dir / "early_canvas.safetensors";
+    av::write(early_path, make_synthetic_latent(7, 2, 4, true, 0.2f, 0.01f, true), "h3");
+    const std::string early_arg = "canvas=" + parse::utf8_from_path(early_path);
+    const std::vector<std::string_view> early_args = {early_arg, "latent-upscaler=none:denoise=0.35"};
+    check::require(check::error_of([&] { (void)run_resolve(model::parse(early_args), 0, 0, 0); }).find("audio_state") !=
+                       std::string::npos,
+                   "latent --canvas refine rejects incomplete early-stop latent with audio_state");
+  }
+}
+
 void test_video_tail_read_clip(const fs::path& dir) {
   if (!engine::find_media_tool("ffmpeg") || !engine::find_media_tool("ffprobe")) return;
   constexpr int w = 64, h = 64, frames = 22, rate = 32000;
@@ -849,6 +1021,7 @@ int main() {
     test_extend_options_and_upload_policy(tmp.dir);
     test_decode_cli_and_cpu_roundtrip(tmp.dir);
     test_latent_extend_pipeline_cpu(tmp.dir);
+    test_latent_canvas_stage2_cpu(tmp.dir);
     test_video_tail_read_clip(tmp.dir);
   });
 }

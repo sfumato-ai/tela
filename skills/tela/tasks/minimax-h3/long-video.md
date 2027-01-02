@@ -116,15 +116,30 @@ tela render \
 `--extend <clip>[:<frames>][:at=<idx>][:no-audio][:soft]` (repeatable; `off`/`none` clears) locks an existing clip's video and audio at frame `0` via mask-bridge on `5 + 17k` / `39 + 51k` boundaries by default, then generates the remaining frames seamlessly. Use `:<frames>` to cap anchor length, `:at=<idx>` for placement (negative counts from the end, e.g. `:at=-22` to bridge into an ending clip), `:no-audio` to skip source audio, and `:soft` for soft conditioning instead of a hard mask lock (supports arbitrary frame counts, `--canvas`, and `--latent-upscaler`).
 
 ```bash
+# Single-pass take: save lossless latent alongside seg1.mp4 for review, then extend without VAE round-trip
 tela render \
   --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
   --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 --spark on \
   --lora minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors:1.0:fold \
   --sampler euler --cfg 1.0 --shift 6/3 \
   --knots 1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0 \
-  --extend /abs/intro.mp4:39 --frames 124 --audio generate --seed 42 \
+  --frames 124 --audio generate --seed 42 \
+  --save-latent /abs/seg1.safetensors \
+  --prompt "She walks down the corridor as rain slows outside the glass." \
+  -o /abs/seg1.mp4
+
+tela render \
+  --checkpoint minimax_h3_fl2va_pruned_int8_convrot.safetensors \
+  --quant dit=int8 --quant text=int8 --quant vae-video-dec=int8 --spark on \
+  --lora minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors:1.0:fold \
+  --sampler euler --cfg 1.0 --shift 6/3 \
+  --knots 1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0 \
+  --extend /abs/seg1.safetensors:39:tail --frames 124 --audio generate --seed 43 \
+  --save-latent /abs/seg2.safetensors \
   --prompt "She turns toward the window as rain clears and footsteps fade down the corridor." \
-  -o /abs/continued.mp4
+  -o /abs/seg2.mp4
+
+tela decode /abs/seg1.safetensors /abs/seg2.safetensors:overlap=39 -o /abs/continued.mp4
 ```
 
 ## Gotchas & hard limits

@@ -8,6 +8,7 @@
 #include "engine/media.h"
 #include "engine/options.h"
 #include "engine/pipeline.h"
+#include "models/h3/av_latent.h"
 #include "models/h3/options.h"
 #include "serve.h"
 #include "serve/http.h"
@@ -274,6 +275,8 @@ struct TestBackendConfig {
   std::function<nlohmann::json()> list_models;
   std::function<std::optional<engine::ModelSpec>(std::string_view)> resolve_spec;
   std::function<const engine::Family*(std::string_view)> resolve_family;
+  std::function<std::vector<std::string>(std::string_view, std::string_view, std::span<const std::string>)>
+      effective_options;
   std::function<void(std::span<const fs::path>, const fs::path&, std::string_view)> concat_clips;
   std::string gpu_name = "CUDA GPU";
   std::string default_model = "tela";
@@ -311,6 +314,7 @@ class TestServer {
     b.list_models = std::move(cfg.list_models);
     b.resolve_spec = std::move(cfg.resolve_spec);
     b.resolve_family = std::move(cfg.resolve_family);
+    b.effective_options = std::move(cfg.effective_options);
     b.concat_clips = std::move(cfg.concat_clips);
     b.cancel_hook = std::move(cfg.cancel);
     if (cfg.vram_mb) {
@@ -357,6 +361,7 @@ class TestServer {
   }
 
   int port() const noexcept { return srv_->port(); }
+  std::uint64_t renders() const noexcept { return srv_->metrics().renders_total(); }
   serve::ServerStats stats() const noexcept { return srv_->stats(); }
   void start() { srv_->start(); }
   void stop() noexcept { srv_->stop(); }
@@ -4006,6 +4011,465 @@ void test_magi2_http_security_and_fps_seconds() {
   }
 }
 
+void test_serve_save_latent_and_latent_canvas_refine() {
+  TempDir tmp("tela_serve_save_latent");
+  const fs::path work_dir = tmp.dir / "work";
+  const fs::path models_dir = tmp.dir / "models";
+  fs::create_directories(work_dir);
+  fs::create_directories(models_dir / "latent_upscale_models");
+  write_stub_safetensors(models_dir / "latent_upscale_models" / "taomate_refvsr.safetensors",
+                         {"spatial_residual.depthwise.weight"});
+  write_stub_safetensors(models_dir / "latent_upscale_models" / "plain_up.safetensors", {"conv_in.weight"});
+
+  auto read_bytes = [](const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  };
+  auto wait_removed = [](const fs::path& p) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (std::chrono::steady_clock::now() < deadline) {
+      std::error_code ec;
+      if (!fs::exists(p, ec)) return true;
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    std::error_code ec;
+    return !fs::exists(p, ec);
+  };
+
+  models::h3::av_latent::Data tpl_lat;
+  tpl_lat.info = {.t = 2, .h = 2, .w = 2, .frames = 5, .audio_t = 10};
+  tpl_lat.video.assign(std::size_t(model::latent_channels) * 2 * 2 * 2, 0.25f);
+  tpl_lat.audio.assign(std::size_t(model::audio_in) * model::audio_streams * 10, 0.1f);
+  models::h3::av_latent::write(tmp.dir / "draft_tpl.safetensors", tpl_lat, "h3");
+  const std::string valid_lat_bytes = read_bytes(tmp.dir / "draft_tpl.safetensors");
+  tpl_lat.info.has_audio_state = true;
+  tpl_lat.audio_state = tpl_lat.audio;
+  models::h3::av_latent::write(tmp.dir / "early_tpl.safetensors", tpl_lat, "h3");
+  const std::string early_lat_bytes = read_bytes(tmp.dir / "early_tpl.safetensors");
+  {
+    const std::pair<std::string, TensorView> v{
+        "video",
+        {Dtype::f32, {model::latent_channels, 2, 2, 2}, reinterpret_cast<const std::byte*>(tpl_lat.video.data()),
+         tpl_lat.video.size() * sizeof(float)}};
+    const std::pair<std::string, std::string> bad_meta[] = {{"format", "other_v2"}, {"family", "h3"}};
+    write_safetensors(tmp.dir / "bad_fmt_tpl.safetensors", std::span(&v, 1), bad_meta);
+  }
+  const std::string bad_fmt_bytes = read_bytes(tmp.dir / "bad_fmt_tpl.safetensors");
+  const std::string fake_mp4(16u << 10, 'V');
+  const std::string big_lat_bytes(700u << 10, 'L');
+  const std::string api_key = "sk-latent-key-99";
+  const TestHeaders auth{{"Authorization", "Bearer " + api_key}};
+
+  std::mutex gate_mu;
+  std::condition_variable gate_cv;
+  bool hold = false, entered = false, fail_render = false, omit_latent = false, zero_byte_latent = false,
+       use_big_latent = false;
+  std::string last_canvas_opt;
+
+  TestBackendConfig backend;
+  backend.default_model = "base_video.safetensors";
+  backend.models_dir = models_dir;
+  backend.work_dir = work_dir;
+  backend.api_key = api_key;
+  backend.max_work_mb = 1;
+  backend.list_models = [] {
+    return nlohmann::json{
+        {"object", "list"},
+        {"data",
+         {{{"id", "base_video.safetensors"}, {"object", "model"}},
+          {{"id", "img_only.safetensors"}, {"object", "model"}}}},
+    };
+  };
+  backend.resolve_spec = [](std::string_view model) -> std::optional<engine::ModelSpec> {
+    engine::ModelSpec sp{};
+    sp.family = "h3";
+    sp.supports_image = true;
+    sp.supports_video = true;
+    sp.supports_save_latent = (model != "img_only.safetensors");
+    return sp;
+  };
+  backend.cancel = [&] {
+    {
+      std::lock_guard<std::mutex> lk(gate_mu);
+      hold = false;
+    }
+    gate_cv.notify_all();
+  };
+  backend.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn&) -> cli::RenderResult {
+    bool should_fail = false, skip_lat = false, zero_lat = false, big_lat = false;
+    {
+      std::unique_lock<std::mutex> lk(gate_mu);
+      last_canvas_opt = cli::find_option_value(spec.options, "canvas");
+      entered = true;
+      gate_cv.notify_all();
+      gate_cv.wait(lk, [&] { return !hold; });
+      should_fail = fail_render;
+      skip_lat = omit_latent;
+      zero_lat = zero_byte_latent;
+      big_lat = use_big_latent;
+    }
+    check::write_text(parse::path_from_utf8(spec.out), fake_mp4);
+    if (!spec.latent_out.empty() && !skip_lat) {
+      check::write_text(parse::path_from_utf8(spec.latent_out),
+                        zero_lat ? std::string_view{} : std::string_view(big_lat ? big_lat_bytes : valid_lat_bytes));
+    }
+    if (should_fail) throw std::runtime_error("simulated_latent_render_fail");
+    return cli::RenderResult{spec.out, 2.0, 1.0, 0.2, 0.1, 0.0, 0.5, 0.2, 0.1, false, 22, 64, 32, 0, 0};
+  };
+
+  TestServer server(std::move(backend), "127.0.0.1", 0, 16);
+  server.start();
+  TestClient cli_http("127.0.0.1", server.port());
+
+  auto wait_status = [&](const std::string& id, std::string_view want) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    nlohmann::json j;
+    while (std::chrono::steady_clock::now() < deadline) {
+      const auto g = cli_http.Get("/v1/videos/" + id, auth);
+      require(g && g->status == 200, "poll GET /v1/videos/{id} 200");
+      j = nlohmann::json::parse(g->body);
+      if (j["status"].is_string() && j["status"].get<std::string>() == want) return j;
+      std::this_thread::yield();
+    }
+    require(false, "timed out waiting for status=" + std::string(want) + ", got " + j.dump());
+    return j;
+  };
+
+  std::vector<std::uint8_t> rgba(4 * 4 * 4, 200);
+  const fs::path png_p = tmp.dir / "m.png";
+  write_test_rgba_png(rgba.data(), 4, 4, png_p);
+  std::ifstream png_in(png_p, std::ios::binary);
+  const std::string png_uri =
+      "data:image/png;base64," +
+      cli::base64::encode(std::string((std::istreambuf_iterator<char>(png_in)), std::istreambuf_iterator<char>()));
+
+  const std::vector<std::string> bad_payloads = {
+      R"({"prompt":"x","save_latent":"/tmp/evil.safetensors"})",
+      R"({"prompt":"x","options":["save-latent=/tmp/evil.safetensors"]})",
+      R"({"shots":[{"prompt":"a"},{"prompt":"b"}],"save_latent":true})",
+      R"({"prompt":"x","upscaler":"relayvsr:x2","save_latent":true})",
+      R"({"prompt":"x","latent_upscaler":"up.safetensors:denoise=0.4","save_latent":true})",
+      R"({"prompt":"x","latent_upscaler":"none:denoise=0.3","save_latent":true})",
+      R"({"prompt":"x","options":["resume-step=2"],"canvas":"data:application/x-safetensors;base64,)" +
+          cli::base64::encode(valid_lat_bytes) + R"(","save_latent":true})",
+      R"({"prompt":"x","canvas":")" + png_uri + R"(","mask":")" + png_uri + R"(","save_latent":true})",
+      R"({"prompt":"x","canvas":")" + png_uri + R"(","inpaint_mask":")" + png_uri + R"(","save_latent":true})",
+      R"({"prompt":"x","canvas":")" + png_uri + R"(","mask":")" + png_uri + R"(","facefix":true,"save_latent":true})",
+      R"({"prompt":"x","frames":1,"save_latent":true})",
+      R"({"prompt":"x","model":"img_only.safetensors","save_latent":true})",
+  };
+  for (const std::string& body : bad_payloads) {
+    const auto r = cli_http.Post("/v1/videos", auth, body, "application/json");
+    require(r && r->status == 400, "incompatible save_latent rejected with 400: " + body);
+    assert_openai_error_envelope(400, r->body, "invalid_request_error", body);
+    const std::string emsg = nlohmann::json::parse(r->body)["error"]["message"].get<std::string>();
+    require(emsg.find("--") == std::string::npos, "HTTP save_latent error omits CLI '--' flags: " + emsg);
+  }
+  for (const char* empty_sl : {"", "   "}) {
+    const TestUploadItems mp_empty_sl = {
+        {"prompt", "empty sl", "", ""},
+        {"save_latent", empty_sl, "", ""},
+    };
+    const auto r_emp = cli_http.Post("/v1/videos", auth, mp_empty_sl);
+    require(r_emp && r_emp->status == 400 &&
+                nlohmann::json::parse(r_emp->body)["error"]["param"] == "save_latent",
+            "empty multipart save_latent rejected with 400");
+  }
+  const auto img_bad =
+      cli_http.Post("/v1/images/generations", auth, R"({"prompt":"x","save_latent":true})", "application/json");
+  require(img_bad && img_bad->status == 400, "/v1/images/generations rejects save_latent");
+
+  const auto r_plain = cli_http.Post("/v1/videos", auth, R"({"prompt":"plain","frames":22})", "application/json");
+  require(r_plain && r_plain->status == 202, "plain video job accepted");
+  const auto j_plain_0 = nlohmann::json::parse(r_plain->body);
+  require(j_plain_0["latent_requested"] == false && j_plain_0["latent_available"] == false &&
+              j_plain_0["latent_bytes"] == 0,
+          "default video job reports latent_requested=false");
+  const std::string id_plain = j_plain_0["id"].get<std::string>();
+  const auto j_plain_done = wait_status(id_plain, "completed");
+  require(j_plain_done["latent_requested"] == false && j_plain_done["latent_available"] == false &&
+              j_plain_done["latent_bytes"] == 0,
+          "completed default video job keeps latent_available=false");
+  const auto l_not_req = cli_http.Get("/v1/videos/" + id_plain + "/latent", auth);
+  require(l_not_req && l_not_req->status == 404 &&
+              nlohmann::json::parse(l_not_req->body)["error"]["code"] == "latent_not_saved",
+          "GET /latent returns 404 latent_not_saved when not requested");
+  const auto l_missing = cli_http.Get("/v1/videos/vid_missing/latent", auth);
+  require(l_missing && l_missing->status == 404 &&
+              nlohmann::json::parse(l_missing->body)["error"]["code"] == "not_found",
+          "GET /latent returns 404 not_found for unknown job");
+
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    hold = true, entered = false;
+  }
+  const auto r_lat =
+      cli_http.Post("/v1/videos", auth, R"({"prompt":"draft","frames":22,"save_latent":true})", "application/json");
+  require(r_lat && r_lat->status == 202, "save_latent JSON job accepted");
+  const auto j_lat_0 = nlohmann::json::parse(r_lat->body);
+  require(j_lat_0["latent_requested"] == true && j_lat_0["latent_available"] == false && j_lat_0["latent_bytes"] == 0,
+          "queued save_latent job reports latent_requested=true, latent_available=false");
+  const std::string id_lat = j_lat_0["id"].get<std::string>();
+  {
+    std::unique_lock<std::mutex> lk(gate_mu);
+    require(gate_cv.wait_for(lk, std::chrono::seconds(5), [&] { return entered; }), "draft job entered render");
+  }
+  const auto l_running = cli_http.Get("/v1/videos/" + id_lat + "/latent", auth);
+  require(l_running && l_running->status == 409 && l_running->get_header_value("x-should-retry") == "false",
+          "GET /latent while in_progress returns 409 x-should-retry=false");
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    hold = false;
+  }
+  gate_cv.notify_all();
+
+  const auto j_lat_done = wait_status(id_lat, "completed");
+  require(j_lat_done["latent_requested"] == true && j_lat_done["latent_available"] == true &&
+              j_lat_done["latent_bytes"] == valid_lat_bytes.size(),
+          "completed save_latent job exposes latent_available=true and exact latent_bytes");
+  const auto l_unauth = cli_http.Get("/v1/videos/" + id_lat + "/latent");
+  require(l_unauth && l_unauth->status == 401, "GET /latent enforces API key auth");
+  const auto l_405 = cli_http.Post("/v1/videos/" + id_lat + "/latent", auth, "", "application/json");
+  require(l_405 && l_405->status == 405 && l_405->get_header_value("Allow") == "GET",
+          "POST /latent returns 405 Allow: GET");
+  const auto l_ok = cli_http.Get("/v1/videos/" + id_lat + "/latent", auth);
+  require(l_ok && l_ok->status == 200 && l_ok->body == valid_lat_bytes &&
+              l_ok->get_header_value("Content-Type") == "application/x-safetensors" &&
+              l_ok->get_header_value("Content-Disposition").find(id_lat + ".safetensors") != std::string::npos,
+          "GET /latent streams exact safetensors bytes, MIME type, and filename");
+
+  const TestUploadItems mp_save = {
+      {"prompt", "mp draft", "", ""},
+      {"frames", "22", "", ""},
+      {"save_latent", "true", "", ""},
+  };
+  const auto r_mp_lat = cli_http.Post("/v1/videos", auth, mp_save);
+  require(r_mp_lat && r_mp_lat->status == 202, "multipart save_latent=true accepted");
+  const std::string id_mp = nlohmann::json::parse(r_mp_lat->body)["id"].get<std::string>();
+  const auto j_mp_done = wait_status(id_mp, "completed");
+  require(j_mp_done["latent_available"] == true, "multipart save_latent completes with latent_available=true");
+
+  const TestUploadItems mp_refine = {
+      {"prompt", "refine draft", "", ""},
+      {"latent_upscaler", "up.safetensors:denoise=0.5:steps=4:sampler=euler:size=64x64", "", ""},
+      {"canvas", l_ok->body, "draft.safetensors", "application/x-safetensors"},
+  };
+  const auto r_ref = cli_http.Post("/v1/videos", auth, mp_refine);
+  require(r_ref && r_ref->status == 202, "multipart latent canvas refine accepted");
+  const std::string id_ref = nlohmann::json::parse(r_ref->body)["id"].get<std::string>();
+  (void)wait_status(id_ref, "completed");
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    require(parse::path_from_utf8(last_canvas_opt).extension() == ".safetensors",
+            "stage-2 refine backend received uploaded .safetensors canvas");
+  }
+
+  const TestUploadItems mp_refvsr = {
+      {"prompt", "refvsr draft", "", ""},
+      {"latent_upscaler", "taomate_refvsr.safetensors:x2", "", ""},
+      {"canvas", l_ok->body, "draft.safetensors", "application/x-safetensors"},
+  };
+  const auto r_refvsr = cli_http.Post("/v1/videos", auth, mp_refvsr);
+  require(r_refvsr && r_refvsr->status == 202,
+          "models_dir TaoMate-RefVSR auto-detects and accepts latent canvas: " + (r_refvsr ? r_refvsr->body : ""));
+  (void)wait_status(nlohmann::json::parse(r_refvsr->body)["id"].get<std::string>(), "completed");
+
+  const TestUploadItems mp_plain_up = {
+      {"prompt", "plain up", "", ""},
+      {"latent_upscaler", "plain_up.safetensors:x2", "", ""},
+      {"canvas", l_ok->body, "draft.safetensors", "application/x-safetensors"},
+  };
+  const auto r_plain_up = cli_http.Post("/v1/videos", auth, mp_plain_up);
+  require(r_plain_up && r_plain_up->status == 400, "non-RefVSR :x2 upsampler still rejects latent canvas with 400");
+
+  const TestUploadItems mp_early = {
+      {"prompt", "bad early", "", ""},
+      {"latent_upscaler", "up.safetensors:denoise=0.5", "", ""},
+      {"canvas", early_lat_bytes, "early.safetensors", "application/x-safetensors"},
+  };
+  const auto r_early = cli_http.Post("/v1/videos", auth, mp_early);
+  require(r_early && r_early->status == 400, "early-stop audio_state latent canvas rejected synchronously with 400");
+
+  const TestUploadItems mp_bad_fmt = {
+      {"prompt", "bad fmt", "", ""},
+      {"latent_upscaler", "up.safetensors:denoise=0.5", "", ""},
+      {"canvas", bad_fmt_bytes, "bad.safetensors", "application/x-safetensors"},
+  };
+  const auto r_bad_fmt = cli_http.Post("/v1/videos", auth, mp_bad_fmt);
+  require(r_bad_fmt && r_bad_fmt->status == 400, "invalid format latent canvas rejected synchronously with 400");
+
+  const std::string work_u8 = parse::utf8_from_path(work_dir);
+  for (const char* corrupt_payload : {"short", "not_a_valid_safetensors_payload_1234"}) {
+    for (bool with_lu : {true, false}) {
+      TestUploadItems mp_corrupt = {
+          {"prompt", "corrupt", "", ""},
+          {"canvas", corrupt_payload, "corrupt.safetensors", "application/x-safetensors"},
+      };
+      if (with_lu) mp_corrupt.push_back({"latent_upscaler", "up.safetensors:denoise=0.5", "", ""});
+      const auto r_cor = cli_http.Post("/v1/videos", auth, mp_corrupt);
+      require(r_cor && r_cor->status == 400,
+              "corrupt safetensors upload rejected with 400: " + (r_cor ? r_cor->body : ""));
+      require(r_cor->body.find(work_u8) == std::string::npos && r_cor->body.find("in_") == std::string::npos,
+              "corrupt safetensors 400 must not leak internal work_dir path: " + r_cor->body);
+    }
+  }
+
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    fail_render = true;
+  }
+  const auto r_fail =
+      cli_http.Post("/v1/videos", auth, R"({"prompt":"fail_lat","frames":22,"save_latent":true})", "application/json");
+  require(r_fail && r_fail->status == 202, "failing save_latent job queued");
+  const std::string id_fail = nlohmann::json::parse(r_fail->body)["id"].get<std::string>();
+  const auto j_fail = wait_status(id_fail, "failed");
+  require(j_fail["latent_requested"] == true && j_fail["latent_available"] == false && j_fail["latent_bytes"] == 0,
+          "failed save_latent job reports latent_available=false");
+  const auto l_fail = cli_http.Get("/v1/videos/" + id_fail + "/latent", auth);
+  require(l_fail && l_fail->status == 400 &&
+              nlohmann::json::parse(l_fail->body)["error"]["code"] == "video_failed",
+          "GET /latent on failed job returns 400 video_failed");
+  require(wait_removed(work_dir / (id_fail + ".safetensors")) && wait_removed(work_dir / (id_fail + ".mp4")),
+          "failed save_latent job removes both mp4 and safetensors from work_dir");
+
+  const std::uint64_t renders_before_omit = server.renders();
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    fail_render = false, omit_latent = true, zero_byte_latent = false;
+  }
+  const auto r_omit =
+      cli_http.Post("/v1/videos", auth, R"({"prompt":"omit_lat","frames":22,"save_latent":true})", "application/json");
+  require(r_omit && r_omit->status == 202, "missing-latent job queued");
+  const std::string id_omit = nlohmann::json::parse(r_omit->body)["id"].get<std::string>();
+  (void)wait_status(id_omit, "failed");
+  require(wait_removed(work_dir / (id_omit + ".mp4")), "missing-latent failure fails closed and cleans up mp4");
+  require(server.renders() == renders_before_omit,
+          "renders() counter must stay unchanged after missing-latent job failure");
+
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    omit_latent = false, zero_byte_latent = true;
+  }
+  const auto r_zero =
+      cli_http.Post("/v1/videos", auth, R"({"prompt":"zero_lat","frames":22,"save_latent":true})", "application/json");
+  require(r_zero && r_zero->status == 202, "0-byte latent job queued");
+  const std::string id_zero = nlohmann::json::parse(r_zero->body)["id"].get<std::string>();
+  (void)wait_status(id_zero, "failed");
+  require(wait_removed(work_dir / (id_zero + ".mp4")) && wait_removed(work_dir / (id_zero + ".safetensors")),
+          "0-byte latent fails closed and cleans up mp4 and safetensors");
+  require(server.renders() == renders_before_omit,
+          "renders() counter must stay unchanged after 0-byte latent job failure");
+
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    omit_latent = false, zero_byte_latent = false, hold = true, entered = false;
+  }
+  const auto r_cancel =
+      cli_http.Post("/v1/videos", auth, R"({"prompt":"cancel_lat","frames":22,"save_latent":true})", "application/json");
+  require(r_cancel && r_cancel->status == 202, "cancel save_latent job queued");
+  const std::string id_cancel = nlohmann::json::parse(r_cancel->body)["id"].get<std::string>();
+  {
+    std::unique_lock<std::mutex> lk(gate_mu);
+    require(gate_cv.wait_for(lk, std::chrono::seconds(5), [&] { return entered; }), "cancel job entered render");
+  }
+  const auto del_cancel = cli_http.Delete("/v1/videos/" + id_cancel, auth);
+  require(del_cancel && del_cancel->status == 200, "DELETE active save_latent job cancels cleanly");
+  const auto r_fence = cli_http.Post("/v1/videos", auth, R"({"prompt":"fence","frames":22})", "application/json");
+  require(r_fence && r_fence->status == 202, "fence job queued after cancel");
+  const std::string id_fence = nlohmann::json::parse(r_fence->body)["id"].get<std::string>();
+  (void)wait_status(id_fence, "completed");
+  require(wait_removed(work_dir / (id_cancel + ".safetensors")) && wait_removed(work_dir / (id_cancel + ".mp4")),
+          "cancelled save_latent job removes both mp4 and safetensors");
+  const auto del_fence = cli_http.Delete("/v1/videos/" + id_fence, auth);
+  require(del_fence && del_fence->status == 200, "DELETE fence job cleans up");
+
+  constexpr int k_readers = 8;
+  std::barrier gate(k_readers + 1);
+  std::atomic<bool> intact{true};
+  std::vector<std::thread> threads;
+  for (int i = 0; i < k_readers; ++i) {
+    threads.emplace_back([&] {
+      TestClient c("127.0.0.1", server.port());
+      gate.arrive_and_wait();
+      const auto r = c.Get("/v1/videos/" + id_lat + "/latent", auth);
+      if (r && r->status == 200) {
+        if (r->body != valid_lat_bytes) intact.store(false, std::memory_order_relaxed);
+      } else if (!r || r->status != 404) {
+        intact.store(false, std::memory_order_relaxed);
+      }
+    });
+  }
+  threads.emplace_back([&] {
+    TestClient c("127.0.0.1", server.port());
+    gate.arrive_and_wait();
+    std::this_thread::yield();
+    const auto del = c.Delete("/v1/videos/" + id_lat, auth);
+    if (!del || del->status != 200) intact.store(false, std::memory_order_relaxed);
+  });
+  for (auto& th : threads) th.join();
+  require(intact.load(), "8-thread GET /latent vs DELETE TOCTOU: zero partial reads or errors");
+  require(wait_removed(work_dir / (id_lat + ".safetensors")) && wait_removed(work_dir / (id_lat + ".mp4")),
+          "DELETE removes both mp4 and safetensors after concurrent readers finish");
+
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    use_big_latent = true;
+  }
+  const auto r_big1 =
+      cli_http.Post("/v1/videos", auth, R"({"prompt":"big1","frames":22,"save_latent":true})", "application/json");
+  require(r_big1 && r_big1->status == 202, "big latent job 1 queued");
+  const std::string id_big1 = nlohmann::json::parse(r_big1->body)["id"].get<std::string>();
+  (void)wait_status(id_big1, "completed");
+  const auto r_big2 =
+      cli_http.Post("/v1/videos", auth, R"({"prompt":"big2","frames":22,"save_latent":true})", "application/json");
+  require(r_big2 && r_big2->status == 202, "big latent job 2 queued");
+  const std::string id_big2 = nlohmann::json::parse(r_big2->body)["id"].get<std::string>();
+  (void)wait_status(id_big2, "completed");
+  const auto trigger_reap = cli_http.Get("/v1/videos", auth);
+  require(trigger_reap && trigger_reap->status == 200, "GET /v1/videos triggers max_work_mb accounting");
+  const auto big1_after = cli_http.Get("/v1/videos/" + id_big1 + "/latent", auth);
+  require(big1_after && big1_after->status == 404 && wait_removed(work_dir / (id_big1 + ".safetensors")),
+          "max_work_mb accounts for latent_bytes and evicts oldest finished job + safetensors");
+
+  server.stop();
+
+  for (const char* startup_opt : {"upscaler=relayvsr:x2", "latent-upscaler=up.safetensors:denoise=0.5"}) {
+    cli::ServeOptionConfig pol;
+    const std::vector<std::string> startup_opts = {"checkpoint=base.safetensors", startup_opt};
+    cli::partition_startup_options(startup_opts, pol);
+    pol.startup_checkpoint = "base.safetensors";
+    pol.startup_family = "h3";
+    TestBackendConfig sb;
+    sb.default_model = "base.safetensors";
+    sb.work_dir = tmp.dir / "work_startup";
+    sb.resolve_spec = [](std::string_view) -> std::optional<engine::ModelSpec> {
+      engine::ModelSpec sp{};
+      sp.family = "h3", sp.supports_video = true, sp.supports_save_latent = true;
+      return sp;
+    };
+    sb.effective_options = [pol](std::string_view, std::string_view fam, std::span<const std::string> job_opts) {
+      return cli::build_effective_options(pol, pol.startup_checkpoint, std::string(fam), job_opts);
+    };
+    sb.render = [&](const cli::RenderSpec& spec, const serve::ProgressFn&) -> cli::RenderResult {
+      check::write_text(parse::path_from_utf8(spec.out), fake_mp4);
+      if (!spec.latent_out.empty()) check::write_text(parse::path_from_utf8(spec.latent_out), valid_lat_bytes);
+      return cli::RenderResult{spec.out, 1.0, 0.5, 0.1, 0.0, 0.0, 0.2, 0.1, 0.0, false, 22, 64, 32, 0, 0};
+    };
+    TestServer ssrv(std::move(sb), "127.0.0.1", 0, 4);
+    ssrv.start();
+    TestClient sc("127.0.0.1", ssrv.port());
+    const auto r_rej = sc.Post("/v1/videos", R"({"prompt":"s","frames":22,"save_latent":true})", "application/json");
+    require(r_rej && r_rej->status == 400 && r_rej->body.find("--") == std::string::npos,
+            std::string("startup ") + startup_opt + " rejects save_latent synchronously with 400");
+    if (std::string_view(startup_opt).starts_with("latent-upscaler=")) {
+      const auto r_ovr = sc.Post(
+          "/v1/videos", R"({"prompt":"s","frames":22,"latent_upscaler":"off","save_latent":true})", "application/json");
+      require(r_ovr && r_ovr->status == 202, "per-request latent_upscaler=off overrides startup flag for save_latent");
+    }
+    ssrv.stop();
+  }
+}
+
 }
 
 int main() {
@@ -4041,5 +4505,6 @@ int main() {
     test_serve_audit_regressions();
     test_utf8_work_dir_media_roundtrip();
     test_magi2_http_security_and_fps_seconds();
+    test_serve_save_latent_and_latent_canvas_refine();
   });
 }

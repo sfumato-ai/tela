@@ -9,6 +9,7 @@
 #include "tela/engine.h"
 #include "models/common/sampler.h"
 #include "gpu/memory_plan.h"
+#include "models/h3/av_latent.h"
 #include "models/h3/config.h"
 #include "models/h3/dit.h"
 #include "models/h3/latent_upscaler.h"
@@ -1228,11 +1229,12 @@ void test_partial_audio_lock_matrix() {
     require(!models::h3::carry_standalone_canvas_audio(true, true, AM::locked_latent, k_win),
             "standalone RefVSR + locked_latent partial audio window must NOT carry stale canvas audio");
     require(models::h3::carry_standalone_canvas_audio(true, true, AM::locked_latent, k_none) &&
-                models::h3::carry_standalone_canvas_audio(true, true, AM::generate, k_none) &&
-                models::h3::carry_standalone_canvas_audio(true, true, AM::forced, k_none),
-            "standalone RefVSR without partial audio window carries canvas audio latent");
-    require(!models::h3::carry_standalone_canvas_audio(true, false, AM::generate, k_none) &&
-                !models::h3::carry_standalone_canvas_audio(false, true, AM::generate, k_none),
+                !models::h3::carry_standalone_canvas_audio(true, true, AM::generate, k_none) &&
+                !models::h3::carry_standalone_canvas_audio(true, true, AM::forced, k_none) &&
+                !models::h3::carry_standalone_canvas_audio(true, true, AM::none, k_none),
+            "standalone RefVSR/latent refine carries canvas audio latent only when resolved to locked_latent");
+    require(!models::h3::carry_standalone_canvas_audio(true, false, AM::locked_latent, k_none) &&
+                !models::h3::carry_standalone_canvas_audio(false, true, AM::locked_latent, k_none),
             "carry_standalone_canvas_audio requires both skip_stage1_dit and has_canvas_audio");
 
     const bool carried = models::h3::carry_standalone_canvas_audio(true, true, AM::forced, k_win);
@@ -1681,6 +1683,84 @@ void test_issue_549_image_model_ref_two_stage_geometry() {
   check_case("up.safetensors:4+2:size=1056x1920", 1056, 1920);
 }
 
+void test_latent_canvas_stage2_refine_and_refvsr() {
+  TempDir td("lu_latent_canvas");
+  const fs::path base_p = td.dir / "up_base.safetensors";
+  const fs::path sr_p = td.dir / "taomate_sr.safetensors";
+  const fs::path mask_p = td.dir / "mask.png";
+  write_synthetic_upscaler(base_p, Dtype::f32, 64, 16, 5, false, false, false);
+  write_synthetic_upscaler(sr_p, Dtype::f32, 64, 16, 5, false, true, false);
+  check::write_text(mask_p, "stub");
+
+  const fs::path draft_p = td.dir / "draft.safetensors";
+  const fs::path early_p = td.dir / "early.safetensors";
+  const fs::path bad_fmt_p = td.dir / "bad_fmt.safetensors";
+  const fs::path short_p = td.dir / "short.safetensors";
+  const fs::path corrupt_p = td.dir / "corrupt.safetensors";
+  models::h3::av_latent::Data lat;
+  lat.info = {.t = 2, .h = 2, .w = 2, .frames = 5, .audio_t = 10};
+  lat.video.assign(std::size_t(model::latent_channels) * 2 * 2 * 2, 0.25f);
+  lat.audio.assign(std::size_t(model::audio_in) * model::audio_streams * 10, 0.1f);
+  models::h3::av_latent::write(draft_p, lat, "h3");
+  lat.info.has_audio_state = true;
+  lat.audio_state = lat.audio;
+  models::h3::av_latent::write(early_p, lat, "h3");
+  const std::pair<std::string, TensorView> bad_v{
+      "video",
+      {Dtype::f32, {model::latent_channels, 2, 2, 2}, reinterpret_cast<const std::byte*>(lat.video.data()),
+       lat.video.size() * sizeof(float)}};
+  const std::pair<std::string, std::string> bad_meta[] = {{"format", "other_v2"}, {"family", "h3"}};
+  write_safetensors(bad_fmt_p, std::span(&bad_v, 1), bad_meta);
+  check::write_text(short_p, "bad");
+  check::write_text(corrupt_p, "not_a_safetensors_file_payload");
+
+  const std::string opt_draft = "canvas=" + parse::utf8_from_path(draft_p);
+  const std::string opt_early = "canvas=" + parse::utf8_from_path(early_p);
+  const std::string opt_bad_fmt = "canvas=" + parse::utf8_from_path(bad_fmt_p);
+  const std::string opt_short = "canvas=" + parse::utf8_from_path(short_p);
+  const std::string opt_corrupt = "canvas=" + parse::utf8_from_path(corrupt_p);
+  const std::string opt_mask = "mask=" + parse::utf8_from_path(mask_p);
+  const std::string opt_refine = "latent-upscaler=" + parse::utf8_from_path(base_p) + ":denoise=0.5:steps=4:sampler=euler:size=64x64";
+  const std::string opt_same = "latent-upscaler=none:denoise=0.35:steps=3";
+  const std::string opt_refvsr = "latent-upscaler=" + parse::utf8_from_path(sr_p) + ":x2";
+  const std::string opt_split = "latent-upscaler=" + parse::utf8_from_path(base_p) + ":2+1";
+  const std::string opt_up_only = "latent-upscaler=" + parse::utf8_from_path(base_p) + ":x2";
+
+  auto check_ok = [](std::initializer_list<std::string_view> pairs, const char* label) {
+    const std::vector<std::string_view> v(pairs);
+    require(error_of([&] { models::h3::family().validate(engine::parse(v)); }).empty(), label);
+  };
+  auto check_err = [](std::initializer_list<std::string_view> pairs, const char* label) {
+    const std::vector<std::string_view> v(pairs);
+    require(!error_of([&] { models::h3::family().validate(engine::parse(v)); }).empty(), label);
+  };
+
+  check_ok({opt_refine, opt_draft}, "latent canvas accepted in refine mode");
+  check_ok({opt_same, opt_draft}, "latent canvas accepted in same-size refine mode");
+  check_ok({opt_refvsr, opt_draft}, "latent canvas accepted in auto-detected TaoMate-RefVSR mode");
+  check_err({opt_split, "steps=3", opt_draft}, "latent canvas rejected in split mode");
+  check_err({opt_up_only, opt_draft}, "latent canvas rejected in upscale-only mode");
+  check_err({opt_refine, opt_draft, opt_mask}, "masked latent canvas rejected in refine mode");
+  check_err({opt_refine, opt_draft, "denoise=0.5"}, "latent canvas refine rejects top-level denoise < 1.0");
+  check_err({opt_refine, opt_early}, "latent canvas refine rejects early-stop audio_state upfront");
+  check_err({opt_refvsr, opt_early}, "latent canvas RefVSR rejects early-stop audio_state upfront");
+  check_err({opt_refine, opt_bad_fmt}, "latent canvas refine rejects foreign format metadata upfront");
+  for (const std::string& bad_opt : {opt_short, opt_corrupt}) {
+    const std::vector<std::string_view> v = {opt_refine, bad_opt};
+    bool caught_validation = false;
+    std::string msg;
+    try {
+      models::h3::family().validate(engine::parse(v));
+    } catch (const engine::ValidationError& e) {
+      caught_validation = true;
+      msg = e.what();
+    }
+    require(caught_validation && msg.find("invalid safetensors latent file") != std::string::npos &&
+                msg.find(parse::utf8_from_path(td.dir)) == std::string::npos,
+            "corrupt latent canvas throws ValidationError with zero path leak: " + msg);
+  }
+}
+
 }
 
 int main() {
@@ -1698,5 +1778,6 @@ int main() {
   test_stage2_spark_warmup_cartesian_matrix();
   test_video_only_lora_audio_warning();
   test_issue_549_image_model_ref_two_stage_geometry();
+  test_latent_canvas_stage2_refine_and_refvsr();
   return 0;
 }

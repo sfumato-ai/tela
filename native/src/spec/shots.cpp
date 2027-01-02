@@ -70,32 +70,6 @@ bool is_off_token(std::string_view s) {
   return low.empty() || low == "none" || low == "off";
 }
 
-bool is_inactive_latent_only_val(std::string_view v) {
-  const std::string low = ascii_lower(parse::trim(v));
-  return low.empty() || low == "0" || low == "off" || low == "none" || low == "false";
-}
-
-std::string active_latent_only_key(std::span<const std::string> opts, const engine::Family* family) {
-  std::vector<std::pair<std::string, std::string>> last;
-  for (const std::string& o : opts) {
-    const auto [k, v, has_eq] = parse::split_pair(o, true);
-    const engine::OptionDef* def = find_known_option(k, family);
-    if (!def || def->role != engine::OptionRole::latent_only) continue;
-    const std::string val = has_eq ? std::string(v) : std::string("1");
-    auto it = std::find_if(last.begin(), last.end(), [&](const auto& p) { return p.first == k; });
-    if (it != last.end()) it->second = val;
-    else last.emplace_back(k, val);
-  }
-  for (const auto& [k, v] : last)
-    if (!is_inactive_latent_only_val(v)) return k;
-  return {};
-}
-
-bool is_decode_disabled(std::span<const std::string> opts) {
-  const std::string v = find_option_value(opts, "decode");
-  return !v.empty() && is_inactive_latent_only_val(v);
-}
-
 std::string role_key(engine::OptionRole role, const engine::Family* family) {
   const engine::OptionDef* def = find_known_role(role, family);
   return def ? std::string(def->key) : std::string{};

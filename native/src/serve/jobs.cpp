@@ -80,6 +80,9 @@ struct JobRecord {
     bool has_ended = false;
     fs::path output_path;
     std::shared_ptr<ArtifactFile> artifact;
+    fs::path latent_path;
+    std::shared_ptr<ArtifactFile> latent_artifact;
+    bool latent_requested = false;
     PreviewFrame preview;
     std::uint64_t preview_seq = 0;
     nlohmann::json meta_json = nlohmann::json::object();
@@ -182,6 +185,12 @@ struct JobStoreCore {
             snap.has_artifact = true;
             snap.artifact_bytes = rec.artifact->bytes;
         }
+        snap.latent_requested = rec.latent_requested;
+        snap.latent_path = rec.latent_path;
+        if (rec.latent_artifact && !rec.latent_artifact->pending_unlink) {
+            snap.has_latent = true;
+            snap.latent_bytes = rec.latent_artifact->bytes;
+        }
         snap.preview = rec.preview;
         snap.meta_json = rec.meta_json;
         snap.payload_json = rec.payload_json;
@@ -244,6 +253,7 @@ struct JobStoreCore {
             const JobSnapshot snap = make_snapshot_locked(rec, clock->steady_now());
             collect_watches_locked(rec.id, &snap, deferred.watches);
             release_artifact_locked(rec.artifact, deferred);
+            release_artifact_locked(rec.latent_artifact, deferred);
             detach_record_resources_locked(rec, deferred);
             jobs.erase(jt);
             order.erase(it);
@@ -281,6 +291,7 @@ struct JobStoreCore {
                 const JobSnapshot snap = make_snapshot_locked(rec, now_tp);
                 collect_watches_locked(rec.id, &snap, deferred.watches);
                 release_artifact_locked(rec.artifact, deferred);
+                release_artifact_locked(rec.latent_artifact, deferred);
                 detach_record_resources_locked(rec, deferred);
                 jobs.erase(jt);
                 it = order.erase(it);
@@ -410,6 +421,7 @@ JobStore::~JobStore() noexcept {
         core_->io_pool = nullptr;
         for (auto& [_, rec] : core_->jobs) {
             core_->release_artifact_locked(rec.artifact, deferred);
+            core_->release_artifact_locked(rec.latent_artifact, deferred);
             core_->detach_record_resources_locked(rec, deferred);
         }
         for (auto& [_, img] : core_->images) {
@@ -474,6 +486,8 @@ std::optional<JobSnapshot> JobStore::enqueue(JobSpec spec) {
                 rec.created_at_s = now_s;
                 rec.remixed_from_video_id = std::move(spec.remixed_from_video_id);
                 rec.output_path = std::move(spec.output_path);
+                rec.latent_path = std::move(spec.latent_path);
+                rec.latent_requested = spec.latent_requested;
                 rec.payload_json = std::move(spec.payload_json);
                 rec.render_spec = std::move(spec.render_spec);
                 rec.shots = std::move(spec.shots);
@@ -598,7 +612,8 @@ bool JobStore::record_preview(std::string_view id, std::uint64_t claim_epoch,
 
 bool JobStore::complete(std::string_view id, std::uint64_t claim_epoch,
                         const fs::path& artifact_path, std::uint64_t artifact_bytes,
-                        nlohmann::json meta_json) {
+                        nlohmann::json meta_json, const fs::path& latent_path,
+                        std::uint64_t latent_bytes) {
     DeferredWork deferred;
     bool ok = false;
     TaskPool* stale_pool = nullptr;
@@ -622,6 +637,15 @@ bool JobStore::complete(std::string_view id, std::uint64_t claim_epoch,
                 rec.output_path = artifact_path;
                 core_->live_bytes += artifact_bytes;
             }
+            if (!latent_path.empty()) {
+                auto lart = std::make_shared<ArtifactFile>();
+                lart->local_path = latent_path;
+                lart->bytes = latent_bytes;
+                lart->tracked_live = true;
+                rec.latent_artifact = std::move(lart);
+                rec.latent_path = latent_path;
+                core_->live_bytes += latent_bytes;
+            }
             rec.status = JobStatus::completed;
             rec.progress = 100;
             rec.completed_at_s = now_s;
@@ -639,8 +663,9 @@ bool JobStore::complete(std::string_view id, std::uint64_t claim_epoch,
             ok = true;
         }
     }
-    if (!ok && !artifact_path.empty()) {
-        schedule_unlink(stale_pool, artifact_path);
+    if (!ok) {
+        if (!artifact_path.empty()) schedule_unlink(stale_pool, artifact_path);
+        if (!latent_path.empty()) schedule_unlink(stale_pool, latent_path);
     }
     deferred.run();
     return ok;
@@ -837,6 +862,7 @@ DeleteResult JobStore::erase(std::string_view id, JobSnapshot* out) {
             if (out != nullptr) *out = final_snap;
             core_->collect_watches_locked(rec.id, &final_snap, deferred.watches);
             core_->release_artifact_locked(rec.artifact, deferred);
+            core_->release_artifact_locked(rec.latent_artifact, deferred);
             core_->detach_record_resources_locked(rec, deferred);
 
             const std::string erased_id = rec.id;
@@ -868,22 +894,38 @@ std::optional<JobSnapshot> JobStore::get(std::string_view id) {
     return snap;
 }
 
-ArtifactPin JobStore::pin_artifact(std::string_view id) {
+namespace {
+
+ArtifactPin pin_record_artifact(const std::shared_ptr<JobStoreCore>& core, std::string_view id,
+                                bool latent) {
     DeferredWork deferred;
     ArtifactPin pin;
     {
-        std::lock_guard lk(core_->jobs_mu);
-        deferred.io_pool = core_->io_pool;
-        core_->sweep_expired_locked(core_->clock->unix_now(), deferred);
-        const auto it = core_->jobs.find(std::string(id));
-        if (it != core_->jobs.end() && it->second.status == JobStatus::completed &&
-            it->second.artifact && !it->second.artifact->pending_unlink) {
-            ++it->second.artifact->pin_count;
-            pin = ArtifactPin(core_, it->second.artifact);
+        std::lock_guard lk(core->jobs_mu);
+        deferred.io_pool = core->io_pool;
+        core->sweep_expired_locked(core->clock->unix_now(), deferred);
+        const auto it = core->jobs.find(std::string(id));
+        if (it != core->jobs.end() && it->second.status == JobStatus::completed) {
+            const std::shared_ptr<ArtifactFile>& file =
+                latent ? it->second.latent_artifact : it->second.artifact;
+            if (file && !file->pending_unlink) {
+                ++file->pin_count;
+                pin = ArtifactPin(core, file);
+            }
         }
     }
     deferred.run();
     return pin;
+}
+
+}  // namespace
+
+ArtifactPin JobStore::pin_artifact(std::string_view id) {
+    return pin_record_artifact(core_, id, false);
+}
+
+ArtifactPin JobStore::pin_latent(std::string_view id) {
+    return pin_record_artifact(core_, id, true);
 }
 
 void JobStore::store_image(std::string id, const fs::path& local_path, std::uint64_t bytes,

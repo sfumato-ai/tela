@@ -145,6 +145,7 @@ class CudaServeRuntime {
   mutable std::mutex meta_mu_;
   std::string active_model_ = "tela";
   engine::ModelSpec startup_spec_{};
+  ServeOptionConfig meta_policy_{};
 
   std::mutex render_mu_;
   mutable std::mutex cancel_mu_;

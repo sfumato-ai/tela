@@ -14,6 +14,7 @@
 #include <format>
 #include <limits>
 #include <numbers>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -30,6 +31,22 @@ constexpr int k_audio_fade_ticks = 4;
 
 [[noreturn]] void fail(std::string_view tag, const std::string& msg) {
   throw engine::ValidationError(std::string(tag) + ": " + msg, std::string(tag));
+}
+
+Safetensors open_latent(const std::filesystem::path& path, std::string_view tag) {
+  try {
+    return Safetensors(path);
+  } catch (const engine::ValidationError&) {
+    throw;
+  } catch (const std::runtime_error& e) {
+    const std::string prefix = parse::utf8_from_path(path) + ": ";
+    const std::string_view raw = e.what();
+    const std::string_view detail = raw.starts_with(prefix) ? raw.substr(prefix.size()) : std::string_view{};
+    if (!detail.empty() && detail.find('/') == std::string_view::npos &&
+        detail.find('\\') == std::string_view::npos)
+      fail(tag, "invalid safetensors latent file (" + std::string(detail) + ")");
+    fail(tag, "invalid safetensors latent file");
+  }
 }
 
 bool valid_latent_t(std::int64_t t) noexcept {
@@ -173,6 +190,16 @@ bool is_path(const std::filesystem::path& path) {
 }
 
 Info probe(const Safetensors& st, std::string_view tag) {
+  if (const auto it = st.metadata().find("format"); it != st.metadata().end()) {
+    const std::string_view fmt = parse::trim(it->second);
+    if (!fmt.empty() && fmt != "tela_av_latent_v1")
+      fail(tag, std::format("unsupported latent format '{}' (expected 'tela_av_latent_v1')", fmt));
+  }
+  if (const auto it = st.metadata().find("family"); it != st.metadata().end()) {
+    const std::string fam = parse::ascii_lower(parse::trim(it->second));
+    if (!fam.empty() && fam != "h3")
+      fail(tag, std::format("unsupported latent family '{}' (expected 'h3')", fam));
+  }
   if (!st.has("video")) fail(tag, "missing 'video' tensor");
   const TensorView& vinfo = st.at("video");
   if (!is_float_dtype(vinfo.dtype)) fail(tag, "needs F32, F16 or BF16 'video' values");
@@ -202,7 +229,7 @@ Info probe(const Safetensors& st, std::string_view tag) {
 }
 
 Info probe(const std::filesystem::path& path, std::string_view tag) {
-  const Safetensors st(path);
+  const Safetensors st = open_latent(path, tag);
   return probe(st, tag);
 }
 
@@ -223,7 +250,7 @@ Data read(const Safetensors& st, std::string_view tag) {
 }
 
 Data read(const std::filesystem::path& path, std::string_view tag) {
-  const Safetensors st(path);
+  const Safetensors st = open_latent(path, tag);
   return read(st, tag);
 }
 

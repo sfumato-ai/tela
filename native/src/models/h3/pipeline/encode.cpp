@@ -891,39 +891,41 @@ void resolve_inputs(const model::Options& opts, const model::Model& model, Rende
   if (s.eff_pack.resume_step > 0 && s.eff_pack.resume_step >= steps)
     throw engine::ValidationError(
         std::format("resume-step={} must be < total steps ({})", s.eff_pack.resume_step, steps), "resume-step");
-  commit_window_plan(s, plan_h3_windows(opts, model, s.geometry, s.eff_pack, s.refmod_blocks, s.eff_attn, steps,
-                                        s.eff.cfg_scale, !opts.dwd_adapter.empty() && !s.two_stage.active,
-                                        stop_step > 0));
-  if (opts.spectral.active()) {
-    if (s.wplan.is_windowed()) throw engine::ValidationError("spectral: is incompatible with windowed mode", "spectral");
-    model::coarse::check_shape(opts.spectral, s.geometry.video_t, s.geometry.height / model::latent_pixels,
-                               s.geometry.width / model::latent_pixels, steps);
+  if (!s.two_stage.skip_stage1_dit) {
+    commit_window_plan(s, plan_h3_windows(opts, model, s.geometry, s.eff_pack, s.refmod_blocks, s.eff_attn, steps,
+                                          s.eff.cfg_scale, !opts.dwd_adapter.empty() && !s.two_stage.active,
+                                          stop_step > 0));
+    if (opts.spectral.active()) {
+      if (s.wplan.is_windowed()) throw engine::ValidationError("spectral: is incompatible with windowed mode", "spectral");
+      model::coarse::check_shape(opts.spectral, s.geometry.video_t, s.geometry.height / model::latent_pixels,
+                                 s.geometry.width / model::latent_pixels, steps);
+    }
+    if (!opts.controlnet.path.empty() && s.wplan.is_windowed())
+      throw std::runtime_error("controlnet: this render needs context windowing, which --controlnet does not support yet; "
+                               "lower --frames or --size, or raise --vram-budget");
+    if (s.wplan.is_windowed() && opts.latent_upscaler.active() &&
+        opts.latent_upscaler.mode == model::LatentUpscaleMode::split)
+      throw engine::ValidationError(
+          "latent-upscaler: split mode (:<S1>+<S2>) holds stage 1 at step S1 via --stop-after-step and cannot run with "
+          "context windowing; use --window-frames 0, or :denoise=<d> / upscale-only with windows",
+          "latent-upscaler");
+    engine::check_render_compat(
+        s.geometry, s.wplan,
+        {.has_dwd_adapter = !opts.dwd_adapter.empty() && !s.two_stage.active,
+         .cfg_scale = s.eff.cfg_scale,
+         .prompt_neg = s.eff.prompt_neg ? std::string_view(s.eff.prompt_neg) : std::string_view{},
+         .keyframe_until = s.eff_pack.keyframe_until,
+         .ref_tokens_mode = opts.codec_opsd.mode,
+         .has_ref_mask = !opts.codec_opsd.ref_mask.empty(),
+         .audio_mode = s.eff_pack.audio_mode,
+         .audio_window = s.eff_pack.audio_window,
+         .sampler = s.eff_pack.sampler,
+         .window_blend = opts.window_blend,
+         .steps = steps,
+         .stop_after_step = stop_step,
+         .has_guidance = !s.eff_pack.guidance.is_default(),
+         .guide_clips = opts.guide_clips});
   }
-  if (!opts.controlnet.path.empty() && s.wplan.is_windowed())
-    throw std::runtime_error("controlnet: this render needs context windowing, which --controlnet does not support yet; "
-                             "lower --frames or --size, or raise --vram-budget");
-  if (s.wplan.is_windowed() && opts.latent_upscaler.active() &&
-      opts.latent_upscaler.mode == model::LatentUpscaleMode::split)
-    throw engine::ValidationError(
-        "latent-upscaler: split mode (:<S1>+<S2>) holds stage 1 at step S1 via --stop-after-step and cannot run with "
-        "context windowing; use --window-frames 0, or :denoise=<d> / upscale-only with windows",
-        "latent-upscaler");
-  engine::check_render_compat(
-      s.geometry, s.wplan,
-      {.has_dwd_adapter = !opts.dwd_adapter.empty() && !s.two_stage.active,
-       .cfg_scale = s.eff.cfg_scale,
-       .prompt_neg = s.eff.prompt_neg ? std::string_view(s.eff.prompt_neg) : std::string_view{},
-       .keyframe_until = s.eff_pack.keyframe_until,
-       .ref_tokens_mode = opts.codec_opsd.mode,
-       .has_ref_mask = !opts.codec_opsd.ref_mask.empty(),
-       .audio_mode = s.eff_pack.audio_mode,
-       .audio_window = s.eff_pack.audio_window,
-       .sampler = s.eff_pack.sampler,
-       .window_blend = opts.window_blend,
-       .steps = steps,
-       .stop_after_step = stop_step,
-       .has_guidance = !s.eff_pack.guidance.is_default(),
-       .guide_clips = opts.guide_clips});
   if (s.relay.fn) {
     s.relay.base.frames = s.geometry.frames, s.relay.base.width = s.geometry.width, s.relay.base.height = s.geometry.height;
     s.relay.base.video_t = s.geometry.video_t, s.relay.base.video_h = s.geometry.height / 16,
@@ -985,9 +987,11 @@ void run_conditioning_and_pack(const model::Options& opts, model::Model& model, 
     s.stage2_has_guide = cond.has_guide;
     s.stage2_is_pcrg = cond.is_pcrg;
   }
-  encode_control(opts, model, codecs, s, stream, out);
-  encode_guide_clips(opts, model, codecs, s, stream, out);
-  pack_request(opts, model, codecs, cond, eff_budget_bytes, stream, s, out, on_prompt_miss);
+  if (!s.two_stage.skip_stage1_dit) {
+    encode_control(opts, model, codecs, s, stream, out);
+    encode_guide_clips(opts, model, codecs, s, stream, out);
+    pack_request(opts, model, codecs, cond, eff_budget_bytes, stream, s, out, on_prompt_miss);
+  }
 }
 
 }

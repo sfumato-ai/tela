@@ -135,6 +135,12 @@ class Server final : public HttpRoutes {
     void on_videos_content(const HttpRequest& req, std::string_view video_id,
                            AsyncResponseHandle handle, std::string_view req_id,
                            Clock::SteadyPoint t0);
+    void on_videos_latent(const HttpRequest& req, std::string_view video_id,
+                          AsyncResponseHandle handle, std::string_view req_id,
+                          Clock::SteadyPoint t0);
+    void on_videos_artifact(const HttpRequest& req, std::string_view video_id, bool latent,
+                            AsyncResponseHandle handle, std::string_view req_id, RouteId route_id,
+                            Clock::SteadyPoint t0, std::string_view req_variant = {});
     HttpResponse on_videos_preview(std::string_view video_id);
     void on_videos_events(const HttpRequest& req, std::string_view video_id,
                           AsyncResponseHandle handle, std::string_view req_id,
@@ -181,8 +187,8 @@ class Server final : public HttpRoutes {
     void wire_mask(cli::RenderSpec& spec, std::string mask_path, cli::ScopedTempFiles& temps,
                    const engine::Family* family, std::string_view mask_suffix = {},
                    bool promote_first_ref = false);
-    static void preflight_validate_spec(const cli::RenderSpec& spec, const engine::Family* family,
-                                        const std::optional<engine::ModelSpec>& mspec);
+    void preflight_validate_spec(const cli::RenderSpec& spec, const engine::Family* family,
+                                 const std::optional<engine::ModelSpec>& mspec) const;
     static void apply_http_geometry(cli::RenderSpec& spec,
                                     const std::optional<std::string>& size_val,
                                     const std::optional<std::string>& width_val,

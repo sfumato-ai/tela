@@ -25,8 +25,8 @@ constexpr std::string_view k_render_flags[] = {
     "frames",       "from",          "guide",        "guides",       "height",       "help",
     "input",        "metadata",      "model",        "name",         "offline",      "output",
     "pix-fmt",      "preview-out",   "preview-scale","prompt",       "prompt-neg",   "ref",
-    "request",      "seconds",       "seed",         "sheet",        "shots",        "size",
-    "stop-preview", "video-codec",   "video-preset", "width",
+    "request",      "save-latent",   "seconds",      "seed",         "sheet",        "shots",
+    "size",         "stop-preview",  "video-codec",  "video-preset", "width",
 };
 
 constexpr std::string_view k_serve_flags[] = {

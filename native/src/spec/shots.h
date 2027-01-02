@@ -81,9 +81,6 @@ using ShotConcatFn = std::function<void(std::span<const std::filesystem::path>, 
 double effective_video_fps(const RenderSpec& spec, double fallback_fps);
 int resolve_frames_for_fps(const RenderSpec& spec, double fps);
 bool is_off_token(std::string_view s);
-bool is_inactive_latent_only_val(std::string_view v);
-std::string active_latent_only_key(std::span<const std::string> opts, const engine::Family* family = nullptr);
-bool is_decode_disabled(std::span<const std::string> opts);
 std::string role_key(engine::OptionRole role, const engine::Family* family = nullptr);
 std::string role_value(std::span<const std::string> opts, engine::OptionRole role,
                        const engine::Family* family = nullptr);

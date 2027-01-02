@@ -449,6 +449,9 @@ void Server::on_async(HttpRequest req, AsyncResponseHandle handle) {
             case RouteId::videos_content:
                 on_videos_content(req, route.param, handle, req_id, t0);
                 return;
+            case RouteId::videos_latent:
+                on_videos_latent(req, route.param, handle, req_id, t0);
+                return;
             case RouteId::videos_events:
                 on_videos_events(req, route.param, handle, req_id, t0);
                 return;
@@ -805,10 +808,17 @@ void Server::wire_mask(cli::RenderSpec& spec, std::string mask_path, cli::Scoped
 }
 
 void Server::preflight_validate_spec(const cli::RenderSpec& spec, const engine::Family* family,
-                                     const std::optional<engine::ModelSpec>& mspec) {
+                                     const std::optional<engine::ModelSpec>& mspec) const {
     const engine::ModelSpec* sp = mspec ? &*mspec : nullptr;
     std::vector<std::string> check_opts = spec.options;
     cli::apply_bare_audio_default(check_opts, spec.has_bare_audio_flag, sp);
+    if (!cli::has_option_key(check_opts, "models")) {
+        const auto roots = router_.active_roots();
+        if (roots.size() == 1 && roots[0].source && std::string_view(roots[0].source) == "explicit" &&
+            !roots[0].dir.empty()) {
+            check_opts.push_back("models=" + parse::utf8_from_path(roots[0].dir));
+        }
+    }
     if (spec.cfg > 0.0f) check_opts.push_back("cfg=" + std::format("{:g}", spec.cfg));
     if (!spec.prompt_neg.empty()) check_opts.push_back("prompt-neg=" + spec.prompt_neg);
     if (const cli::RefBundle parsed_refs = cli::parse_refs(spec.refs);

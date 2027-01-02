@@ -28,6 +28,7 @@ enum class RouteId : std::uint8_t {
     videos_list,
     videos_get,
     videos_content,
+    videos_latent,
     videos_preview,
     videos_events,
     videos_delete,
@@ -58,6 +59,7 @@ constexpr std::string_view name_of(RouteId id) noexcept {
         case RouteId::videos_list: return "videos_list";
         case RouteId::videos_get: return "videos_get";
         case RouteId::videos_content: return "videos_content";
+        case RouteId::videos_latent: return "videos_latent";
         case RouteId::videos_preview: return "videos_preview";
         case RouteId::videos_events: return "videos_events";
         case RouteId::videos_delete: return "videos_delete";
@@ -117,6 +119,11 @@ constexpr RouteMatch match_route(std::string_view method, std::string_view path)
                 detail::route_single_segment_between(path, "/v1/videos/", "/content");
             !id.empty()) {
             return {RouteId::videos_content, id};
+        }
+        if (const std::string_view id =
+                detail::route_single_segment_between(path, "/v1/videos/", "/latent");
+            !id.empty()) {
+            return {RouteId::videos_latent, id};
         }
         if (const std::string_view id =
                 detail::route_single_segment_between(path, "/v1/videos/", "/preview");
@@ -181,6 +188,7 @@ constexpr bool is_fast_route(RouteId id) noexcept {
         case RouteId::videos_decode:
         case RouteId::videos_remix:
         case RouteId::videos_content:
+        case RouteId::videos_latent:
         case RouteId::videos_events:
         case RouteId::videos_delete:
         case RouteId::legacy_render:
@@ -204,6 +212,7 @@ constexpr bool requires_auth(RouteId id) noexcept {
         case RouteId::videos_list:
         case RouteId::videos_get:
         case RouteId::videos_content:
+        case RouteId::videos_latent:
         case RouteId::videos_preview:
         case RouteId::videos_events:
         case RouteId::videos_delete:
@@ -243,6 +252,7 @@ constexpr std::size_t route_max_body_bytes(RouteId id, std::size_t max_upload_by
         case RouteId::videos_list:
         case RouteId::videos_get:
         case RouteId::videos_content:
+        case RouteId::videos_latent:
         case RouteId::videos_preview:
         case RouteId::videos_events:
         case RouteId::videos_delete:
@@ -258,6 +268,7 @@ constexpr std::string_view allowed_methods_for_path(std::string_view path,
         !detail::route_single_segment_suffix(path, "/v1/models/").empty() ||
         !detail::route_single_segment_between(path, "/v1/images/", "/content").empty() ||
         !detail::route_single_segment_between(path, "/v1/videos/", "/content").empty() ||
+        !detail::route_single_segment_between(path, "/v1/videos/", "/latent").empty() ||
         !detail::route_single_segment_between(path, "/v1/videos/", "/preview").empty() ||
         !detail::route_single_segment_between(path, "/v1/videos/", "/events").empty()) {
         return "GET";

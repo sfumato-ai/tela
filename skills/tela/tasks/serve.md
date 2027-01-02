@@ -18,14 +18,15 @@
 | `GET /v1/images/{id}/content` | sync | Stream generated `image/png`, `image/jpeg`, or `image/webp` artifact for `response_format: "url"` |
 | `POST /v1/images/edits` | sync | Reference-conditioned edit or masked inpaint (multipart or JSON) |
 | `GET /v1/videos` | sync | Paginated list of video jobs (`limit` `1..100`, `after`, `order` `asc`/`desc`) |
-| `POST /v1/videos` | async (`202`) | Enqueue video job (JSON or multipart); returns `{"id":"vid_...","status":"queued",...}` |
+| `POST /v1/videos` | async (`202`) | Enqueue video job (JSON or multipart); returns `{"id":"vid_...","status":"queued",...}`; add `"save_latent": true` (or multipart `save_latent=true`) to also export a lossless `tela_av_latent_v1` draft alongside the MP4 |
 | `POST /v1/videos/decode` | async (`202`) | Stitch & decode latent `.safetensors` segments (`segments`/`segments[]`, `output_format`, `overlap`/`overlaps`, `fps`, `crf`, `pix_fmt`, `video_codec`, `video_preset`; multipart up to 64 total parts, JSON up to family limit: 64 H3 / 256 MAGI-2) to `mp4`/`mov`/`mkv`/`avi`, `png`/`jpg`/`jpeg`/`webp`, or CPU-only `safetensors` (`webm` rejected with `400`: H.264-only encoder) |
 | `POST /v1/videos/{id}/remix` | async (`202`) | Remix a completed video job (`prompt` plus optional overrides); attaches source MP4 and sets `remixed_from_video_id` |
-| `GET /v1/videos/{id}` | sync | Poll async video job (`queued` \| `in_progress` \| `completed` \| `failed`, `progress` `0..100`, `preview_available`) |
+| `GET /v1/videos/{id}` | sync | Poll async video job (`queued` \| `in_progress` \| `completed` \| `failed`, `progress` `0..100`, `preview_available`, `latent_requested`, `latent_available`, `latent_bytes`) |
 | `GET /v1/videos/{id}/preview` | sync | Fetch latest live preview `image/png` while `in_progress` (`404` before first frame or after finish) |
 | `GET /v1/videos/{id}/events` | SSE | Live Server-Sent Events progress stream (`event: progress`, `completed`, `failed`) |
 | `GET /v1/videos/{id}/content` | sync | Download completed artifact (`video/*`, `image/*`, or `application/x-safetensors`; `?variant=video` only on video outputs) |
-| `DELETE /v1/videos/{id}` | sync | Delete job entry and temporary `.mp4` |
+| `GET /v1/videos/{id}/latent` | sync | Download completed `save_latent` draft (`application/x-safetensors`, `tela_av_latent_v1`; pass directly as `canvas` to Stage-2 refine or TaoMate-RefVSR) |
+| `DELETE /v1/videos/{id}` | sync | Delete job entry and temporary artifact / `.safetensors` latent artifact |
 | `POST /render` *(deprecated)* | sync | Legacy shim disabled by default (`404`); requires `--allow-legacy-render` to enable |
 
 ## Exact CLI & HTTP recipes
@@ -102,7 +103,7 @@ curl -fsS -X POST http://127.0.0.1:8765/v1/images/edits \
 
 JSON fields:
 - Media arrays (`"refs"`, `"images"`, `"videos"`, `"audios"`): arrays of local paths (requires `--allow-local-paths`; supporting `:size`, `:w<spec>`, `:prompt`), raw base64, or `data:` URIs. Multi-video (`>= 2`) auto-defaults `"audio"` to `"generate"`.
-- Rendering controls: `"frames"` (int), `"seconds"` (float), `"size"` (`"WxH"` or `"0.92mp"`), `"seed"` (int, `-1`/`0` random), `"audio"` (`"forced"|"forced:<start>-<end>"|"generate"|"none"` with `s`/`ms` units), `"sampler"`, `"steps"`, `"cfg"`, `"shots"` (array of shot objects), `"preview"` (`true|false|"auto"|"on"|"off"|"linear"|"vae"` with optional `:fps=<N>`), `"crf"` (`0..51`), `"pix_fmt"` (`"yuv420p"|"yuv444p"`), `"video_codec"`, `"video_preset"`, `"window_frames"`, `"window_overlap"`, `"window_blend"`, `"window_rope"`, `"first_frame"`, `"last_frame"`, `"remake"`, `"pins"`, `"keyframe_until"`, `"options"` (`["key=value", ...]`). (`"quant"` is denied over HTTP — configure `--quant` on `tela serve` startup.)
+- Rendering controls: `"frames"` (int), `"seconds"` (float), `"size"` (`"WxH"` or `"0.92mp"`), `"seed"` (int, `-1`/`0` random), `"audio"` (`"forced"|"forced:<start>-<end>"|"generate"|"none"` with `s`/`ms` units), `"sampler"`, `"steps"`, `"cfg"`, `"shots"` (array of shot objects), `"preview"` (`true|false|"auto"|"on"|"off"|"linear"|"vae"` with optional `:fps=<N>`), `"save_latent"` (`true|false`, single-pass H3 draft latent export), `"crf"` (`0..51`), `"pix_fmt"` (`"yuv420p"|"yuv444p"`), `"video_codec"`, `"video_preset"`, `"window_frames"`, `"window_overlap"`, `"window_blend"`, `"window_rope"`, `"first_frame"`, `"last_frame"`, `"remake"`, `"pins"`, `"keyframe_until"`, `"options"` (`["key=value", ...]`). (`"quant"` is denied over HTTP — configure `--quant` on `tela serve` startup.)
 - Multipart accepts repeatable `-F "image=@..."`, `-F "video=@..."`, `-F "audio=@..."`, `-F "ref=@..."`, `-F "options=key=value"`.
 
 *(Note: The JSON local-path examples below require `--allow-local-paths` on `tela serve`; otherwise pass `data:` URIs or `multipart/form-data` uploads.)*
@@ -181,4 +182,4 @@ Provides `TelaImageRender` (`/v1/images/*`) and `TelaVideoRender` (`/v1/videos/*
 - **Switching LoRAs per request:** Startup `--lora` persists on same-family calls unless `"lora=none"` appears before `"lora=new_lora.safetensors:1.0:branch"` in `"options"`.
 - **Top-level `mask` semantics:** On `/v1/images/edits`, `image` + `mask` auto-promotes `image` to `canvas=` and sets inpaint `mask=`. On `/v1/videos`, top-level `mask` (and `inpaint_mask`) routes through `OptionRole::edit_mask` to inpaint `mask=` on every endpoint, not `ref_mask=`; passing both `mask` and `inpaint_mask` is rejected.
 - **Blocked per-request `"options"` keys (`HttpMode::deny`):** Host paths and server/hardware controls are rejected per request and must be set at `tela serve` startup: `quant`, `reset`, `preset`, `models`, `text-encoder`, `tokenizer`, `act-scales`, `hessians`, `capture-hessians`, `format`, `hadamard`, `device`, `encode-cache`, `preload-codecs`, `strict-fastpath`, `one-shot`, `decode`, `vram-budget`, `ram-budget`, `spill-dir`, `gpu-limit`, `preview` (use top-level `"preview"` on `/v1/videos` instead), `residency`, `cuda-graph`, `vae`, `video-vae`, `video-vae-decode`, `image-vae`, `audio-vae`, `dwd-adapter`, `plato-key`, `prompt-refs`, `stop-after-step`, `stop-preview`, `save-request`, `av-lambda`, `keep-int8-blocks`, `refiner-residency`, `qkv-chunk`.
-- **Artifact retention:** Keeps up to `64` video jobs (`DELETE /v1/videos/{id}` frees temp `.mp4` files) and `32` URL-format image artifacts (oldest auto-evict FIFO; all temp files delete on exit).
+- **Artifact retention:** Keeps up to `64` video jobs (`DELETE /v1/videos/{id}` frees temp `.mp4` and `.safetensors` latent files once active downloads finish; `--max-work-mb` accounts for both) and `32` URL-format image artifacts (oldest auto-evict FIFO; all temp files delete on exit).

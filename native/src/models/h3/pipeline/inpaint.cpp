@@ -22,8 +22,16 @@ namespace tela::models::h3 {
 
 namespace {
 
+[[noreturn]] void throw_early_stop_latent_upscaler() {
+  throw engine::ValidationError(
+      "inpaint: latent --canvas with 'audio_state' is an early-stop checkpoint and cannot be combined with "
+      "--latent-upscaler; finish denoising with --resume-step first",
+      "canvas");
+}
+
 CanvasState read_latent_canvas(const model::Options& opts, const tela_inputs& eff) {
   av_latent::Data lat = av_latent::read(opts.canvas, "inpaint: latent --canvas");
+  if (opts.latent_upscaler.active() && lat.info.has_audio_state) throw_early_stop_latent_upscaler();
 
   CanvasState next;
   next.frames = lat.info.frames;
@@ -109,6 +117,10 @@ void check_canvas_options(const model::Options& opts) {
         "inpaint: latent --canvas cannot be combined with --mask or --facefix; masked edits need a "
         "still or video --canvas",
         !opts.mask.empty() ? "mask" : "facefix");
+  if (av_latent::is_path(opts.canvas)) {
+    const av_latent::Info info = av_latent::probe(opts.canvas, "canvas");
+    if (opts.latent_upscaler.active() && info.has_audio_state) throw_early_stop_latent_upscaler();
+  }
   if (!opts.mask.empty()) engine::check_file(opts.mask.path, "mask");
   if (opts.pack.is_facefix) {
     if (opts.mask.empty())

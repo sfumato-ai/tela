@@ -600,6 +600,7 @@ void RenderRouter::run_claimed_video(ClaimedJob claimed) {
         metrics_.record_cancellation();
         (void)jobs_.fail(claimed.id, claimed.claim_epoch, "server_error", "cancelled");
         remove_file_quiet(claimed.snapshot.output_path);
+        remove_file_quiet(claimed.snapshot.latent_path);
         return;
     }
 
@@ -614,6 +615,8 @@ void RenderRouter::run_claimed_video(ClaimedJob claimed) {
     req.seconds = claimed.snapshot.seconds;
     req.remixed_from_video_id = claimed.snapshot.remixed_from_video_id;
     req.output_path = claimed.snapshot.output_path;
+    req.latent_path = claimed.snapshot.latent_path;
+    req.latent_requested = claimed.snapshot.latent_requested;
     req.payload_json = claimed.snapshot.payload_json;
     req.spec = claimed.snapshot.render_spec;
     req.shots = claimed.snapshot.shots;
@@ -770,7 +773,23 @@ void RenderRouter::run_claimed_video(ClaimedJob claimed) {
             metrics_.record_cancellation();
             (void)jobs_.fail(claimed.id, claimed.claim_epoch, "server_error", "cancelled");
             remove_file_quiet(claimed.snapshot.output_path);
+            remove_file_quiet(claimed.snapshot.latent_path);
             return;
+        }
+        fs::path completed_latent_path;
+        std::uint64_t completed_latent_bytes = 0;
+        if (claimed.snapshot.latent_requested) {
+            std::error_code lat_ec;
+            const bool is_reg =
+                fs::is_regular_file(claimed.snapshot.latent_path, lat_ec) && !lat_ec;
+            const std::uint64_t lat_sz =
+                is_reg ? fs::file_size(claimed.snapshot.latent_path, lat_ec) : 0ULL;
+            if (!is_reg || lat_ec || lat_sz == 0) {
+                throw std::runtime_error(
+                    "save_latent requested, but render produced no latent artifact");
+            }
+            completed_latent_path = claimed.snapshot.latent_path;
+            completed_latent_bytes = lat_sz;
         }
         succeeded = true;
         metrics_.record_render();
@@ -792,7 +811,8 @@ void RenderRouter::run_claimed_video(ClaimedJob claimed) {
             };
         }
         (void)jobs_.complete(claimed.id, claimed.claim_epoch, claimed.snapshot.output_path,
-                             sz_ec ? 0ULL : bytes, std::move(meta));
+                             sz_ec ? 0ULL : bytes, std::move(meta), completed_latent_path,
+                             completed_latent_bytes);
     } catch (const parse::ValidationError& e) {
         if (video_cancel_.is_cancelled()) {
             metrics_.record_cancellation();
@@ -803,6 +823,7 @@ void RenderRouter::run_claimed_video(ClaimedJob claimed) {
                              is_decode ? "invalid_request_error" : "server_error", e.what());
         }
         remove_file_quiet(claimed.snapshot.output_path);
+        remove_file_quiet(claimed.snapshot.latent_path);
     } catch (const std::exception& e) {
         if (video_cancel_.is_cancelled()) {
             metrics_.record_cancellation();
@@ -812,10 +833,12 @@ void RenderRouter::run_claimed_video(ClaimedJob claimed) {
             (void)jobs_.fail(claimed.id, claimed.claim_epoch, "server_error", e.what());
         }
         remove_file_quiet(claimed.snapshot.output_path);
+        remove_file_quiet(claimed.snapshot.latent_path);
     } catch (...) {
         log_video_failure("unknown render error");
         (void)jobs_.fail(claimed.id, claimed.claim_epoch, "server_error", "unknown render error");
         remove_file_quiet(claimed.snapshot.output_path);
+        remove_file_quiet(claimed.snapshot.latent_path);
     }
 }
 

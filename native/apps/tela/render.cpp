@@ -40,6 +40,7 @@ struct RenderCli {
   fs::path output;
   fs::path stop_preview;
   fs::path preview_out;
+  fs::path save_latent;
   std::string request, name, shots, from, family;
   bool has_prompt = false;
   bool has_name = false;
@@ -52,40 +53,6 @@ bool prepare_preview_output(std::vector<std::string>& options, bool preview_out)
 
 bool is_latent_output_ext(const fs::path& path) {
   return !path.empty() && ascii_lower(parse::utf8_from_path(path.extension())) == ".safetensors";
-}
-
-void write_latent_output(const tela_engine* eng, const tela_outputs& out, const tela_output_spec& spec,
-                         const fs::path& dst, std::string_view metadata_json = {}) {
-  if (!out.latent || out.latent_floats == 0 || spec.latent_c <= 0 || spec.latent_t <= 0 || spec.latent_h <= 0 ||
-      spec.latent_w <= 0)
-    throw std::runtime_error("render produced no latent tensor for " + parse::utf8_from_path(dst));
-  std::vector<std::pair<std::string, TensorView>> tensors;
-  tensors.emplace_back(
-      "video", TensorView{Dtype::f32, {spec.latent_c, spec.latent_t, spec.latent_h, spec.latent_w},
-                          reinterpret_cast<const std::byte*>(out.latent), out.latent_floats * sizeof(float)});
-  const float* audio_data = nullptr;
-  std::size_t audio_floats = 0;
-  int audio_shape[4]{};
-  int audio_ndim = 0;
-  if (tela_get_audio_latent(eng, &audio_data, &audio_floats, audio_shape, &audio_ndim) == 0 && audio_data != nullptr &&
-      audio_floats > 0 && audio_ndim > 0) {
-    std::vector<std::int64_t> ashape(audio_shape, audio_shape + audio_ndim);
-    tensors.emplace_back("audio", TensorView{Dtype::f32, std::move(ashape),
-                                             reinterpret_cast<const std::byte*>(audio_data),
-                                             audio_floats * sizeof(float)});
-  }
-  const engine::AudioStateView audio_state = engine::last_audio_state(eng);
-  if (!audio_state.data.empty() && audio_state.ndim > 0 && audio_state.ndim <= int(audio_state.shape.size())) {
-    std::vector<std::int64_t> sshape(audio_state.shape.begin(), audio_state.shape.begin() + audio_state.ndim);
-    tensors.emplace_back("audio_state", TensorView{Dtype::f32, std::move(sshape),
-                                                   reinterpret_cast<const std::byte*>(audio_state.data.data()),
-                                                   audio_state.data.size() * sizeof(float)});
-  }
-  std::vector<std::pair<std::string, std::string>> meta = {{"format", "tela_av_latent_v1"}};
-  if (spec.family && *spec.family) meta.emplace_back("family", spec.family);
-  if (spec.fps > 0.f && std::isfinite(spec.fps)) meta.emplace_back("fps", std::format("{:.6g}", spec.fps));
-  if (!metadata_json.empty()) meta.emplace_back("tela", std::string(metadata_json));
-  write_safetensors(dst, tensors, meta);
 }
 
 RenderSpec make_resolved_spec(const RenderSpec& base, const engine::RenderMeta& meta, const tela_engine* eng,
@@ -219,6 +186,16 @@ RenderCli parse_args(const std::vector<std::string>& args) {
       cli.preview_out = parse::path_from_utf8(cur.need(key, eq));
       if (ascii_lower(parse::utf8_from_path(cli.preview_out.extension())) != ".mp4")
         usage("--preview-out writes a video preview and needs a .mp4 path");
+    } else if (norm == "save-latent") {
+      const std::string raw = cur.need(key, eq);
+      const std::string low = ascii_lower(parse::trim(raw));
+      if (low == "off" || low == "none") {
+        cli.save_latent.clear();
+      } else {
+        cli.save_latent = parse::path_from_utf8(raw);
+        if (!is_latent_output_ext(cli.save_latent))
+          usage("--save-latent writes a latent tensor file and needs a .safetensors path");
+      }
     } else if (norm == "metadata") {
       try { cli.metadata = parse_metadata_mode(cur.need(key, eq)); }
       catch (const std::exception& e) { usage(e.what()); }
@@ -279,6 +256,11 @@ RenderCli parse_args(const std::vector<std::string>& args) {
   if (!cli.preview_out.empty() && !cli.stop_preview.empty() &&
       cli.preview_out.lexically_normal() == cli.stop_preview.lexically_normal())
     usage("--preview-out must differ from --stop-preview");
+  if (!cli.save_latent.empty() && !cli.request.empty()) usage("--save-latent cannot be combined with --request");
+  if (!cli.save_latent.empty() && !cli.shots.empty()) usage("--save-latent cannot be combined with --shots");
+  if (!cli.save_latent.empty() && !cli.batch_guides.empty()) usage("--save-latent cannot be combined with --guides");
+  if (!cli.save_latent.empty() && !cli.stop_preview.empty())
+    usage("--save-latent cannot be combined with --stop-preview");
   if (!cli.batch_guides.empty() && !cli.refs.guides.empty()) usage("--guides cannot be combined with video --ref");
   if (cli.spec.width > 0 && cli.spec.height == 0) usage("--width requires --height");
   if (cli.spec.height > 0 && cli.spec.width == 0) usage("--height requires --width");
@@ -352,7 +334,7 @@ void validate_stop_preview_cli(const RenderCli& cli) {
   if (cli.stop_preview.empty()) return;
   if (!is_latent_output_ext(cli.output))
     throw std::runtime_error("--stop-preview decodes the early-stop x0, so -o must stay a <path.safetensors>");
-  if (is_inactive_latent_only_val(find_option_value(cli.spec.options, "stop-after-step")))
+  if (is_falsy_option(last_effective_option(cli.spec.options, "stop-after-step")))
     throw std::runtime_error("--stop-preview needs --stop-after-step <k>");
   if (is_decode_disabled(cli.spec.options))
     throw std::runtime_error("--stop-preview needs the VAE decode that --decode=off turns off");
@@ -360,6 +342,35 @@ void validate_stop_preview_cli(const RenderCli& cli) {
     throw std::runtime_error("--stop-preview cannot be combined with --dub");
   if (cli.spec.frames == 1)
     throw std::runtime_error("--stop-preview requires video generation (--frames >= 5)");
+}
+
+void validate_save_latent_cli(const RenderCli& cli, const ProbedCliTarget& target) {
+  if (cli.save_latent.empty()) return;
+  output_name::validate_output_spec(cli.save_latent, {});
+  const engine::Family* fam = target.probed ? target.probed->family : nullptr;
+  const engine::ModelSpec* mspec = target.probed ? &target.probed->spec : nullptr;
+  const double fps = (mspec && mspec->default_fps > 0.f) ? double(mspec->default_fps) : 24.0;
+  const int est_frames = resolve_frames_for_fps(cli.spec, fps);
+  const std::string eff_name = cli.has_name ? cli.name : output_name::default_template();
+  const output_name::Spec out_spec{cli.output, eff_name, {}, !cli.batch_guides.empty(),
+                                   output_name::overwrite_enabled()};
+  const fs::path planned_out = output_name::preview(out_spec, output_name::Fields{.frames = est_frames});
+  if (is_latent_output_ext(cli.output) || is_latent_output_ext(planned_out))
+    throw std::runtime_error(
+        "--save-latent cannot be combined with -o <path.safetensors> (use -o <out.mp4> --save-latent "
+        "<path.safetensors>, or -o <path.safetensors> alone)");
+  if ((!cli.output.empty() && is_image_output_ext(cli.output)) || is_image_output_ext(planned_out))
+    throw std::runtime_error("--save-latent requires video output, not image output " +
+                             parse::utf8_from_path(cli.output.empty() ? planned_out : cli.output));
+  std::vector<std::string> expanded;
+  if (!target.parsed.history.empty()) {
+    expanded.reserve(target.parsed.history.size());
+    for (const engine::OptionEvent& ev : target.parsed.history)
+      if (ev.kind == engine::OptionEvent::Kind::pair) expanded.push_back(ev.text);
+  }
+  const std::span<const std::string> check_opts =
+      expanded.empty() ? std::span<const std::string>(cli.spec.options) : std::span<const std::string>(expanded);
+  validate_save_latent_options(check_opts, fam, mspec, target.standalone_upscaler, est_frames, false);
 }
 
 void run_dry_run(const RenderCli& cli) {
@@ -379,6 +390,7 @@ void run_dry_run(const RenderCli& cli) {
                                      cli.family + "'",
                                  "family");
   }
+  validate_save_latent_cli(cli, target);
   const bool need_prompt = target.probed ? target.probed->spec.requires_prompt : !target.standalone_upscaler;
 
   std::vector<ShotEntry> shots;
@@ -462,6 +474,7 @@ void run_dry_run(const RenderCli& cli) {
   };
   if (!cli.stop_preview.empty()) plan["stop_preview"] = parse::utf8_from_path(cli.stop_preview);
   if (!cli.preview_out.empty()) plan["preview_out"] = parse::utf8_from_path(cli.preview_out);
+  if (!cli.save_latent.empty()) plan["save_latent"] = parse::utf8_from_path(cli.save_latent);
 
   // #242: echo the parsed per-shot text so a dry run can prove that non-ASCII
   // prompts survived CLI parsing byte-for-byte. Before the path_from_utf8()
@@ -706,6 +719,7 @@ void run_clips(const RenderCli& cli) {
   if (const std::string lkey = active_latent_only_key(cli.spec.options); !lkey.empty() && !is_latent_out)
     throw std::runtime_error("--" + lkey + " outputs latents and requires -o <path.safetensors>");
   validate_stop_preview_cli(cli);
+  validate_save_latent_cli(cli, pre_target);
   if (is_decode_disabled(cli.spec.options) && !is_latent_out)
     throw std::runtime_error("--decode=off outputs latents and requires -o <path.safetensors>");
   const bool is_upscaler = pre_target.standalone_upscaler || (pre_probed && pre_probed->spec.is_upscaler);
@@ -818,6 +832,13 @@ void run_clips(const RenderCli& cli) {
                              : resolve_frames_for_fps(cli.spec, model_fps);
   if (is_image_out && eff_frames > 1)
     throw std::runtime_error("image output " + parse::utf8_from_path(cli.output) + " requires --frames 1");
+  if (!cli.save_latent.empty()) {
+    if (!live_spec.supports_save_latent || live_up_spec.has_value())
+      throw std::runtime_error(
+          "--save-latent requires a single-pass video model that supports video latent export without pixel --upscaler");
+    if (eff_frames == 1 || !live_spec.supports_video)
+      throw std::runtime_error("--save-latent requires video generation (--frames >= 5)");
+  }
   const bool can_stream_source =
       live_spec.supports_streaming_source && !is_image_out && !is_latent_out && has_single_video_guide;
   const bool can_stream_sink =
@@ -975,6 +996,14 @@ void run_clips(const RenderCli& cli) {
           is_latent_out ? cli.spec.height : out.height, is_latent_out ? eff_frames : out.frame_count,
           is_batch ? &cli.batch_guides[i] : nullptr);
       const std::string embed_json = cli.metadata == MetadataMode::embed ? to_json(resolved).dump() : std::string{};
+      if (!cli.save_latent.empty()) {
+        const output_name::Spec latent_spec{cli.save_latent, {}, {}, false, output_name::overwrite_enabled()};
+        const output_name::Fields latent_fields = make_fields(i, meta, out.width, out.height, out.frame_count);
+        auto latent_reserved = output_name::reserve(latent_spec, latent_fields);
+        write_latent_output(engine.handle, out, out_meta, latent_reserved.path(), embed_json);
+        latent_reserved.commit();
+        log("saved", parse::utf8_from_path(latent_reserved.path()));
+      }
       if (streamed_output) {
         reserved->commit();
         if (cli.metadata == MetadataMode::sidecar) write_metadata_sidecar(dst, resolved);

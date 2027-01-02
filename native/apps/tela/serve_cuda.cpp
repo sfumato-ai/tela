@@ -1,5 +1,6 @@
 #include "serve_cuda.h"
 
+#include "cli.h"
 #include "core/capacity.h"
 #include "core/check.h"
 #include "core/checked.h"
@@ -625,6 +626,10 @@ CudaServeRuntime::CudaServeRuntime(const ServeConfig& cfg) : cfg_(cfg) {
     }
   }
   if (cfg_.start_free) probe_start_free_startup();
+  {
+    std::lock_guard lk(meta_mu_);
+    meta_policy_ = policy_;
+  }
 }
 
 CudaServeRuntime::~CudaServeRuntime() noexcept { close_engine(); }
@@ -755,6 +760,7 @@ void CudaServeRuntime::load_startup_weights(serve::Server& server,
     std::lock_guard lk(meta_mu_);
     active_model_ = loaded_name;
     startup_spec_ = sp;
+    meta_policy_ = policy_;
   }
   if (!loaded_name.empty()) server.set_default_model(loaded_name);
   server.set_ready(true);
@@ -828,6 +834,10 @@ RenderResult CudaServeRuntime::execute_render(const RenderSpec& job,
 
   std::vector<std::string> eff =
       build_effective_options(policy_, resolved_ckpt, target_family, job_opts);
+  if (!job.latent_out.empty()) {
+    validate_save_latent_options(eff, pre_family, pre_spec ? &*pre_spec : nullptr,
+                                 standalone_http_upscale, job.frames, true);
+  }
   if (!job.preview.empty()) eff.push_back("preview=" + job.preview);
   else if (is_image_out && ctx.on_preview) eff.push_back("preview=on");
   if (refs.has_prompt_refs()) eff.push_back("prompt-refs=" + prompt_refs_value(refs));
@@ -866,6 +876,7 @@ RenderResult CudaServeRuntime::execute_render(const RenderSpec& job,
 
   OwnedOutput owned;
   double fps = double(k_default_video_fps);
+  double latent_io_ms = 0.0;
   bool streamed_output = false;
   {
     std::lock_guard rlk(render_mu_);
@@ -900,6 +911,12 @@ RenderResult CudaServeRuntime::execute_render(const RenderSpec& job,
 
     const engine::ModelSpec live_spec = engine::active_model_spec(eng_);
     const std::optional<engine::ModelSpec> live_up_spec = engine::active_upscaler_spec(eng_);
+    if (!job.latent_out.empty() && (!live_spec.supports_save_latent || live_up_spec.has_value())) {
+      throw BadRequest(
+          "save_latent requires a single-pass video model that supports video latent export without "
+          "pixel upscaler",
+          "save_latent", 400, "invalid_value");
+    }
     const bool can_stream_source =
         live_spec.supports_streaming_source && !is_image_out && has_single_video_guide;
     const bool can_stream_sink =
@@ -984,6 +1001,11 @@ RenderResult CudaServeRuntime::execute_render(const RenderSpec& job,
     tela_output_spec ospec{};
     tela_get_output_spec(eng_, &ospec);
     if (ospec.fps > 0.f) fps = double(ospec.fps);
+    if (!job.latent_out.empty()) {
+      const auto lat0 = std::chrono::steady_clock::now();
+      write_latent_output(eng_, out, ospec, parse::path_from_utf8(job.latent_out));
+      latent_io_ms = since_ms(lat0);
+    }
     if (streamed_output) {
       owned.meta = out;
     } else {
@@ -1013,7 +1035,7 @@ RenderResult CudaServeRuntime::execute_render(const RenderSpec& job,
                       out.restore_ms,
                       out.sample_ms,
                       out.decode_ms,
-                      streamed_output ? 0.0 : since_ms(io0),
+                      (streamed_output ? 0.0 : since_ms(io0)) + latent_io_ms,
                       out.is_cache_hit != 0,
                       out.frame_count,
                       out.width,
@@ -1064,6 +1086,31 @@ serve::RenderBackend CudaServeRuntime::make_backend() {
       if (const engine::Family* f = find_family_by_name(def_fam)) return f;
     }
     return probe_family_in_roots(model, model_roots_);
+  };
+
+  backend.effective_options = [this](std::string_view model, std::string_view target_family,
+                                     std::span<const std::string> job_opts) {
+    ServeOptionConfig pol;
+    std::string def_m;
+    {
+      std::lock_guard lk(meta_mu_);
+      pol = meta_policy_;
+      def_m = active_model_;
+    }
+    const std::string req_m =
+        !model.empty() ? std::string(model) : find_option_value(job_opts, "checkpoint");
+    std::string resolved_ckpt = pol.startup_checkpoint;
+    std::string fam = target_family.empty() ? pol.startup_family : std::string(target_family);
+    const std::string low = ascii_lower(req_m);
+    if (!req_m.empty() && low != "default" && low != "tela" && req_m != def_m) {
+      try {
+        resolved_ckpt = parse::utf8_from_path(
+            parse::resolve_model(req_m, "diffusion_models", model_roots_, "checkpoint", true, false));
+      } catch (...) {
+        resolved_ckpt = req_m;
+      }
+    }
+    return build_effective_options(pol, resolved_ckpt, fam, job_opts);
   };
 
   backend.vram_info = [this] { return query_vram_info(cfg_.device); };

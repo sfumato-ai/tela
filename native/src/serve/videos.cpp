@@ -57,6 +57,7 @@ struct ParsedVideoBody {
     std::string mask_suffix;
     std::vector<cli::ShotEntry> shots;
     bool has_preview = false;
+    bool save_latent = false;
     bool standalone_up = false;
 };
 
@@ -173,6 +174,16 @@ void Server::on_videos_create(const HttpRequest& req, std::string_view remix_fro
                     job.render_spec.preview = cli::validate_http_preview(part.bytes());
                 }
                 parsed.has_preview = true;
+            } else if (norm == "save_latent") {
+                const std::string_view trimmed = parse::trim(part.bytes());
+                if (trimmed.empty()) {
+                    throw cli::BadRequest("'save_latent' must be a boolean", "save_latent");
+                }
+                try {
+                    parsed.save_latent = parse::toggle("save_latent", parse::ascii_lower(trimmed));
+                } catch (const std::exception&) {
+                    throw cli::BadRequest("'save_latent' must be a boolean", "save_latent");
+                }
             } else if (norm == "size") {
                 parsed.size_val = std::string(part.bytes());
             } else if (norm == "width") {
@@ -263,6 +274,13 @@ void Server::on_videos_create(const HttpRequest& req, std::string_view remix_fro
             parsed.has_preview = true;
             j.erase("preview");
         }
+        if (j.contains("save_latent") && !j["save_latent"].is_null()) {
+            if (!j["save_latent"].is_boolean()) {
+                throw cli::BadRequest("'save_latent' must be a boolean", "save_latent");
+            }
+            parsed.save_latent = j["save_latent"].get<bool>();
+            j.erase("save_latent");
+        }
         extract_typed_refs_and_inpaint_mask(j, job.render_spec, resolver, parsed.mask_path,
                                             parsed.mask_suffix);
         extract_json_geometry(j, parsed.size_val, parsed.width_val, parsed.height_val);
@@ -316,6 +334,28 @@ void Server::on_videos_create(const HttpRequest& req, std::string_view remix_fro
     }
     cli::validate_spec_geometry(job.render_spec);
     preflight_validate_spec(job.render_spec, parsed.family, parsed.mspec);
+    if (parsed.save_latent) {
+        if (!parsed.shots.empty()) {
+            throw cli::BadRequest("save_latent cannot be combined with shots", "save_latent", 400,
+                                  "invalid_value");
+        }
+        if (!parsed.mask_path.empty()) {
+            throw cli::BadRequest("save_latent cannot be combined with masked canvas (mask)",
+                                  "save_latent", 400, "invalid_value");
+        }
+        const engine::ModelSpec* sp = parsed.mspec ? &*parsed.mspec : nullptr;
+        const std::string_view fam_name =
+            (sp && sp->family && *sp->family)
+                ? std::string_view(sp->family)
+                : (parsed.family ? std::string_view(parsed.family->name) : std::string_view{});
+        const std::vector<std::string> eff =
+            router_.backend().effective_options
+                ? router_.backend().effective_options(job.render_spec.model, fam_name,
+                                                      job.render_spec.options)
+                : job.render_spec.options;
+        cli::validate_save_latent_options(eff, parsed.family, sp, parsed.standalone_up,
+                                          job.render_spec.frames, true);
+    }
 
     if (!parsed.shots.empty()) {
         if (!remix_from.empty()) {
@@ -368,6 +408,11 @@ void Server::on_videos_create(const HttpRequest& req, std::string_view remix_fro
     }
     job.output_path = work_dir_ / parse::path_from_utf8(job.id + ".mp4");
     job.render_spec.out = parse::utf8_from_path(job.output_path);
+    if (parsed.save_latent) {
+        job.latent_requested = true;
+        job.latent_path = work_dir_ / parse::path_from_utf8(job.id + ".safetensors");
+        job.render_spec.latent_out = parse::utf8_from_path(job.latent_path);
+    }
     for (fs::path& p : temps.paths) job.temp_files.push(std::move(p));
     temps.paths.clear();
 
@@ -423,6 +468,71 @@ HttpResponse Server::on_videos_get(std::string_view video_id) {
     return json_response(200, format_video_job_json(*snap), std::move(headers));
 }
 
+void Server::on_videos_artifact(const HttpRequest& req, std::string_view video_id, bool latent,
+                                AsyncResponseHandle handle, std::string_view req_id,
+                                RouteId route_id, Clock::SteadyPoint t0,
+                                std::string_view req_variant) {
+    const std::optional<JobSnapshot> snap = jobs_.get(video_id);
+    if (!snap.has_value()) {
+        finish_async(req, handle, route_id,
+                     fail(404, "video job not found: " + std::string(video_id), {}, std::nullopt,
+                          "id"),
+                     req_id, t0);
+        return;
+    }
+    if (latent && !snap->latent_requested) {
+        finish_async(req, handle, route_id,
+                     fail(404, "video job did not request save_latent", {}, "latent_not_saved",
+                          "id"),
+                     req_id, t0);
+        return;
+    }
+    if (snap->status == JobStatus::failed || snap->status == JobStatus::cancelled) {
+        finish_async(req, handle, route_id,
+                     fail(400,
+                          latent ? "video job failed; no latent available"
+                                 : "video job failed; no content available",
+                          {}, "video_failed", "id"),
+                     req_id, t0);
+        return;
+    }
+    if (snap->status != JobStatus::completed) {
+        finish_async(req, handle, route_id,
+                     fail(409, "video job is not completed yet", {{"x-should-retry", "false"}},
+                          std::nullopt, "id"),
+                     req_id, t0);
+        return;
+    }
+
+    ArtifactPin pin = latent ? jobs_.pin_latent(video_id) : jobs_.pin_artifact(video_id);
+    if (!pin) {
+        finish_async(req, handle, route_id,
+                     fail(404,
+                          (latent ? "video latent missing: " : "video artifact missing: ") +
+                              std::string(video_id),
+                          {}, std::nullopt, "id"),
+                     req_id, t0);
+        return;
+    }
+    if (latent) {
+        stream_pinned_file(req, std::move(handle), std::move(pin), "application/x-safetensors",
+                           std::string(video_id) + ".safetensors", req_id, route_id, t0);
+        return;
+    }
+    std::string ext = artifact_ext_lower(pin.local_path());
+    if (ext.empty()) ext = ".mp4";
+    if (req_variant == "video" && !is_video_artifact_ext(ext)) {
+        finish_async(req, handle, route_id,
+                     fail(400, "variant 'video' is not available for artifact format '" + ext + "'",
+                          {}, "invalid_value", "variant"),
+                     req_id, t0);
+        return;
+    }
+    stream_pinned_file(req, std::move(handle), std::move(pin),
+                       content_type_for_artifact_ext(ext), std::string(video_id) + ext, req_id,
+                       route_id, t0);
+}
+
 void Server::on_videos_content(const HttpRequest& req, std::string_view video_id,
                                AsyncResponseHandle handle, std::string_view req_id,
                                Clock::SteadyPoint t0) {
@@ -434,49 +544,15 @@ void Server::on_videos_content(const HttpRequest& req, std::string_view video_id
             throw cli::BadRequest("unsupported variant '" + req_variant + "'", "variant");
         }
     }
+    on_videos_artifact(req, video_id, false, std::move(handle), req_id, RouteId::videos_content,
+                       t0, req_variant);
+}
 
-    const std::optional<JobSnapshot> snap = jobs_.get(video_id);
-    if (!snap.has_value()) {
-        finish_async(req, handle, RouteId::videos_content,
-                     fail(404, "video job not found: " + std::string(video_id), {}, std::nullopt,
-                          "id"),
-                     req_id, t0);
-        return;
-    }
-    if (snap->status == JobStatus::failed || snap->status == JobStatus::cancelled) {
-        finish_async(req, handle, RouteId::videos_content,
-                     fail(400, "video job failed; no content available", {}, "video_failed", "id"),
-                     req_id, t0);
-        return;
-    }
-    if (snap->status != JobStatus::completed) {
-        finish_async(req, handle, RouteId::videos_content,
-                     fail(409, "video job is not completed yet", {{"x-should-retry", "false"}},
-                          std::nullopt, "id"),
-                     req_id, t0);
-        return;
-    }
-
-    ArtifactPin pin = jobs_.pin_artifact(video_id);
-    if (!pin) {
-        finish_async(req, handle, RouteId::videos_content,
-                     fail(404, "video artifact missing: " + std::string(video_id), {},
-                          std::nullopt, "id"),
-                     req_id, t0);
-        return;
-    }
-    std::string ext = artifact_ext_lower(pin.local_path());
-    if (ext.empty()) ext = ".mp4";
-    if (req_variant == "video" && !is_video_artifact_ext(ext)) {
-        finish_async(req, handle, RouteId::videos_content,
-                     fail(400, "variant 'video' is not available for artifact format '" + ext + "'",
-                          {}, "invalid_value", "variant"),
-                     req_id, t0);
-        return;
-    }
-    stream_pinned_file(req, std::move(handle), std::move(pin),
-                       content_type_for_artifact_ext(ext), std::string(video_id) + ext, req_id,
-                       RouteId::videos_content, t0);
+void Server::on_videos_latent(const HttpRequest& req, std::string_view video_id,
+                              AsyncResponseHandle handle, std::string_view req_id,
+                              Clock::SteadyPoint t0) {
+    const fetch::ScopedOffline no_remote_fetch;
+    on_videos_artifact(req, video_id, true, std::move(handle), req_id, RouteId::videos_latent, t0);
 }
 
 HttpResponse Server::on_videos_preview(std::string_view video_id) {

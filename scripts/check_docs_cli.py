@@ -8,6 +8,7 @@ import json
 import os
 import re
 import shlex
+import struct
 import subprocess
 import sys
 import tempfile
@@ -45,7 +46,7 @@ MEDIA_VALUE_FLAGS = frozenset(
     )
 )
 VIDEO_DEFAULT_FLAGS = frozenset(("dub", "extend", "guide"))
-OUTPUT_PATH_FLAGS = frozenset(("o", "output", "out", "stop-preview", "preview-out"))
+OUTPUT_PATH_FLAGS = frozenset(("o", "output", "out", "stop-preview", "preview-out", "save-latent"))
 DIR_PATH_FLAGS = frozenset(("models", "work-dir", "spill-dir", "resume-dir", "capture-hessians", "hessians"))
 BUILTIN_PRESETS = frozenset(("default", "anyflow2-ref2va", "anyflow2-t2va", "viggle-remake", "ideogram4.6"))
 SHORT_FLAGS = {"-o": "output", "-i": "input", "-h": "help", "-V": "version"}
@@ -54,6 +55,14 @@ _STATIC_TEMP_FILES: dict[str, tuple[str, bytes]] = {
     "request": ("req.safetensors", b"x"),
     "api-key-file": ("api.key", b"placeholder-key\n"),
 }
+_DUMMY_AV_LATENT_HDR = json.dumps(
+    {
+        "__metadata__": {"format": "tela_av_latent_v1"},
+        "video": {"dtype": "F32", "shape": [24, 2, 2, 2], "data_offsets": [0, 768]},
+    },
+    separators=(",", ":"),
+).encode("utf-8")
+_DUMMY_AV_LATENT_BYTES = struct.pack("<Q", len(_DUMMY_AV_LATENT_HDR)) + _DUMMY_AV_LATENT_HDR + (b"\x00" * 768)
 
 _CPP_COMMENT_RE = re.compile(r'"(?:\\.|[^"\\])*"|//[^\n]*|/\*.*?\*/', re.S)
 _FENCE_RE = re.compile(r"^\s*([`~]{3,})\s*([^\s`~]*)\s*$")
@@ -563,7 +572,9 @@ def _materialize_dry_run_argv(
             if key == "audio" and head.lower() in AUDIO_MODES:
                 return val
             ext = ".wav" if key == "audio" else (".mp4" if key in VIDEO_DEFAULT_FLAGS else ".png")
-            return str(_write_temp(media_dir, _safe_filename(head, ext, idx), b"x")) + mods
+            fname = _safe_filename(head, ext, idx)
+            payload = _DUMMY_AV_LATENT_BYTES if fname.lower().endswith(".safetensors") else b"x"
+            return str(_write_temp(media_dir, fname, payload)) + mods
         if key in OUTPUT_PATH_FLAGS:
             if val.endswith(("/", "\\")):
                 d = out_dir / f"dir_{idx}"

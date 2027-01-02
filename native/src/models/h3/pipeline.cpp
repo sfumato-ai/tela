@@ -627,6 +627,7 @@ class H3Pipeline final : public engine::Pipeline {
             .supports_prompt_refs = true,
             .supports_spectral_trace = true,
             .supports_streaming_sink = has_audio,
+            .supports_save_latent = has_audio,
             .guide_target_fps = has_audio ? 24.f : 0.f};
   }
 
@@ -806,6 +807,9 @@ class H3Pipeline final : public engine::Pipeline {
         };
         models::h3::run_conditioning_and_pack(options_, model_, codecs, cache_, stream, s, out, &on_prompt_miss);
         if (!options_.save_request.empty()) {
+          if (s.two_stage.skip_stage1_dit)
+            throw engine::ValidationError(
+                "save-request: --save-request is not supported when stage-1 DiT is skipped", "save-request");
           if (s.wplan.is_windowed())
             throw engine::ValidationError(
                 "save-request: --save-request is not supported with windowed rendering (--window-frames 0)",
@@ -1814,6 +1818,7 @@ const engine::Family& family() {
                                  .supports_prompt_refs = true,
                                  .supports_spectral_trace = true,
                                  .supports_streaming_sink = has_audio,
+                                 .supports_save_latent = has_audio,
                                  .guide_target_fps = has_audio ? 24.f : 0.f};
       },
       .options = &model::option_defs,

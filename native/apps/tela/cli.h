@@ -33,7 +33,7 @@ inline std::string usage_text() {
       "                   [--cuda-graph off|on|auto] [--strict-fastpath [on|off]] [--swiglu-quant on|off] [--spark-reblock-reuse on|off] [--capture-hessians <dir>] [--resume <path.safetensors>] [--resume-dir <dir>] [--save-request <path.safetensors>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--video-codec libx264|h264_nvenc|auto] [--video-preset <preset>]\n"
       "                   [--upscaler <name|path|off>[:x<scale>][:vae=<path>][:quant=int8|bf16][:detail=<0..1>][:interval=<n>][:color-fix=lab|wavelet|adain|off][:batch=<4k+1>][:overlap=<n>][:tile=<px>][:tile-overlap=<px>][:noise=<f>][:seed=<n>]]\n"
       "                   [--latent-upscaler <name|path|none>[:<S1>+<S2>|:denoise=<d>][:split=<sigma>][:steps=<n>][:sampler=<name>][:size=<WxH>|:x<scale>][:spark-warmup=<0..1>]]\n"
-      "                   [-o out.mp4|out.png|folder/] [--name <template>] [--metadata embed|sidecar|none] [--from <file.png|json|mp4|safetensors>] [--offline]\n"
+      "                   [-o out.mp4|out.png|folder/] [--save-latent <path.safetensors>] [--name <template>] [--metadata embed|sidecar|none] [--from <file.png|json|mp4|safetensors>] [--offline]\n"
       "       tela render --request request.safetensors -o latent.safetensors [--quant <part>=<type> ...] [--key value ...]\n"
       "       tela decode <seg1.safetensors> [<seg2.safetensors>[:overlap=<N|auto>] ...] -o <out.mp4|out.png|out.safetensors> [--overlap <auto|N>] [--crf <0..51>] [--pix-fmt yuv420p|yuv444p] [--video-codec libx264|h264_nvenc|auto] [--video-preset <preset>] [--models <dir>] [--device <n>] [--vram-budget <spec>] [--ram-budget <spec>] [--spill-dir <dir>] [--quant vae-video-dec=<type>]\n"
       "       tela refmod --ref <path>[:<size>|:match|:max] ... -o <name|path> [--checkpoint <path>] [--family <name>] [--name <label>] [--mask <path>] [--concept <type>] [--description <text>] [--retention <0..1|preset>] [--dtype f32|f16|bf16] [--models <dir>] [--device <n>]\n"
@@ -165,6 +165,9 @@ inline void resolve_video_encode(engine::VideoEncodeOptions& opt, const VideoEnc
     engine::validate_video_encode(opt);
   } catch (const std::exception& e) { usage(e.what()); }
 }
+
+void write_latent_output(const tela_engine* eng, const tela_outputs& out, const tela_output_spec& spec,
+                         const std::filesystem::path& dst, std::string_view metadata_json = {});
 
 namespace render { int run(const std::vector<std::string>& args); }
 namespace decode {

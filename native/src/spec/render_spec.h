@@ -50,7 +50,7 @@ struct VideoEncodeFlags {
 };
 
 struct RenderSpec {
-  std::string prompt, prompt_neg, model, size, out, last_frame_out, preview;
+  std::string prompt, prompt_neg, model, size, out, last_frame_out, latent_out, preview;
   std::vector<std::string> refs, options;
   int width = 0, height = 0, frames = 0;
   std::optional<double> seconds;
@@ -229,6 +229,9 @@ void write_output_media(const tela_outputs& outputs, const std::filesystem::path
                         const engine::VideoEncodeOptions& encode = {}, double fps = 24.0,
                         std::string_view metadata_json = {}, const std::filesystem::path& remux_video = {},
                         int image_compression = -1);
+void validate_save_latent_options(std::span<const std::string> opts, const engine::Family* family,
+                                  const engine::ModelSpec* model_spec, bool is_standalone_upscaler, int frames,
+                                  bool is_http);
 MetadataMode parse_metadata_mode(std::string_view raw);
 std::filesystem::path metadata_sidecar_path(const std::filesystem::path& output_path);
 void write_metadata_sidecar(const std::filesystem::path& output_path, const RenderSpec& spec);
@@ -280,6 +283,10 @@ const engine::OptionDef* find_known_role(engine::OptionRole role, const engine::
 bool has_prompt_source(std::span<const std::string> opts, const engine::Family* family = nullptr) noexcept;
 bool has_option_key(std::span<const std::string> opts, std::string_view key);
 std::string find_option_value(std::span<const std::string> opts, std::string_view key);
+bool is_falsy_option(std::string_view v, bool allow_auto = true);
+std::string last_effective_option(std::span<const std::string> opts, std::string_view key);
+std::string active_latent_only_key(std::span<const std::string> opts, const engine::Family* family = nullptr);
+bool is_decode_disabled(std::span<const std::string> opts);
 
 void validate_model_id(std::string_view requested);
 void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_view value, SpecMode policy,

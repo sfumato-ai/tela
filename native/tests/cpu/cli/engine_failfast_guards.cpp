@@ -599,6 +599,139 @@ void test_ffmpeg_cli_preflight(const TempDir& tmp) {
   require(c_sp_dry == 0 && o_sp_dry.find("\"stop_preview\"") != std::string::npos,
           "--dry-run accepts valid --stop-preview and records it: " + o_sp_dry);
 
+  const std::string lat_st = (tmp.dir / "saved_latent.safetensors").string();
+  const auto [c_sl_ext, o_sl_ext] =
+      check::run_cli_subprocess(bin, {"render", "--save-latent", prev_mp4, "--prompt", "hi", "-o", out_mp4});
+  require(c_sl_ext == 1 && o_sl_ext.find(".safetensors") != std::string::npos,
+          "--save-latent must require .safetensors extension: " + o_sl_ext);
+
+  const auto [c_sl_st_out, o_sl_st_out] =
+      check::run_cli_subprocess(bin, {"render", "--save-latent", lat_st, "--prompt", "hi", "-o", out_st});
+  require(c_sl_st_out == 1 && o_sl_st_out.find("-o <path.safetensors>") != std::string::npos &&
+              o_sl_st_out.find("ffmpeg") == std::string::npos,
+          "--save-latent rejects -o *.safetensors before ffmpeg preflight: " + o_sl_st_out);
+
+  const auto [c_sl_png, o_sl_png] =
+      check::run_cli_subprocess(bin, {"render", "--save-latent", lat_st, "--prompt", "hi", "-o", out_png});
+  require(c_sl_png == 1 && o_sl_png.find("image output") != std::string::npos &&
+              o_sl_png.find("ffmpeg") == std::string::npos,
+          "--save-latent rejects image output before ffmpeg preflight: " + o_sl_png);
+
+  const auto [c_sl_f1, o_sl_f1] =
+      check::run_cli_subprocess(bin, {"render", "--save-latent", lat_st, "--frames", "1", "--prompt", "hi", "-o", out_mp4});
+  require(c_sl_f1 == 1 && o_sl_f1.find("--frames >= 5") != std::string::npos &&
+              o_sl_f1.find("ffmpeg") == std::string::npos,
+          "--save-latent rejects --frames 1 before ffmpeg preflight: " + o_sl_f1);
+
+  const auto [c_sl_dec, o_sl_dec] =
+      check::run_cli_subprocess(bin, {"render", "--save-latent", lat_st, "--decode=off", "--prompt", "hi", "-o", out_mp4});
+  require(c_sl_dec == 1 && o_sl_dec.find("--decode=off") != std::string::npos &&
+              o_sl_dec.find("ffmpeg") == std::string::npos,
+          "--save-latent rejects --decode=off before ffmpeg preflight: " + o_sl_dec);
+
+  const auto [c_sl_stop, o_sl_stop] = check::run_cli_subprocess(
+      bin, {"render", "--dry-run", "--save-latent", lat_st, "--stop-after-step", "2", "--prompt", "hi", "-o", out_mp4});
+  require(c_sl_stop == 1 && o_sl_stop.find("--stop-after-step") != std::string::npos,
+          "--save-latent rejects --stop-after-step: " + o_sl_stop);
+
+  const auto [c_sl_sp, o_sl_sp] = check::run_cli_subprocess(
+      bin, {"render", "--save-latent", lat_st, "--stop-preview", prev_mp4, "--prompt", "hi", "-o", out_mp4});
+  require(c_sl_sp == 1 && o_sl_sp.find("--save-latent cannot be combined with --stop-preview") != std::string::npos,
+          "--save-latent rejects --stop-preview: " + o_sl_sp);
+
+  const auto [c_sl_shots, o_sl_shots] =
+      check::run_cli_subprocess(bin, {"render", "--shots", "@" + shots_json.string(), "--save-latent", lat_st, "-o", out_mp4});
+  require(c_sl_shots == 1 && o_sl_shots.find("--save-latent cannot be combined with --shots") != std::string::npos,
+          "--save-latent rejects --shots: " + o_sl_shots);
+
+  const auto [c_sl_req, o_sl_req] =
+      check::run_cli_subprocess(bin, {"render", "--request", req_st, "--save-latent", lat_st, "-o", out_st});
+  require(c_sl_req == 1 && o_sl_req.find("--save-latent cannot be combined with --request") != std::string::npos,
+          "--save-latent rejects --request: " + o_sl_req);
+
+  const auto [c_sl_up, o_sl_up] = check::run_cli_subprocess(
+      bin, {"render", "--save-latent", lat_st, "--upscaler", "relayvsr:x2", "--prompt", "hi", "-o", out_mp4});
+  require(c_sl_up == 1 && o_sl_up.find("--upscaler") != std::string::npos &&
+              o_sl_up.find("ffmpeg") == std::string::npos,
+          "--save-latent rejects pixel --upscaler: " + o_sl_up);
+
+  const auto [c_sl_lu, o_sl_lu] = check::run_cli_subprocess(
+      bin, {"render", "--save-latent", lat_st, "--latent-upscaler", "none:denoise=0.3", "--prompt", "hi", "-o", out_mp4});
+  require(c_sl_lu == 1 && o_sl_lu.find("--latent-upscaler") != std::string::npos &&
+              o_sl_lu.find("ffmpeg") == std::string::npos,
+          "--save-latent rejects --latent-upscaler: " + o_sl_lu);
+
+  const std::string lat_in = touch(tmp.dir / "resume_in.safetensors");
+  const auto [c_sl_res, o_sl_res] = check::run_cli_subprocess(
+      bin, {"render", "--save-latent", lat_st, "--canvas", lat_in, "--resume-step", "2", "--prompt", "hi", "-o", out_mp4});
+  require(c_sl_res == 1 && o_sl_res.find("--resume-step") != std::string::npos &&
+              o_sl_res.find("ffmpeg") == std::string::npos,
+          "--save-latent rejects --resume-step: " + o_sl_res);
+
+  const auto [c_sl_dub, o_sl_dub] = check::run_cli_subprocess(
+      bin, {"render", "--save-latent", lat_st, "--dub", dub_mp4, "--prompt", "hi", "-o", out_mp4});
+  require(c_sl_dub == 1 && o_sl_dub.find("--dub") != std::string::npos && o_sl_dub.find("ffmpeg") == std::string::npos,
+          "--save-latent rejects --dub: " + o_sl_dub);
+
+  const std::string canvas_png = touch(tmp.dir / "sl_canvas.png");
+  const std::string mask_png = touch(tmp.dir / "sl_mask.png");
+  const auto [c_sl_mask, o_sl_mask] = check::run_cli_subprocess(
+      bin, {"render", "--save-latent", lat_st, "--canvas", canvas_png, "--mask", mask_png, "--prompt", "hi", "-o", out_mp4});
+  require(c_sl_mask == 1 && o_sl_mask.find("--mask") != std::string::npos &&
+              o_sl_mask.find("ffmpeg") == std::string::npos,
+          "--save-latent rejects masked canvas: " + o_sl_mask);
+
+  const std::string img_ckpt = write_st(tmp.dir / "h3_img_only.safetensors", {"blocks.0.attn.qkv_proj.weight"});
+  const auto [c_sl_img, o_sl_img] = check::run_cli_subprocess(
+      bin, {"render", "--dry-run", "--checkpoint", img_ckpt, "--save-latent", lat_st, "--prompt", "hi", "-o", out_mp4,
+            "--models", empty_models.string()});
+  require(c_sl_img == 1 && o_sl_img.find("video latent export") != std::string::npos,
+          "--save-latent rejects image-only checkpoint upfront: " + o_sl_img);
+
+  const auto [c_sl_dry, o_sl_dry] = check::run_cli_subprocess(
+      bin, {"render", "--dry-run", "--save-latent", lat_st, "--prompt", "hi", "-o", out_mp4,
+            "--models", empty_models.string()});
+  require(c_sl_dry == 0 && o_sl_dry.find("\"save_latent\"") != std::string::npos,
+          "--dry-run accepts valid --save-latent and records it: " + o_sl_dry);
+
+  const auto [c_sl_tok, o_sl_tok] = check::run_cli_subprocess(
+      bin, {"render", "--save-latent", "%bad%.safetensors", "--prompt", "hi", "-o", out_mp4,
+            "--models", empty_models.string()});
+  require(c_sl_tok == 1 && o_sl_tok.find("unknown output name token") != std::string::npos &&
+              o_sl_tok.find("ffmpeg") == std::string::npos,
+          "--save-latent validates output tokens upfront before ffmpeg: " + o_sl_tok);
+
+  const auto [c_sl_off, o_sl_off] = check::run_cli_subprocess(
+      bin, {"render", "--dry-run", "--save-latent", lat_st, "--save-latent", "off", "--frames", "1", "--prompt", "hi",
+            "-o", out_png, "--models", empty_models.string()});
+  require(c_sl_off == 0 && o_sl_off.find("\"save_latent\"") == std::string::npos,
+          "--save-latent off clears prior --save-latent: " + o_sl_off);
+
+  const auto [c_sl_name_png, o_sl_name_png] = check::run_cli_subprocess(
+      bin, {"render", "--save-latent", lat_st, "--name", "out.png", "--prompt", "hi",
+            "--models", empty_models.string()});
+  require(c_sl_name_png == 1 && o_sl_name_png.find("image output") != std::string::npos &&
+              o_sl_name_png.find("ffmpeg") == std::string::npos,
+          "--save-latent rejects --name out.png upfront before ffmpeg: " + o_sl_name_png);
+
+  const auto [c_sl_name_st, o_sl_name_st] = check::run_cli_subprocess(
+      bin, {"render", "--save-latent", lat_st, "--name", "out.safetensors", "--prompt", "hi",
+            "--models", empty_models.string()});
+  require(c_sl_name_st == 1 && o_sl_name_st.find(".safetensors") != std::string::npos &&
+              o_sl_name_st.find("ffmpeg") == std::string::npos,
+          "--save-latent rejects --name out.safetensors upfront before ffmpeg: " + o_sl_name_st);
+
+  const auto [c_sl_res_auto, o_sl_res_auto] = check::run_cli_subprocess(
+      bin, {"render", "--dry-run", "--save-latent", lat_st, "--resume-step", "auto", "--prompt", "hi", "-o", out_mp4,
+            "--models", empty_models.string()});
+  require(c_sl_res_auto == 0 && o_sl_res_auto.find("\"save_latent\"") != std::string::npos,
+          "--save-latent accepts inactive --resume-step auto: " + o_sl_res_auto);
+
+  const auto [c_sl_ff, o_sl_ff] = check::run_cli_subprocess(
+      bin, {"render", "--save-latent", lat_st, "--prompt", "hi", "-o", out_mp4, "--models", empty_models.string()});
+  require(c_sl_ff == 1 && o_sl_ff.find("ffmpeg") != std::string::npos,
+          "valid --save-latent passes guards and requires ffmpeg upfront: " + o_sl_ff);
+
   os::set_env("TELA_FFMPEG", (tmp.dir / "missing_override").string().c_str());
   const auto [c_doc, o_doc] = check::run_cli_subprocess(bin, {"doctor", "--json", "--models", empty_models.string()});
   require(o_doc.find("\"ffmpeg\": false") != std::string::npos && o_doc.find("TELA_FFMPEG") != std::string::npos,

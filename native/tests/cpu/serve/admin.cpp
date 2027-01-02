@@ -333,6 +333,7 @@ void test_routes_matrix() {
         {"GET", "/v1/videos", serve::RouteId::videos_list, "", true, true, serve::k_control_max_body_bytes},
         {"GET", "/v1/videos/vid_9", serve::RouteId::videos_get, "vid_9", true, true, serve::k_control_max_body_bytes},
         {"GET", "/v1/videos/vid_9/content", serve::RouteId::videos_content, "vid_9", false, true, serve::k_control_max_body_bytes},
+        {"GET", "/v1/videos/vid_9/latent", serve::RouteId::videos_latent, "vid_9", false, true, serve::k_control_max_body_bytes},
         {"GET", "/v1/videos/vid_9/preview", serve::RouteId::videos_preview, "vid_9", true, true, serve::k_control_max_body_bytes},
         {"GET", "/v1/videos/vid_9/events", serve::RouteId::videos_events, "vid_9", false, true, serve::k_control_max_body_bytes},
         {"DELETE", "/v1/videos/vid_9", serve::RouteId::videos_delete, "vid_9", false, true, serve::k_control_max_body_bytes},
@@ -358,6 +359,8 @@ void test_routes_matrix() {
     require(serve::allowed_methods_for_path("/v1/videos") == "GET, POST", "405 allow /v1/videos");
     require(serve::allowed_methods_for_path("/v1/videos/v1") == "GET, DELETE",
             "405 allow /v1/videos/{id}");
+    require(serve::allowed_methods_for_path("/v1/videos/v1/latent") == "GET",
+            "405 allow /v1/videos/{id}/latent");
     require(serve::allowed_methods_for_path("/free") == "POST", "405 allow /free");
     require(serve::allowed_methods_for_path("/render", true) == "POST",
             "405 allow /render enabled");

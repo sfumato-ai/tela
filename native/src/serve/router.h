@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -270,6 +271,8 @@ struct VideoRenderRequest {
     double seconds = 0.0;
     std::optional<std::string> remixed_from_video_id;
     std::filesystem::path output_path;
+    std::filesystem::path latent_path;
+    bool latent_requested = false;
     nlohmann::json payload_json = nlohmann::json::object();
     cli::RenderSpec spec;
     std::vector<cli::ShotEntry> shots;
@@ -339,6 +342,9 @@ struct RenderBackend {
     std::function<nlohmann::json()> list_refmods;
     std::function<std::optional<engine::ModelSpec>(std::string_view)> resolve_spec;
     std::function<const engine::Family*(std::string_view)> resolve_family;
+    std::function<std::vector<std::string>(std::string_view, std::string_view,
+                                           std::span<const std::string>)>
+        effective_options;
     std::function<void(std::span<const std::filesystem::path>, const std::filesystem::path&,
                        std::string_view)>
         concat_clips;

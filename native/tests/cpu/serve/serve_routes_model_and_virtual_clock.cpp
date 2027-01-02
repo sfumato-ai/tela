@@ -15,6 +15,7 @@
 #include <fstream>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -225,10 +226,12 @@ void test_virtual_clock_idle_unload_and_job_ttl() {
     sp.family = "h3";
     sp.supports_video = true;
     sp.supports_image = true;
+    sp.supports_save_latent = true;
     return std::optional<engine::ModelSpec>(sp);
   };
   backend.render = [&](const RenderSpec& spec, const serve::RenderContext&) {
     write_stub_file(spec.out, "mp4");
+    if (!spec.latent_out.empty()) write_stub_file(spec.latent_out, "latent_payload");
     {
       std::lock_guard<std::mutex> lk(state_mu);
       ++render_done;
@@ -256,8 +259,8 @@ void test_virtual_clock_idle_unload_and_job_ttl() {
   server.start();
   const int port = server.port();
 
-  const auto create_res =
-      tela::serve_test::post(port, "/v1/videos", nlohmann::json{{"prompt", "clock test"}}.dump());
+  const auto create_res = tela::serve_test::post(
+      port, "/v1/videos", nlohmann::json{{"prompt", "clock test"}, {"save_latent", true}}.dump());
   require(create_res.status == 202, "POST /v1/videos failed");
   const std::string job_id = nlohmann::json::parse(create_res.body)["id"].get<std::string>();
 
@@ -292,6 +295,17 @@ void test_virtual_clock_idle_unload_and_job_ttl() {
   server.notify_clock_advanced();
   const auto expired = tela::serve_test::get(port, "/v1/videos/" + job_id);
   require(expired.status == 404, "virtual clock advance past job_ttl_s must expire job");
+  {
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < dl &&
+           (fs::exists(tmp.path() / (job_id + ".mp4")) ||
+            fs::exists(tmp.path() / (job_id + ".safetensors")))) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+  }
+  require(!fs::exists(tmp.path() / (job_id + ".mp4")) &&
+              !fs::exists(tmp.path() / (job_id + ".safetensors")),
+          "virtual clock TTL expiry removes both mp4 and safetensors latent artifacts");
 
   const double wall_ms =
       std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - wall_t0).count();

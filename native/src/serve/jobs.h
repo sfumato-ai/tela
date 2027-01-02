@@ -165,6 +165,8 @@ struct JobSpec {
     double seconds = 0.0;
     std::optional<std::string> remixed_from_video_id;
     std::filesystem::path output_path;
+    std::filesystem::path latent_path;
+    bool latent_requested = false;
     nlohmann::json payload_json = nlohmann::json::object();
     cli::RenderSpec render_spec;
     std::vector<cli::ShotEntry> shots;
@@ -199,6 +201,10 @@ struct JobSnapshot {
     std::filesystem::path output_path;
     std::uint64_t artifact_bytes = 0;
     bool has_artifact = false;
+    std::filesystem::path latent_path;
+    std::uint64_t latent_bytes = 0;
+    bool latent_requested = false;
+    bool has_latent = false;
     PreviewFrame preview;
     nlohmann::json meta_json;
     nlohmann::json payload_json;
@@ -270,7 +276,8 @@ class JobStore {
     bool record_preview(std::string_view id, std::uint64_t claim_epoch, PreviewFrame preview);
     bool complete(std::string_view id, std::uint64_t claim_epoch,
                   const std::filesystem::path& artifact_path, std::uint64_t artifact_bytes,
-                  nlohmann::json meta_json = nlohmann::json::object());
+                  nlohmann::json meta_json = nlohmann::json::object(),
+                  const std::filesystem::path& latent_path = {}, std::uint64_t latent_bytes = 0);
     bool fail(std::string_view id, std::uint64_t claim_epoch, std::string_view code,
               std::string_view message);
     bool nack(std::string_view id, std::uint64_t claim_epoch, bool requeue);
@@ -282,6 +289,7 @@ class JobStore {
 
     std::optional<JobSnapshot> get(std::string_view id);
     ArtifactPin pin_artifact(std::string_view id);
+    ArtifactPin pin_latent(std::string_view id);
     void store_image(std::string id, const std::filesystem::path& local_path,
                      std::uint64_t bytes, std::string content_type);
     ImagePin pin_image(std::string_view id);
