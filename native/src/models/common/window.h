@@ -159,6 +159,15 @@ Plan plan_fixed(const Quantum& quantum, int total_video_t, int total_audio_t, in
                 int window_overlap, bool auto_windowed = false, bool dropped_step_cache = false,
                 std::size_t est_single_pass_bytes = 0);
 
+// Balanced multi-window plan: uses the minimal window count that covers total_video_t for the given
+// win_t / overlap and distributes all starts evenly between 0 and total_video_t - win_t. Unlike
+// plan_fixed (fixed stride + a forced final window pinned to the tail, which can overlap its
+// neighbour almost completely when the sequence is short), every window here carries roughly the
+// same amount of unique temporal context.
+Plan plan_spread(const Quantum& quantum, int total_video_t, int total_audio_t, int total_ref_audio_t, int win_t,
+                 int window_overlap, bool auto_windowed = false, bool dropped_step_cache = false,
+                 std::size_t est_single_pass_bytes = 0);
+
 template <class FitFn = NoFit, class BareFitFn = NoFit>
 Plan plan(const Quantum& quantum, int total_video_t, int total_audio_t, int total_ref_audio_t, int window_frames,
           int window_overlap, const FitFn& fit_fn = {}, const BareFitFn& bare_fit_fn = {}) {

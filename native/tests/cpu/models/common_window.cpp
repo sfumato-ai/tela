@@ -627,6 +627,87 @@ void test_derived_auto_candidates() {
           "empty auto_candidates respects stride_tokens phase alignment (47 = 2 + 9*5)");
 }
 
+
+void test_plan_spread_magi2() {
+  const win::Quantum q = make_magi2_quantum(16.0);
+  q.validate();
+
+  const win::Plan single = win::plan_spread(q, 21, q.audio_ticks(21), 0, 32, 0);
+  require(!single.is_windowed() && single.windows.size() == 1u,
+          "spread: total <= win_t yields a single window");
+  require(single.window_t == 21 && single.overlap_t == 0 && single.stride_t == 21,
+          "spread single-window reports exact window geometry");
+
+  require(throws([&] { win::plan_spread(q, 0, 0, 0, 32, 0); }),
+          "spread rejects non-positive total_video_t");
+  require(throws([&] { win::plan_spread(q, 80, 0, 0, 0, 0); }), "spread rejects non-positive win_t");
+  require(throws([&] { win::plan_spread(q, 80, 0, 0, q.stride_tokens, 0); }),
+          "spread rejects win_t <= stride_tokens");
+
+  for (const int total : {41, 80, 133, 160, 241}) {
+    const int total_a = q.audio_ticks(total);
+    const win::Plan p = win::plan_spread(q, total, total_a, 0, 32, 0);
+    const win::Plan greedy = win::plan(q, total, total_a, 0, 32, 0);
+    require(p.is_windowed(), "spread windowed for long timelines");
+    require(p.windows.size() <= greedy.windows.size(),
+            "spread never exceeds the greedy default-stride window count");
+
+    // stride_tokens == 1 and win_t == 32 -> ov_min == 1, stride_max == 31.
+    const std::int64_t span = total - 32;
+    const std::size_t minimal =
+        static_cast<std::size_t>((span + 30) / 31) + 1u;
+    require(p.windows.size() == minimal,
+            "spread uses the minimal window count for the given win_t / overlap budget");
+
+    require(p.windows.front().video_begin == 0, "spread first start is exactly 0");
+    require(p.windows.back().video_begin == span, "spread last start is exactly total - win_t");
+    int prev = -1;
+    for (const auto& s : p.windows) {
+      require(s.video_len == 32, "spread keeps window_t constant across windows");
+      require(s.video_begin > prev, "spread starts are strictly increasing");
+      require(prev < 0 || s.video_begin - prev <= 31, "spread gaps stay within stride_max");
+      prev = s.video_begin;
+    }
+
+    require(p.windows.front().audio_begin == 0, "spread first audio window starts at 0");
+    require(p.windows.back().audio_begin + p.windows.back().audio_len == total_a,
+            "spread last audio window reaches the audio tail");
+
+    const win::Plan spaced = win::plan_spread(q, total, total_a, 0, 32, 8);
+    require(spaced.windows.size() >= p.windows.size(),
+            "an explicit window-overlap costs at least as many spread windows");
+  }
+
+  const win::Plan even = win::plan_spread(q, 241, q.audio_ticks(241), 0, 32, 0);
+  for (std::size_t i = 2; i < even.windows.size(); ++i) {
+    const int g0 = even.windows[i - 1].video_begin - even.windows[i - 2].video_begin;
+    const int g1 = even.windows[i].video_begin - even.windows[i - 1].video_begin;
+    require(std::abs(g1 - g0) <= 1, "spread distributes starts evenly (adjacent gaps differ by <= 1)");
+  }
+}
+
+void test_plan_spread_h3() {
+  const win::Quantum q = make_h3_quantum();
+  q.validate();
+
+  // win_t 27: ov_min == stride_tokens == 5 -> stride_max == 22; span 97 needs 5 gaps.
+  const win::Plan p = win::plan_spread(q, 124, q.audio_ticks(124), 0, 27, 0);
+  require(p.is_windowed(), "H3 spread windowed for long timelines");
+  require(p.windows.size() == 6u, "H3 spread uses the minimal 6-window plan for 124 @ 27");
+  require(p.windows.front().video_begin == 0 && p.windows.back().video_begin == 97,
+          "H3 spread keeps exact 0 / total - win_t endpoints");
+  int prev = -1;
+  for (const auto& s : p.windows) {
+    require(s.video_len == 27, "H3 spread keeps window_t constant");
+    require(s.video_begin > prev, "H3 spread starts are strictly increasing");
+    require(prev < 0 || s.video_begin - prev <= 22, "H3 spread gaps stay within stride_max");
+    prev = s.video_begin;
+  }
+  require(p.windows.front().audio_begin == 0, "H3 spread first audio window starts at 0");
+  require(p.windows.back().audio_begin + p.windows.back().audio_len == q.audio_ticks(124),
+          "H3 spread last audio window reaches the audio tail");
+}
+
 }  // namespace
 
 int main() {
@@ -638,5 +719,7 @@ int main() {
     test_latent_oracles();
     test_options_masks_and_prompts();
     test_unhappy_path_guards();
+    test_plan_spread_magi2();
+    test_plan_spread_h3();
   });
 }

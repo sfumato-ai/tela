@@ -335,6 +335,98 @@ Plan plan_fixed(const Quantum& quantum, int total_video_t, int total_audio_t, in
   return out;
 }
 
+Plan plan_spread(const Quantum& quantum, int total_video_t, int total_audio_t, int total_ref_audio_t, int win_t,
+                 int window_overlap, bool auto_windowed, bool dropped_step_cache, std::size_t est_single_pass_bytes) {
+  quantum.validate();
+  if (total_video_t <= 0) throw std::runtime_error("window: total_video_t must be positive");
+  if (total_audio_t < 0 || total_ref_audio_t < 0)
+    throw std::runtime_error("window: total audio lengths must be non-negative");
+  if (win_t <= 0) throw std::runtime_error("window: win_t must be positive");
+  if (window_overlap < 0) throw std::runtime_error("window: window_overlap must be non-negative");
+
+  if (total_video_t <= win_t) {
+    Span single = build_span(quantum, 0, total_video_t, total_audio_t, total_ref_audio_t, total_audio_t,
+                             total_ref_audio_t, true, true);
+    return Plan{
+        .window_t = total_video_t,
+        .stride_t = total_video_t,
+        .overlap_t = 0,
+        .auto_windowed = false,
+        .dropped_step_cache = dropped_step_cache,
+        .est_single_pass_bytes = est_single_pass_bytes,
+        .windows = {std::move(single)},
+    };
+  }
+
+  if (win_t <= quantum.stride_tokens) throw std::runtime_error("window: win_t must exceed stride_tokens");
+  // Minimal tolerance for blending at the seams: one stride token, or the explicit --window-overlap
+  // converted to tokens when provided. Using this as the floor (instead of the greedy default
+  // overlap) lets plan_spread reach the minimum possible window count.
+  int ov_min = quantum.stride_tokens;
+  if (window_overlap > 0) {
+    const double want_f =
+        static_cast<double>(window_overlap) * static_cast<double>(quantum.stride_tokens) /
+        static_cast<double>(quantum.stride_frames);
+    const std::int64_t want_o =
+        static_cast<std::int64_t>(std::nearbyint(std::clamp(want_f, static_cast<double>(quantum.stride_tokens),
+                                                            static_cast<double>(win_t - quantum.stride_tokens))));
+    ov_min = std::max(quantum.stride_tokens, static_cast<int>(want_o));
+  }
+  const int stride_max = std::max(quantum.stride_tokens, win_t - ov_min);
+  const std::int64_t span = static_cast<std::int64_t>(total_video_t) - win_t;
+  // Minimal number of gaps between windows so that (gaps * stride_max) covers the span.
+  std::int64_t gaps = (span + stride_max - 1) / stride_max;
+  if (gaps < 1) gaps = 1;
+  if (gaps > std::numeric_limits<int>::max() - 1) throw std::overflow_error("window: window count overflow");
+
+  std::vector<int> starts;
+  starts.reserve(static_cast<std::size_t>(gaps + 1));
+  for (std::int64_t i = 0; i <= gaps; ++i) {
+    // Evenly spread starts, rounded to the nearest token; endpoints stay exact (0 and total - win_t).
+    const std::int64_t s = (i * span + gaps / 2) / gaps;
+    starts.push_back(static_cast<int>(s));
+  }
+  starts.front() = 0;
+  starts.back() = static_cast<int>(span);
+  for (std::size_t i = 1; i < starts.size(); ++i) {
+    if (starts[i] <= starts[i - 1]) {
+      // Span is shorter than the gap count; fall back to a consecutive packing.
+      starts[i] = std::min(static_cast<int>(span), starts[i - 1] + 1);
+    }
+  }
+  // Trim any accidental duplicates at the tail (cannot happen when span >= gaps, kept for safety).
+  starts.erase(std::unique(starts.begin(), starts.end()), starts.end());
+  if (starts.size() >= 2) {
+    const int max_gap = starts.back() - starts[starts.size() - 2];
+    if (max_gap > stride_max) {
+      // Rounding pushed one gap above stride_max: pull the trailing starts back by the excess.
+      const int shift = max_gap - stride_max;
+      for (std::size_t i = 1; i + 1 < starts.size(); ++i) starts[i] -= std::min(shift, starts[i] - starts[i - 1]);
+    }
+  }
+
+  const int win_audio_ticks = quantum.audio_ticks(win_t);
+  const int win_audio = total_audio_t > 0 ? std::min(total_audio_t, win_audio_ticks) : 0;
+  const int win_ref_audio = total_ref_audio_t > 0 ? std::min(total_ref_audio_t, win_audio_ticks) : 0;
+  const int step_t = starts.size() > 1 ? starts[1] - starts[0] : win_t;
+
+  Plan out{
+      .window_t = win_t,
+      .stride_t = step_t,
+      .overlap_t = win_t - step_t,
+      .auto_windowed = auto_windowed,
+      .dropped_step_cache = dropped_step_cache,
+      .est_single_pass_bytes = est_single_pass_bytes,
+      .windows = {},
+  };
+  out.windows.reserve(starts.size());
+  for (std::size_t i = 0; i < starts.size(); ++i) {
+    out.windows.push_back(build_span(quantum, starts[i], win_t, win_audio, win_ref_audio, total_audio_t,
+                                     total_ref_audio_t, i == 0, i + 1 == starts.size()));
+  }
+  return out;
+}
+
 std::vector<Pins> plan_pins(const Plan& plan, const Quantum& quantum, const Schedule& schedule) {
   quantum.validate();
   std::vector<Pins> pins(plan.windows.size());
