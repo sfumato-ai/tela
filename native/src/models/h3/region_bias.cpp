@@ -77,7 +77,10 @@ Rule parse_rule(std::string_view key, std::string_view value, int total_blocks) 
 
   if (idx < parts.size()) {
     const std::string_view second = trim(parts[idx]);
-    if (!second.empty() && !is_modifier_token(second)) {
+    const bool looks_like_kv =
+        second.find('=') != std::string_view::npos && second.find('/') == std::string_view::npos &&
+        second.find('\\') == std::string_view::npos;
+    if (!second.empty() && !is_modifier_token(second) && !looks_like_kv) {
       if (second.size() == 1 && idx + 1 < parts.size() &&
           ((second[0] >= 'A' && second[0] <= 'Z') || (second[0] >= 'a' && second[0] <= 'z')) &&
           !is_modifier_token(parts[idx + 1])) {
@@ -104,7 +107,13 @@ Rule parse_rule(std::string_view key, std::string_view value, int total_blocks) 
     const std::string_view mv = trim(tok.substr(eq + 1u));
     if (mk == "mask") {
       if (!r.mask_path.empty()) fail(key, value, "duplicate mask modifier");
-      r.mask_path = parse::path_from_utf8(mv);
+      if (mv.size() == 1 && idx + 1 < parts.size() &&
+          ((mv[0] >= 'A' && mv[0] <= 'Z') || (mv[0] >= 'a' && mv[0] <= 'z')) &&
+          !is_modifier_token(parts[idx + 1])) {
+        r.mask_path = parse::path_from_utf8(std::string(mv) + ":" + std::string(trim(parts[++idx])));
+      } else {
+        r.mask_path = parse::path_from_utf8(mv);
+      }
     } else if (mk == "in" || mk == "inside") {
       if (has_in) fail(key, value, "duplicate inside bias");
       r.inside = number<float>(key, value, mv);
