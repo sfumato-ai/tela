@@ -60,6 +60,8 @@ struct Branch {
   int range_count = 0;
   std::int32_t* row_mod = nullptr;
   int row_mod_stride = 0;
+  float* branch_row_scales = nullptr;
+  int branch_row_scales_stride = 0;
 };
 
 class Trace {

@@ -62,7 +62,7 @@ Universal `tela render` flags:
 | Flag | What it does |
 |---|---|
 | `--checkpoint <file>` / `--preset <name>` | Select a diffusion checkpoint or named preset. Omitting both auto-loads `presets/default.txt` for MiniMax-H3. |
-| `--lora <file[:strength[:fold\|branch\|ref]]\|none>` | Load a LoRA, repeatable. Use `:fold` on INT8/BF16, `:branch` on INT4/NVFP4, `:ref` for reference-row adapters. Identical files deduplicate with last-wins semantics; raise `:<strength>` instead of repeating the same file. |
+| `--lora <file[:strength[:fold\|branch\|ref]][:sigma=<lo>..<hi>][:blocks=<spec>][:video-only][:env=<csv\|@file>]\|none>` | Load a LoRA, repeatable. Use `:fold` on INT8/BF16, `:branch` on INT4/NVFP4 or when gating with `:sigma=`, `:video-only`, or `:env=` (per-frame H3 video envelope; `@file` is CLI-only), and `:ref` for reference-row adapters. Identical files with matching modifiers deduplicate with last-wins semantics. |
 | `-i` / `--input` / `--ref <path[:size\|:match\|:max][:w<spec>][:prompt]>` | Repeatable image, video, or audio reference. `-i` and `--input` alias `--ref`. Image-only `:match` and `:max` cap area or short edge without upscaling; `:w<spec>` scopes to 0-based windows; `:prompt` routes to the vision-language encoder only. |
 | `--first-frame <path>` / `--last-frame <path>` | Pin opening or closing keyframes on MAGI-2 and MiniMax-H3. Pass `off` or `none` to clear an inherited keyframe. |
 | `--dial <name\|path>[:strength[:hold]]` | Training-free steering vector from `dials/` or `loras/dials/`; `:hold` orthogonalizes other dials; `none` clears. |

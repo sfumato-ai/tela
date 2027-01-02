@@ -444,7 +444,8 @@ void activate_window(Model& model, std::span<const ContextWindow> windows, Windo
   if (!ctx.need_per_win_tables || int(wi) == ctx.active_win_idx) return;
   const ContextWindow& win = windows[wi];
   const ContextWindow& prev = windows[ctx.active_win_idx];
-  if (is_phase1 && ctx.is_shared_rope && !ctx.has_per_win_text && !ctx.has_video_mask && !ctx.has_audio_mask && same_pin_span(win, prev)) {
+  const bool has_row_scales = model.buffers.branch_row_scales != nullptr;
+  if (is_phase1 && !has_row_scales && ctx.is_shared_rope && !ctx.has_per_win_text && !ctx.has_video_mask && !ctx.has_audio_mask && same_pin_span(win, prev)) {
     ctx.active_win_idx = int(wi);
     return;
   }
@@ -456,6 +457,13 @@ void activate_window(Model& model, std::span<const ContextWindow> windows, Windo
     embed::build_rope(b.positions, win.layout.rows, model.weights.inv_freq, b.rope, stream);
     if (!same_layout_plan(win.layout, prev.layout))
       plan::begin(ctx.win_attn, win.layout.plan, k_plan_dims, model.plan, b.plan_state, stream, false);
+  }
+  if (has_row_scales)
+    detail::upload_branch_row_scales(model, win.layout, b.branch_row_scales, b.branch_row_scales_stride,
+                                     b.branch_row_scales_count, win.video_begin, stream);
+  if (ctx.is_shared_rope && !ctx.has_per_win_text && !ctx.has_video_mask && !ctx.has_audio_mask && same_pin_span(win, prev)) {
+    ctx.active_win_idx = int(wi);
+    return;
   }
   upload(b.curve_t, ctx.win_curve_t[wi], stream);
   embed::sample_curve(model.weights.curve_table, b.curve_t, int(ctx.win_curve_t[wi].size()), b.curve, stream,
@@ -500,11 +508,15 @@ WindowContext prepare_window_tables(Model& model, const Request& base, std::span
   ctx.win_reqs.reserve(windows.size());
   for (const ContextWindow& w : windows)
     ctx.win_reqs.push_back(build_window_request(base, w, seq_steps > 0, false));
-  ctx.need_per_win_tables = ctx.has_per_win_text || ctx.has_any_pin || ctx.has_video_mask || ctx.has_audio_mask || !ctx.is_shared_rope;
+  ctx.need_per_win_tables = ctx.has_per_win_text || ctx.has_any_pin || ctx.has_video_mask || ctx.has_audio_mask ||
+                            !ctx.is_shared_rope || (b.branch_row_scales != nullptr && windows.size() > 1);
   build_window_modulations(b, base, windows, ctx);
 
   reset_device_masks(b, ctx, true, stream);
   detail::init_render_tables(model, ctx.win_reqs[0], ctx.win_attn, stream);
+  if (b.branch_row_scales != nullptr && w0.video_begin != 0)
+    detail::upload_branch_row_scales(model, w0.layout, b.branch_row_scales, b.branch_row_scales_stride,
+                                     b.branch_row_scales_count, w0.video_begin, stream);
   ctx.phase1_reblock_sparse = plan::spark::sparse_rows(w0.layout.plan);
   restore_reblock.phase1 = std::move(model.plan.reblock_cache);
 
@@ -843,7 +855,8 @@ void prepare_phase2_state(Model& model, const Request& base, std::span<const Con
       }
     }
   }
-  ctx.phase2_shared_tables = ctx.is_shared_rope && !ctx.has_per_win_text && !ctx.has_video_mask && !ctx.has_audio_mask;
+  ctx.phase2_shared_tables = ctx.is_shared_rope && !ctx.has_per_win_text && !ctx.has_video_mask && !ctx.has_audio_mask &&
+                             b.branch_row_scales == nullptr;
   if (ctx.phase2_shared_tables && ctx.active_win_idx != 0)
     activate_window(model, windows, ctx, 0, stream, false);
 

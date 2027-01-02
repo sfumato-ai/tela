@@ -8,9 +8,11 @@
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <cmath>
 #include <format>
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -69,6 +71,36 @@ lora::BlockMask parse_lora_blocks(std::string_view key, std::string_view value, 
   return mask;
 }
 
+std::vector<float> parse_lora_env(std::string_view key, std::string_view value, std::string_view spec) {
+  const std::string_view trimmed = trim(spec);
+  if (trimmed.empty()) fail(key, value, "env must be <w0,w1,...> or @<path.csv|path.json>");
+  std::string buf;
+  std::string_view text = trimmed;
+  if (trimmed.starts_with('@')) {
+    const std::string_view fpath = trim(trimmed.substr(1));
+    if (fpath.empty()) fail(key, value, "env=@ requires a file path");
+    std::ifstream in{parse::path_from_utf8(fpath)};
+    if (!in) fail(key, value, "cannot read env file '" + std::string(fpath) + "'");
+    buf.assign((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    text = buf;
+  }
+  std::string cleaned;
+  cleaned.reserve(text.size());
+  for (char ch : text) {
+    if (ch == '[' || ch == ']' || ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') cleaned.push_back(',');
+    else cleaned.push_back(ch);
+  }
+  std::vector<float> weights;
+  for (const std::string_view tok : split(cleaned, ',')) {
+    if (tok.empty()) continue;
+    const float w = number<float>(key, value, tok);
+    if (!std::isfinite(w)) fail(key, value, "env weights must be finite numbers");
+    weights.push_back(w);
+  }
+  if (weights.empty()) fail(key, value, "env must contain at least one numeric weight");
+  return weights;
+}
+
 void apply_lora(Options& opts, std::string_view key, std::string_view value, bool& has_loras) {
   const std::string low = ascii_lower(value);
   if (low == "none" || low == "off") {
@@ -78,15 +110,38 @@ void apply_lora(Options& opts, std::string_view key, std::string_view value, boo
     has_loras = true;
     return;
   }
-  const std::size_t base_start = parse::path_modifier_start(value);
-  const std::vector<std::string_view> tail = split(value.substr(base_start), ':');
+  const std::size_t env_mod = [&]() -> std::size_t {
+    for (std::size_t p = 0; (p = value.find(':', p)) != std::string_view::npos; ++p) {
+      if (p + 5 <= value.size() && ascii_lower(value.substr(p + 1, 4)) == "env=") return p;
+    }
+    return std::string_view::npos;
+  }();
+  const std::size_t base_start =
+      parse::path_modifier_start(env_mod == std::string_view::npos ? value : value.substr(0, env_mod));
+  std::vector<std::string_view> tail;
+  {
+    const std::string_view rest = value.substr(base_start);
+    std::size_t start = 0;
+    for (std::size_t i = 0; i < rest.size(); ++i) {
+      if (rest[i] != ':') continue;
+      const bool drive_after_at =
+          (i >= 3 && rest[i - 3] == '=' && rest[i - 2] == '@' &&
+           std::isalpha(static_cast<unsigned char>(rest[i - 1])) != 0);
+      if (drive_after_at) continue;
+      tail.push_back(rest.substr(start, i - start));
+      start = i + 1;
+    }
+    tail.push_back(rest.substr(start));
+  }
   if (tail[0].empty())
-    fail(key, value, "wanted file[:strength[:fold|branch|ref]][:sigma=<lo>..<hi>][:blocks=<spec>]");
+    fail(key, value,
+         "wanted file[:strength[:fold|branch|ref]][:sigma=<lo>..<hi>][:blocks=<spec>][:video-only][:env=<csv|@file>]");
   const std::string_view path_text = value.substr(0, base_start + tail[0].size());
 
   lora::File file{.path = parse::path_from_utf8(path_text)};
   std::string_view strength_token;
-  bool seen_apply = false, seen_sigma = false, seen_blocks = false, is_ref = false;
+  bool seen_apply = false, seen_sigma = false, seen_blocks = false, seen_video_only = false, seen_env = false,
+       is_ref = false;
   std::size_t token_idx = 1;
   if (token_idx < tail.size()) {
     const std::string_view first_token = trim(tail[token_idx]);
@@ -94,7 +149,7 @@ void apply_lora(Options& opts, std::string_view key, std::string_view value, boo
     if (first_token.empty()) {
       ++token_idx;
     } else if (first_token.find('=') == std::string_view::npos && first_lower != "fold" && first_lower != "branch" &&
-               first_lower != "ref") {
+               first_lower != "ref" && first_lower != "video-only" && first_lower != "video_only") {
       file.strength = number<float>(key, value, first_token);
       strength_token = first_token;
       ++token_idx;
@@ -105,8 +160,14 @@ void apply_lora(Options& opts, std::string_view key, std::string_view value, boo
     if (token.empty()) fail(key, value, "empty modifier after ':'");
     const std::size_t eq = token.find('=');
     if (eq == std::string_view::npos) {
-      if (seen_apply) fail(key, value, "duplicate apply mode (fold|branch|ref)");
       const std::string token_lower = ascii_lower(token);
+      if (token_lower == "video-only" || token_lower == "video_only") {
+        if (seen_video_only) fail(key, value, "duplicate 'video-only' modifier");
+        file.video_only = true;
+        seen_video_only = true;
+        continue;
+      }
+      if (seen_apply) fail(key, value, "duplicate apply mode (fold|branch|ref)");
       if (token_lower == "ref") {
         is_ref = true;
       } else {
@@ -125,19 +186,35 @@ void apply_lora(Options& opts, std::string_view key, std::string_view value, boo
       if (seen_blocks) fail(key, value, "duplicate 'blocks' modifier");
       file.blocks = parse_lora_blocks(key, value, mod_val);
       seen_blocks = true;
+    } else if (mod_key == "modality") {
+      if (seen_video_only) fail(key, value, "duplicate 'modality' / 'video-only' modifier");
+      const std::string mv = ascii_lower(mod_val);
+      if (mv == "video") file.video_only = true;
+      else if (mv == "all") file.video_only = false;
+      else fail(key, value, "modality must be 'video' or 'all'");
+      seen_video_only = true;
+    } else if (mod_key == "env") {
+      if (seen_env) fail(key, value, "duplicate 'env' modifier");
+      file.frame_env = parse_lora_env(key, value, mod_val);
+      file.video_only = true;
+      seen_env = true;
     } else {
-      fail(key, value, "unknown modifier '" + mod_key + "' (wanted fold, branch, ref, sigma=<lo>..<hi>, blocks=<spec>)");
+      fail(key, value,
+           "unknown modifier '" + mod_key +
+               "' (wanted fold, branch, ref, video-only, modality=video|all, sigma=<lo>..<hi>, blocks=<spec>, env=<csv|@file>)");
     }
   }
   if (is_ref) {
-    if (seen_sigma || seen_blocks)
-      fail(key, value, ":ref cannot be combined with :sigma= or :blocks=");
+    if (seen_sigma || seen_blocks || seen_video_only || seen_env)
+      fail(key, value, ":ref cannot be combined with :sigma=, :blocks=, :video-only, or :env=");
     const std::string_view norm_strength = strength_token.empty() ? std::string_view("1.0") : strength_token;
     opts.extra.push_back("lora=" + std::string(path_text) + ":" + std::string(norm_strength) + ":ref");
     return;
   }
   if (seen_sigma && file.apply == lora::Apply::fold)
     fail(key, value, "sigma gating requires :branch (cannot combine :sigma=<lo>..<hi> with :fold)");
+  if (file.has_row_scale() && file.apply == lora::Apply::fold)
+    fail(key, value, ":video-only / :env= requires :branch (cannot combine with :fold)");
   if (!has_loras) {
     opts.loras.clear();
     opts.auto_preset_lora_count = 0;
@@ -703,7 +780,9 @@ void dedupe_loras(std::vector<lora::File>& loras, std::size_t& auto_preset_lora_
     for (std::size_t j = i + 1; j < loras.size(); ++j) {
       if (!same_file(loras[i].path, loras[j].path)) continue;
       const bool user_overrides_preset = (i < preset_n && j >= preset_n);
-      if (!user_overrides_preset && (loras[i].sigma != loras[j].sigma || loras[i].blocks != loras[j].blocks))
+      if (!user_overrides_preset &&
+          (loras[i].sigma != loras[j].sigma || loras[i].blocks != loras[j].blocks ||
+           loras[i].video_only != loras[j].video_only || loras[i].frame_env != loras[j].frame_env))
         continue;
       keep[i] = 0;
       if (i >= preset_n) warn_dup[j] = 1;

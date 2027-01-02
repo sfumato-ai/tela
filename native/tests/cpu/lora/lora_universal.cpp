@@ -1090,6 +1090,65 @@ void test_sigma_and_block_gating(const fs::path& dir, int& cases) {
     ++cases;
   }
   {
+    lora::File fold_vo{.path = block_lora_path, .strength = 0.8f, .apply = lora::Apply::fold, .video_only = true};
+    require(fails_with([&] { (void)lora::open(std::array{fold_vo}, linears); }, ":branch"),
+            "lora::open rejects :video-only with :fold");
+    lora::File fold_env{
+        .path = block_lora_path, .strength = 0.8f, .apply = lora::Apply::fold, .frame_env = {0.5f, 1.5f}};
+    require(fails_with([&] { (void)lora::open(std::array{fold_env}, linears); }, ":branch"),
+            "lora::open rejects :env= with :fold");
+    lora::File nan_env{.path = block_lora_path,
+                       .strength = 0.8f,
+                       .apply = lora::Apply::branch,
+                       .frame_env = {0.5f, std::numeric_limits<float>::quiet_NaN()}};
+    require(fails_with([&] { (void)lora::open(std::array{nan_env}, linears); }, "non-finite"),
+            "lora::open rejects non-finite :env= weights");
+    lora::File adaln_vo{.path = adaln_lora_path, .strength = 0.8f, .apply = lora::Apply::branch, .video_only = true};
+    require(fails_with([&] { (void)lora::open(std::array{adaln_vo}, linears); }, "shadow-folded"),
+            "lora::open rejects :video-only on shadow_fold linear");
+    lora::File refiner_vo{
+        .path = refiner_lora_path, .strength = 0.8f, .apply = lora::Apply::branch, .video_only = true};
+    const lora::Stack skipped = lora::open(std::array{refiner_vo}, linears);
+    require(lora::has_entries(skipped, lora::Apply::branch, linears[0].key) &&
+                !lora::has_entries(skipped, lora::Apply::branch, linears[4].key) && skipped.row_scales.size() == 1 &&
+                skipped.row_scales[0].video_only,
+            "lora::open skips step_invariant refiner under :video-only while keeping block linears");
+
+    StBuilder ref_only_st;
+    ref_only_st.add_bf16("token_refiner.blocks.0.attn.out_proj.lora_A.weight", {R, K},
+                         lora_oracle::rand_f32(rng, std::size_t(R) * K, 0.2f));
+    ref_only_st.add_bf16("token_refiner.blocks.0.attn.out_proj.lora_B.weight", {M, R},
+                         lora_oracle::rand_f32(rng, std::size_t(M) * R, 0.2f));
+    const fs::path ref_only_path = dir / "gating_refiner_only.safetensors";
+    ref_only_st.write(ref_only_path);
+    lora::File ref_only_vo{
+        .path = ref_only_path, .strength = 0.8f, .apply = lora::Apply::branch, .video_only = true};
+    require(fails_with([&] { (void)lora::open(std::array{ref_only_vo}, linears); }, "0 video/DiT block"),
+            "lora::open fails when :video-only skips every adapter");
+
+    lora::File env_a{.path = block_lora_path,
+                     .strength = 0.8f,
+                     .apply = lora::Apply::branch,
+                     .video_only = true,
+                     .frame_env = {0.5f, 1.5f}};
+    lora::File env_a_dup = env_a;
+    env_a_dup.strength = 0.4f;
+    lora::File env_b{.path = block_lora_path,
+                     .strength = 0.6f,
+                     .apply = lora::Apply::branch,
+                     .video_only = true,
+                     .frame_env = {1.0f, 0.2f}};
+    const lora::Stack multi_rs = lora::open(std::array{env_a, env_a_dup, env_b}, linears);
+    require(multi_rs.row_scales.size() == 2, "identical RowScaleSpecs deduplicate to one slot");
+    const lora::HostFactors rs_factors = lora::read_host(multi_rs, lora::Apply::branch, linears[0].key);
+    require(rs_factors.items.size() == 2 && rs_factors.items[0].row_scale_slot == 0 &&
+                rs_factors.items[1].row_scale_slot == 1,
+            "plan_target merges identical row_scale_slot and separates differing row_scale_slot");
+    require(lora::hash(rs_factors.items[0]) != lora::hash(rs_factors.items[1]),
+            "lora::hash mutates on row_scale_slot");
+    ++cases;
+  }
+  {
     const fs::path ckpt_stub = dir / "cache_ckpt.safetensors";
     const fs::path scales_stub = dir / "cache_scales.safetensors";
     StBuilder ckpt_builder;
@@ -1512,6 +1571,6 @@ int main() {
     test_sigma_and_block_gating(scratch.dir, cases);
     test_leading_singleton_3d_lora(scratch.dir, cases);
     test_concurrent_open_tsan(scratch.dir);
-    require(cases == 77, "expected 77 CPU matrix cases, ran " + std::to_string(cases));
+    require(cases == 78, "expected 78 CPU matrix cases, ran " + std::to_string(cases));
   });
 }

@@ -177,10 +177,10 @@ void finish_linear_out(const Linear& lin, Ctx& c, OutMode out_mode, const linear
       throw std::invalid_argument("Linear: branch LoRA requires CodedTensor::plain");
     if (cg)
       lora::branch_gate(lin.branch, in_kind, plain.data, n, lin.in_features(), cg->raw(), br_ws.data, c.stream,
-                        lin.out_features(), c.sigma_dev);
+                        lin.out_features(), c.sigma_dev, c.row_scales.slice(global_r0));
     else
       lora::branch(lin.branch, in_kind, plain.data, n, lin.in_features(), dst.data, br_ws.data, c.stream,
-                   lin.out_features(), c.sigma_dev);
+                   lin.out_features(), c.sigma_dev, c.row_scales.slice(global_r0));
   };
   if (out_mode == OutMode::add_gate) {
     const Gate cg = gate_out->slice(local, n);
@@ -390,7 +390,7 @@ CodedTensor Linear::quantize_norm(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloa
   return quantize_norm_into(c, norm, h, r0, n, ws, tap_slot);
 }
 
-void Linear::forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y) const {
+void Linear::forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y, int row_begin) const {
   if (x.rows != y.rows || x.cols != in_features() || y.cols != out_features() ||
       x.format != format || x.path != path)
     throw std::invalid_argument("Linear::forward_coded: shape or format mismatch");
@@ -401,7 +401,7 @@ void Linear::forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y
                    : Workspace{};
   if (c.is_measuring()) return;
   detail::finish_linear_out(*this, c, detail::OutMode::write_y, x.view(), x.plain, x.plain_kind,
-                            br_ws, y, {}, nullptr, {}, false, nullptr, nullptr, 0, 0, 0, 0, x.rows);
+                            br_ws, y, {}, nullptr, {}, false, nullptr, nullptr, 0, 0, 0, row_begin, x.rows);
 }
 
 }

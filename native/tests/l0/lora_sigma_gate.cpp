@@ -424,16 +424,192 @@ void run_single_graph_suite() {
   }
 }
 
+void run_row_scale_suite() {
+  gpu::Stream stream = gpu::Stream::create(cudaStreamNonBlocking);
+  test_gpu::Rng rng(9421);
+
+  constexpr int k_rows = 128;
+  constexpr int k_cols = 128;
+  constexpr int k_out = 128;
+  constexpr int k_rank_fast = 16;
+  constexpr int k_rank_slow = 12;
+  constexpr int k_slice_width = 64;
+  constexpr int k_slices_out = 3 * k_slice_width;
+  constexpr float k_scale = 0.7f;
+  constexpr int k_r1 = 8, k_c1 = 8, k_r2 = 16, k_c2 = 16;
+
+  const std::vector<bf16> x_host = test_gpu::rand_bf16(rng, test_gpu::sz(k_rows, k_cols), 0.4);
+  const std::vector<bf16> y0_host = test_gpu::rand_bf16(rng, test_gpu::sz(k_rows, k_out), 0.25);
+  const std::vector<bf16> slice0_host = test_gpu::rand_bf16(rng, test_gpu::sz(k_rows, k_slice_width), 0.25);
+  std::vector<float> rs_host(k_rows, 0.f);
+  for (int r = 0; r < k_rows; ++r) {
+    if (r < 32) rs_host[std::size_t(r)] = 0.0f;
+    else if (r < 64) rs_host[std::size_t(r)] = 0.5f;
+    else if (r < 96) rs_host[std::size_t(r)] = 1.0f;
+    else rs_host[std::size_t(r)] = 2.0f;
+  }
+
+  const DeviceBuf<bf16> d_x(x_host);
+  const DeviceBuf<bf16> d_y0(y0_host);
+  const DeviceBuf<bf16> d_slice0(slice0_host);
+  const DeviceBuf<float> d_rs(rs_host);
+  const DeviceBuf<bf16> d_a_fast(test_gpu::rand_bf16(rng, test_gpu::sz(k_rank_fast, k_cols), 0.15));
+  const DeviceBuf<bf16> d_b_fast(test_gpu::rand_bf16(rng, test_gpu::sz(k_out, k_rank_fast), 0.15));
+  const DeviceBuf<bf16> d_a_slow(test_gpu::rand_bf16(rng, test_gpu::sz(k_rank_slow, k_cols), 0.15));
+  const DeviceBuf<bf16> d_b_slow(test_gpu::rand_bf16(rng, test_gpu::sz(k_out, k_rank_slow), 0.15));
+  const DeviceBuf<bf16> d_b_slices(test_gpu::rand_bf16(rng, test_gpu::sz(k_slices_out, k_rank_fast), 0.15));
+  const DeviceBuf<bf16> d_kron_w1(test_gpu::rand_bf16(rng, test_gpu::sz(k_r1, k_c1), 0.2));
+  const DeviceBuf<bf16> d_kron_w2(test_gpu::rand_bf16(rng, test_gpu::sz(k_r2, k_c2), 0.2));
+
+  const lora::Factors f_fast_base =
+      lora::Factors::make_lora(d_a_fast.ptr, d_b_fast.ptr, k_rank_fast, k_out, k_scale, 1.f, k_scale);
+  const lora::Factors f_fast_rs = lora::Factors::make_lora(d_a_fast.ptr, d_b_fast.ptr, k_rank_fast, k_out, k_scale,
+                                                           1.f, k_scale, 0, nullptr, false, {}, 0);
+  const lora::Factors f_slow_base =
+      lora::Factors::make_lora(d_a_slow.ptr, d_b_slow.ptr, k_rank_slow, k_out, k_scale, 1.f, k_scale);
+  const lora::Factors f_slow_rs = lora::Factors::make_lora(d_a_slow.ptr, d_b_slow.ptr, k_rank_slow, k_out, k_scale,
+                                                           1.f, k_scale, 0, nullptr, false, {}, 0);
+  const lora::Factors f_slices_base =
+      lora::Factors::make_lora(d_a_fast.ptr, d_b_slices.ptr, k_rank_fast, k_slices_out, k_scale, 1.f, k_scale);
+  const lora::Factors f_slices_rs = lora::Factors::make_lora(d_a_fast.ptr, d_b_slices.ptr, k_rank_fast, k_slices_out,
+                                                             k_scale, 1.f, k_scale, 0, nullptr, false, {}, 0);
+  const lora::Factors f_kron_base =
+      lora::Factors::make_kron(d_kron_w1.ptr, d_kron_w2.ptr, k_r1, k_c1, k_r2, k_c2, false, k_scale, 1.f, k_scale);
+  const lora::Factors f_kron_rs = lora::Factors::make_kron(d_kron_w1.ptr, d_kron_w2.ptr, k_r1, k_c1, k_r2, k_c2, false,
+                                                           k_scale, 1.f, k_scale, 0, nullptr, false, {}, 0);
+
+  DeviceBuf<std::uint8_t> d_ws_fast(std::max<std::size_t>(
+      lora::branch_scratch_bytes(std::span(&f_fast_rs, 1), k_rows, k_cols, linear::Input::plain, false, k_out), 256));
+  DeviceBuf<std::uint8_t> d_ws_slow(std::max<std::size_t>(
+      lora::branch_scratch_bytes(std::span(&f_slow_rs, 1), k_rows, k_cols, linear::Input::plain, false, k_out), 256));
+  DeviceBuf<std::uint8_t> d_ws_slices(std::max<std::size_t>(
+      lora::branch_scratch_bytes(std::span(&f_slices_rs, 1), k_rows, k_cols, linear::Input::plain, false, k_slices_out),
+      256));
+  DeviceBuf<std::uint8_t> d_ws_packed(std::max<std::size_t>(
+      lora::down_packed_bytes(std::span(&f_slices_rs, 1), k_rows), 256));
+  DeviceBuf<std::uint8_t> d_ws_kron(std::max<std::size_t>(
+      lora::branch_scratch_bytes(std::span(&f_kron_rs, 1), k_rows, k_cols, linear::Input::plain, false, k_out), 256));
+
+  DeviceBuf<bf16> d_y_fast(y0_host.size()), d_y_slow(y0_host.size()), d_y_kron(y0_host.size());
+  std::array<DeviceBuf<bf16>, 3> d_slices{DeviceBuf<bf16>(slice0_host.size()), DeviceBuf<bf16>(slice0_host.size()),
+                                          DeviceBuf<bf16>(slice0_host.size())};
+  std::array<DeviceBuf<bf16>, 3> d_packed{DeviceBuf<bf16>(slice0_host.size()), DeviceBuf<bf16>(slice0_host.size()),
+                                          DeviceBuf<bf16>(slice0_host.size())};
+  const std::array<lora::BranchSlice, 3> slices_desc{{
+      {0, d_slices[0].ptr},
+      {k_slice_width, d_slices[1].ptr},
+      {2 * k_slice_width, d_slices[2].ptr},
+  }};
+  const std::array<lora::BranchSlice, 3> packed_desc{{
+      {0, d_packed[0].ptr},
+      {k_slice_width, d_packed[1].ptr},
+      {2 * k_slice_width, d_packed[2].ptr},
+  }};
+
+  const auto reset_all = [&] {
+    const std::size_t yb = y0_host.size() * sizeof(bf16);
+    const std::size_t sb = slice0_host.size() * sizeof(bf16);
+    CUDA_CHECK(cudaMemcpyAsync(d_y_fast.ptr, d_y0.ptr, yb, cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_y_slow.ptr, d_y0.ptr, yb, cudaMemcpyDeviceToDevice, stream));
+    CUDA_CHECK(cudaMemcpyAsync(d_y_kron.ptr, d_y0.ptr, yb, cudaMemcpyDeviceToDevice, stream));
+    for (int p = 0; p < 3; ++p) {
+      CUDA_CHECK(cudaMemcpyAsync(d_slices[p].ptr, d_slice0.ptr, sb, cudaMemcpyDeviceToDevice, stream));
+      CUDA_CHECK(cudaMemcpyAsync(d_packed[p].ptr, d_slice0.ptr, sb, cudaMemcpyDeviceToDevice, stream));
+    }
+  };
+
+  reset_all();
+  lora::branch(std::span(&f_fast_base, 1), linear::Input::plain, d_x.ptr, k_rows, k_cols, d_y_fast.ptr, d_ws_fast.ptr,
+               stream, k_out);
+  lora::branch(std::span(&f_slow_base, 1), linear::Input::plain, d_x.ptr, k_rows, k_cols, d_y_slow.ptr, d_ws_slow.ptr,
+               stream, k_out);
+  lora::branch(std::span(&f_kron_base, 1), linear::Input::plain, d_x.ptr, k_rows, k_cols, d_y_kron.ptr, d_ws_kron.ptr,
+               stream, k_out);
+  lora::branch_slices(std::span(&f_slices_base, 1), d_x.ptr, k_rows, k_cols, k_slice_width, slices_desc,
+                      d_ws_slices.ptr, stream);
+  lora::branch_down_packed(std::span(&f_slices_base, 1), d_x.ptr, k_rows, k_cols,
+                           reinterpret_cast<bf16*>(d_ws_packed.ptr), stream);
+  lora::branch_up_slices(std::span(&f_slices_base, 1), reinterpret_cast<const bf16*>(d_ws_packed.ptr), 0, k_rows,
+                         k_slice_width, packed_desc, stream);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  const std::vector<bf16> ref_fast = d_y_fast.download(stream);
+  const std::vector<bf16> ref_slow = d_y_slow.download(stream);
+  const std::vector<bf16> ref_kron = d_y_kron.download(stream);
+  const std::vector<bf16> ref_slice0 = d_slices[0].download(stream);
+  const std::vector<bf16> ref_packed0 = d_packed[0].download(stream);
+
+  const lora::RowScales rs{d_rs.ptr, k_rows, 1, 0};
+  reset_all();
+  lora::branch(std::span(&f_fast_rs, 1), linear::Input::plain, d_x.ptr, k_rows, k_cols, d_y_fast.ptr, d_ws_fast.ptr,
+               stream, k_out, nullptr, rs);
+  lora::branch(std::span(&f_slow_rs, 1), linear::Input::plain, d_x.ptr, k_rows, k_cols, d_y_slow.ptr, d_ws_slow.ptr,
+               stream, k_out, nullptr, rs);
+  lora::branch(std::span(&f_kron_rs, 1), linear::Input::plain, d_x.ptr, k_rows, k_cols, d_y_kron.ptr, d_ws_kron.ptr,
+               stream, k_out, nullptr, rs);
+  lora::branch_slices(std::span(&f_slices_rs, 1), d_x.ptr, k_rows, k_cols, k_slice_width, slices_desc, d_ws_slices.ptr,
+                      stream, nullptr, rs);
+  lora::branch_down_packed(std::span(&f_slices_rs, 1), d_x.ptr, k_rows, k_cols,
+                           reinterpret_cast<bf16*>(d_ws_packed.ptr), stream, nullptr, rs);
+  lora::branch_up_slices(std::span(&f_slices_rs, 1), reinterpret_cast<const bf16*>(d_ws_packed.ptr), 0, k_rows,
+                         k_slice_width, packed_desc, stream);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+
+  auto verify_rows = [&](const std::vector<bf16>& got, const std::vector<bf16>& base, const std::vector<bf16>& ref1x,
+                         int width, const std::string& tag) {
+    double worst = 0.0;
+    for (int r = 0; r < k_rows; ++r) {
+      const float s = rs_host[std::size_t(r)];
+      for (int c = 0; c < width; ++c) {
+        const std::size_t idx = std::size_t(r) * std::size_t(width) + std::size_t(c);
+        const float g = __bfloat162float(got[idx]);
+        const float b = __bfloat162float(base[idx]);
+        const float f1 = __bfloat162float(ref1x[idx]);
+        if (s == 0.f) {
+          require(g == b, tag + ": row_scale=0 must preserve base bit-exactly");
+        } else if (s == 1.f) {
+          require(g == f1, tag + ": row_scale=1 must match unscaled LoRA bit-exactly");
+        } else {
+          const double want = double(b) + double(s) * (double(f1) - double(b));
+          worst = std::max(worst, std::abs(double(g) - want));
+        }
+      }
+    }
+    require(worst < 2e-2, tag + ": scaled row max_abs=" + std::to_string(worst));
+  };
+
+  verify_rows(d_y_fast.download(stream), y0_host, ref_fast, k_out, "row_scale fast_tc");
+  verify_rows(d_y_slow.download(stream), y0_host, ref_slow, k_out, "row_scale fallback");
+  verify_rows(d_y_kron.download(stream), y0_host, ref_kron, k_out, "row_scale kron");
+  verify_rows(d_slices[0].download(stream), slice0_host, ref_slice0, k_slice_width, "row_scale branch_slices");
+  verify_rows(d_packed[0].download(stream), slice0_host, ref_packed0, k_slice_width, "row_scale branch_down_packed");
+
+  constexpr int k_off = 32;
+  constexpr int k_sub = 64;
+  DeviceBuf<bf16> d_y_sub(test_gpu::sz(k_sub, k_out));
+  CUDA_CHECK(cudaMemcpyAsync(d_y_sub.ptr, d_y0.ptr + test_gpu::sz(k_off, k_out),
+                             test_gpu::sz(k_sub, k_out) * sizeof(bf16), cudaMemcpyDeviceToDevice, stream));
+  lora::branch(std::span(&f_fast_rs, 1), linear::Input::plain, d_x.ptr + test_gpu::sz(k_off, k_cols), k_sub, k_cols,
+               d_y_sub.ptr, d_ws_fast.ptr, stream, k_out, nullptr, rs.slice(k_off));
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  const std::vector<bf16> got_full = d_y_fast.download(stream);
+  const std::vector<bf16> got_sub = d_y_sub.download(stream);
+  const std::vector<bf16> want_sub(got_full.begin() + std::ptrdiff_t(test_gpu::sz(k_off, k_out)),
+                                   got_full.begin() + std::ptrdiff_t(test_gpu::sz(k_off + k_sub, k_out)));
+  require_exact(got_sub, want_sub, "RowScales::slice(offset) bit-exact with full run");
+}
+
 }  // namespace
 
 int main() {
   return test_gpu::run("lora_sigma_gate", [] {
     run_single_graph_suite();
+    run_row_scale_suite();
     CUDA_CHECK(cudaDeviceSynchronize());
     test_gpu::VramScope vram;
     run_single_graph_suite();
+    run_row_scale_suite();
     CUDA_CHECK(cudaDeviceSynchronize());
     vram.check_clean("lora_sigma_gate");
-    std::cout << "PASS: lora_sigma_gate (1 CUDA Graph, 5 sigma replays, 13 paths bit-exact)\n";
+    std::cout << "PASS: lora_sigma_gate (1 CUDA Graph, 5 sigma replays, 13 paths + row_scale suite bit-exact)\n";
   });
 }

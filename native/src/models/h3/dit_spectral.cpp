@@ -513,7 +513,8 @@ void Trace::bind_size(cudaStream_t stream) {
 
   for (std::size_t i = 0; i < lanes_.size(); ++i)
     detail::rebind_layout(*model_, attention_, next_layouts[i], lanes_[i].branch.rope, *lanes_[i].branch.resources,
-                          lanes_[i].branch.plan_state, stream);
+                          lanes_[i].branch.plan_state, stream, lanes_[i].branch.branch_row_scales,
+                          lanes_[i].branch.branch_row_scales_stride);
   if (need_shrink) {
     detail::upload(model_->buffers.cond_video, shrunk, stream);
     log("spectral", std::format("stage {}x{} ref_scale={:.3f} cond_rows={}->{}", run_->h, run_->w, ref_scale,

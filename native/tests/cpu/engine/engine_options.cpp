@@ -308,15 +308,93 @@ void run() {
     require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:branch:blocks=256"}); }).find("block index") !=
                 std::string::npos,
             "out-of-range block index fails fast");
+
+    {
+      const engine::Options vo = parse_eng({
+          "lora=a.safetensors:0.8:branch:video-only",
+          "lora=b.safetensors:0.6:branch:modality=video",
+          "lora=c.safetensors:0.7:branch:modality=all",
+          "lora=d.safetensors:0.9:branch:env=0.5,1.0,1.5",
+      });
+      require(vo.loras.size() == 4 && vo.loras[0].video_only && vo.loras[0].frame_env.empty() &&
+                  vo.loras[1].video_only && !vo.loras[2].video_only && vo.loras[3].video_only &&
+                  vo.loras[3].frame_env.size() == 3 && std::fabs(vo.loras[3].frame_env[0] - 0.5f) < 1e-6f &&
+                  std::fabs(vo.loras[3].frame_env[2] - 1.5f) < 1e-6f,
+              ":video-only, :modality=video|all, and inline :env= parse cleanly");
+
+      TempDir env_tmp("lora_env_file");
+      const fs::path env_file = env_tmp.dir / "lora_env_weights.json";
+      {
+        std::ofstream out(env_file);
+        out << "[0.25, 1.0,\n 1.75]\n";
+      }
+      const std::string env_opt = "lora=sub/dir/e.safetensors:0.8:branch:env=@" + env_file.string();
+      const engine::Options vo_file = parse_eng({env_opt});
+      require(vo_file.loras.size() == 1 && vo_file.loras[0].path == fs::path("sub/dir/e.safetensors") &&
+                  vo_file.loras[0].video_only && vo_file.loras[0].frame_env.size() == 3 &&
+                  std::fabs(vo_file.loras[0].frame_env[0] - 0.25f) < 1e-6f &&
+                  std::fabs(vo_file.loras[0].frame_env[2] - 1.75f) < 1e-6f,
+              ":env=@<file> with slashes preserves LoRA path and parses JSON array");
+      require(check::error_of([&] {
+                (void)parse_eng({"lora=e.safetensors:0.8:branch:env=@C:\\missing\\env.json"});
+              }).find("C:\\missing\\env.json") != std::string::npos,
+              ":env=@ preserves Windows drive-letter colon inside file path");
+
+      const engine::Options distinct_env = parse_eng({
+          "lora=k.safetensors:0.8:branch:video-only",
+          "lora=k.safetensors:0.8:branch:env=0.5,1.5",
+          "lora=k.safetensors:0.9:branch:env=0.5,1.5",
+      });
+      require(distinct_env.loras.size() == 2 && distinct_env.loras[0].frame_env.empty() &&
+                  std::fabs(distinct_env.loras[1].strength - 0.9f) < 1e-6f,
+              "dedupe_loras keeps distinct video_only/frame_env and deduplicates identical ones");
+
+      require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:fold:video-only"}); }).find(":branch") !=
+                  std::string::npos,
+              ":fold + :video-only fails fast");
+      require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:video-only"}); }).find(":branch") !=
+                  std::string::npos,
+              "implicit :fold + :video-only fails fast");
+      require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:fold:env=0.5,1.0"}); }).find(":branch") !=
+                  std::string::npos,
+              ":fold + :env= fails fast");
+      require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:ref:video-only"}); }).find(":ref") !=
+                  std::string::npos,
+              ":ref + :video-only fails fast");
+      require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:ref:env=0.5,1.0"}); }).find(":ref") !=
+                  std::string::npos,
+              ":ref + :env= fails fast");
+      require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:branch:modality=audio"}); })
+                      .find("modality") != std::string::npos,
+              "unknown :modality= fails fast");
+      require(check::error_of([&] { (void)parse_eng({"lora=a.safetensors:0.8:branch:env=0.5,nan"}); }).find("finite") !=
+                  std::string::npos,
+              "non-finite :env= fails fast");
+    }
+
     cli::RenderSpec http_spec;
     cli::apply_spec_field(http_spec, "lora", "k.safetensors:0.8:branch:sigma=0.75..1.0:blocks=0..41",
                           cli::SpecMode::http_upload);
     cli::apply_spec_field(http_spec, "lora", "k.safetensors:0.8:branch:SIGMA=0.5..1.0: BLOCKS = 0..41 ",
                           cli::SpecMode::http_upload);
-    require(http_spec.options.size() == 2 &&
+    cli::apply_spec_field(http_spec, "lora", "k.safetensors:0.8:branch:video-only:env=0.5,1.0,1.5",
+                          cli::SpecMode::http_upload);
+    require(http_spec.options.size() == 3 &&
                 http_spec.options[0] == "lora=k.safetensors:0.8:branch:sigma=0.75..1.0:blocks=0..41" &&
-                http_spec.options[1] == "lora=k.safetensors:0.8:branch:SIGMA=0.5..1.0: BLOCKS = 0..41 ",
-            "HTTP bare asset guard allows case-insensitive trimmed :sigma= and :blocks= numeric ranges");
+                http_spec.options[1] == "lora=k.safetensors:0.8:branch:SIGMA=0.5..1.0: BLOCKS = 0..41 " &&
+                http_spec.options[2] == "lora=k.safetensors:0.8:branch:video-only:env=0.5,1.0,1.5",
+            "HTTP bare asset guard allows :sigma=, :blocks=, :video-only, and inline :env= CSV");
+    require(!check::error_of([&] {
+              cli::RenderSpec bad;
+              cli::apply_spec_field(bad, "lora", "k.safetensors:0.8:branch:env=@secret.json",
+                                    cli::SpecMode::http_upload);
+            }).empty() &&
+                !check::error_of([&] {
+                  cli::RenderSpec bad;
+                  cli::apply_spec_field(bad, "lora", "k.safetensors:0.8:branch:ENV= @secret.json",
+                                        cli::SpecMode::http_upload);
+                }).empty(),
+            "HTTP bare asset guard rejects :env=@file paths");
     require(!check::error_of([&] {
               cli::RenderSpec bad;
               cli::apply_spec_field(bad, "lora", "../k.safetensors:0.8:branch:sigma=0.75..1.0",

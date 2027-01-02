@@ -613,14 +613,15 @@ tela render \
 
 > **On INT8, a `:branch` LoRA drops the fused `quant_norm` and `swiglu_quant` kernels** (`quant_norm=OFF(branch_lora)`, `swiglu_quant=OFF(branch_lora)`), while `:fold` keeps both `ON`. Activations are still quantized in the separate `linear::quantize()` pass; only `--quant dit=bf16` runs MLP activations unquantized. On INT4 (`g=256`, `r=32`), both stay `ON` with `:branch`.
 
-**Per-sigma & per-block LoRA gating:** `:sigma=<lo>..<hi>` gates a `:branch` LoRA on inclusive `[lo, hi]` denoising steps (`0 <= lo <= hi <= 1`; on Ideogram 4.6, `sigma = 1 - t`) inside a single CUDA Graph, and `:blocks=<spec>` filters transformer blocks only (excluding refiner, shadow-folded / top-level AdaLN, and head layers) on `:fold` or `:branch`:
+**Per-sigma, per-block & per-frame LoRA gating:** `:sigma=<lo>..<hi>` gates a `:branch` LoRA on inclusive `[lo, hi]` denoising steps (`0 <= lo <= hi <= 1`; on Ideogram 4.6, `sigma = 1 - t`) inside a single CUDA Graph; `:blocks=<spec>` filters transformer blocks only (excluding refiner, shadow-folded / top-level AdaLN, and head layers) on `:fold` or `:branch`; `:video-only` (or `:modality=video|all`) restricts a `:branch` LoRA to video tokens on H3 (zeroing audio/text/ref rows and suppressing the video-only audio warning); and `:env=<w0,w1,...|@file>` multiplies each video latent frame by a per-frame envelope (implies `:video-only`, requires `:branch`; inline CSV works on both CLI and `tela serve`, while `@file` is CLI-only):
 
 ```bash
 tela render \
   --checkpoint minimax_h3_ref2va_pruned_int8_convrot.safetensors \
   --lora style.safetensors:0.8:branch:sigma=0.76..1.0:blocks=0..41 \
   --lora style.safetensors:0.3:branch:sigma=0.0..0.75:blocks=0..41 \
-  --prompt "..." -o out.mp4
+  --lora motion.safetensors:1.0:branch:video-only:env=0.8,1.2,1.9 \
+  --prompt "A dancer spins under warm stage spotlights." -o out.mp4
 ```
 
 ---

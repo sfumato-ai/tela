@@ -148,15 +148,64 @@ void init_render_tables(Model& model, const Request& request, const plan::Settin
   }
   plan::begin(attention, layout.plan, k_plan_dims, model.plan, b.plan_state, stream);
   plan::record_ref_cache_perf(attention, layout.plan, eval_count, model.plan);
+  upload_branch_row_scales(model, layout, b.branch_row_scales, b.branch_row_scales_stride, b.branch_row_scales_count,
+                           0, stream);
+}
+
+void upload_branch_row_scales(const Model& model, const layout::Layout& lay, float* dst, int stride, int count,
+                              int frame_offset, cudaStream_t stream) {
+  if (!dst || count <= 0 || stride <= 0) return;
+  const int n_specs = std::min(count, int(model.weights.branch_row_scales.size()));
+  if (n_specs <= 0) return;
+  if (lay.rows > stride)
+    throw std::runtime_error("lora row_scales: layout rows exceed allocated branch_row_scales stride");
+  std::vector<float> host(std::size_t(count) * std::size_t(stride), 0.f);
+  const auto vseg = std::find_if(lay.segments.begin(), lay.segments.end(),
+                                 [](const layout::Segment& s) { return s.kind == layout::Kind::video; });
+  const int v_eng_begin = (vseg != lay.segments.end() && vseg->begin < int(lay.engine_row.size()))
+                              ? lay.engine_row[vseg->begin]
+                              : 0;
+  const int v_rows = (vseg != lay.segments.end()) ? (vseg->end - vseg->begin) : 0;
+  const int v_t = (vseg != lay.segments.end()) ? vseg->t : 0;
+  const int frame_rows = (v_t > 0 && v_rows % v_t == 0) ? (v_rows / v_t) : 0;
+
+  for (int si = 0; si < n_specs; ++si) {
+    const lora::RowScaleSpec& spec = model.weights.branch_row_scales[std::size_t(si)];
+    float* row_out = host.data() + std::size_t(si) * std::size_t(stride);
+    if (!spec.video_only && spec.frame_env.empty()) {
+      std::fill_n(row_out, std::size_t(lay.rows), 1.f);
+      continue;
+    }
+    if (vseg == lay.segments.end() || v_rows <= 0) continue;
+    if (spec.frame_env.empty() || frame_rows <= 0) {
+      const float val = spec.frame_env.empty() ? 1.f : spec.frame_env.front();
+      if (v_eng_begin >= 0 && v_eng_begin + v_rows <= stride)
+        std::fill_n(row_out + v_eng_begin, std::size_t(v_rows), val);
+      continue;
+    }
+    for (int local_t = 0; local_t < v_t; ++local_t) {
+      const std::size_t env_idx =
+          std::min<std::size_t>(std::size_t(std::max(0, frame_offset + local_t)), spec.frame_env.size() - 1u);
+      const float val = spec.frame_env[env_idx];
+      const int start_r = v_eng_begin + local_t * frame_rows;
+      if (start_r >= 0 && start_r + frame_rows <= stride)
+        std::fill_n(row_out + start_r, std::size_t(frame_rows), val);
+    }
+  }
+  upload(dst, host, stream);
 }
 
 void rebind_layout(Model& model, const plan::Settings& attention, const layout::Layout& lay, __nv_bfloat16* rope,
-                   plan::Resources& res, void* state, cudaStream_t stream) {
+                   plan::Resources& res, void* state, cudaStream_t stream, float* row_scales_dst,
+                   int row_scales_stride) {
   Buffers& b = model.buffers;
   upload(b.positions, lay.positions, stream);
   embed::build_rope(b.positions, lay.rows, model.weights.inv_freq, rope, stream);
   plan::release_caches(res);
   plan::begin(attention, lay.plan, k_plan_dims, res, state, stream);
+  float* rs_ptr = row_scales_dst ? row_scales_dst : b.branch_row_scales;
+  const int rs_stride = row_scales_dst ? row_scales_stride : b.branch_row_scales_stride;
+  upload_branch_row_scales(model, lay, rs_ptr, rs_stride, b.branch_row_scales_count, 0, stream);
 }
 
 }
@@ -348,9 +397,11 @@ struct CfgState {
   __nv_bfloat16* rope = nullptr;
   norm::Range* ranges = nullptr;
   std::int32_t* row_mod = nullptr;
+  float* branch_row_scales = nullptr;
   void* plan_state = nullptr;
   int range_count = 0;
   int row_mod_stride = 0;
+  int branch_row_scales_stride = 0;
   Request req;
 
   ~CfgState() {
@@ -381,6 +432,8 @@ struct CfgSwapGuard {
     std::swap(b.range_count, cfg.range_count);
     std::swap(b.row_mod, cfg.row_mod);
     std::swap(b.row_mod_stride, cfg.row_mod_stride);
+    std::swap(b.branch_row_scales, cfg.branch_row_scales);
+    std::swap(b.branch_row_scales_stride, cfg.branch_row_scales_stride);
     std::swap(b.plan_state, cfg.plan_state);
     std::swap(model.plan, cfg.plan);
   }
@@ -395,18 +448,22 @@ struct CfgSwapGuard {
 };
 
 void carve_cfg_arena(Bump& b, CfgState& cfg, std::size_t floats, int text_u, int u_rows, int steps,
-                     std::size_t plan_state_bytes) {
+                     std::size_t plan_state_bytes, int n_row_scales) {
   cfg.denoised = b.alloc<float>(floats, 256);
   cfg.text = b.alloc<__nv_bfloat16>(std::size_t(text_u) * hidden, 256);
   cfg.rope = b.alloc<__nv_bfloat16>(std::size_t(u_rows) * 3 * rope_freqs * 4, 256);
   cfg.ranges = b.alloc<norm::Range>(std::size_t(steps) * cfg.range_count, 256);
   cfg.row_mod = cfg.row_mod_stride > 0 ? b.alloc<std::int32_t>(std::size_t(steps) * cfg.row_mod_stride, 256) : nullptr;
+  cfg.branch_row_scales = (n_row_scales > 0 && cfg.branch_row_scales_stride > 0)
+                              ? b.alloc<float>(std::size_t(n_row_scales) * std::size_t(cfg.branch_row_scales_stride), 256)
+                              : nullptr;
   cfg.plan_state = b.alloc<std::byte>(plan_state_bytes, 256);
 }
 
 std::size_t measure_cfg_arena(const Request& u_req, const plan::Settings& attention,
-                              std::span<const EvalPoint> evals, int text_u, std::size_t floats, int& range_count_out,
-                              int& row_mod_stride_out, std::size_t& state_bytes_out) {
+                              std::span<const EvalPoint> evals, int text_u, std::size_t floats, int n_row_scales,
+                              int& range_count_out, int& row_mod_stride_out, int& row_scales_stride_out,
+                              std::size_t& state_bytes_out) {
   range_count_out = 0;
   bool use_row_mod = false;
   for (const EvalPoint& ev : evals) {
@@ -418,25 +475,27 @@ std::size_t measure_cfg_arena(const Request& u_req, const plan::Settings& attent
   state_bytes_out = max_over_layouts(u_req, false, [&](const layout::Layout& l) { return plan::state_bytes(attention, l.plan, k_plan_dims); });
   const int u_rows = std::max(u_req.layout.rows, u_req.layout_no_kf.rows);
   row_mod_stride_out = use_row_mod ? u_rows : 0;
+  row_scales_stride_out = n_row_scales > 0 ? int(round_up(std::size_t(u_rows), std::size_t(64))) : 0;
   CfgState probe;
   probe.range_count = range_count_out;
   probe.row_mod_stride = row_mod_stride_out;
+  probe.branch_row_scales_stride = row_scales_stride_out;
   Bump cm = Bump::measure();
-  carve_cfg_arena(cm, probe, floats, text_u, u_rows, int(evals.size()), state_bytes_out);
+  carve_cfg_arena(cm, probe, floats, text_u, u_rows, int(evals.size()), state_bytes_out, n_row_scales);
   return cm.bytes();
 }
 
 std::size_t cfg_vram_bytes(const Request& request, const plan::Settings& attention,
-                           std::span<const EvalPoint> evals, std::size_t floats) {
+                           std::span<const EvalPoint> evals, std::size_t floats, int n_row_scales) {
   if (!request.has_cfg()) return 0;
   Request u_req = request;
   u_req.layout = request.layout_uncond;
   u_req.layout_no_kf = request.layout_uncond_no_kf;
-  int range_count = 0, row_mod_stride = 0;
+  int range_count = 0, row_mod_stride = 0, row_scales_stride = 0;
   std::size_t u_state = 0;
   const std::size_t arena_b =
-      measure_cfg_arena(u_req, attention, evals, int(request.text_uncond.size() / text_dim), floats, range_count,
-                        row_mod_stride, u_state);
+      measure_cfg_arena(u_req, attention, evals, int(request.text_uncond.size() / text_dim), floats, n_row_scales,
+                        range_count, row_mod_stride, row_scales_stride, u_state);
   const std::size_t u_reblock_stage = max_over_layouts(u_req, false, [&](const layout::Layout& lay) {
     return (attention.variant == plan::Variant::spark && plan::scratch_bytes(attention, lay.plan, heads) > 0)
                ? std::size_t(heads) * plan::spark::sparse_rows(lay.plan) * sizeof(std::int32_t)
@@ -450,6 +509,7 @@ void prepare_cfg_state(Model& model, const Request& request, const plan::Setting
                        cudaStream_t stream) {
   using detail::upload;
   const int eval_count = int(evals.size());
+  const int n_row_scales = int(model.weights.branch_row_scales.size());
   cfg.req = request;
   cfg.req.layout = request.layout_uncond;
   cfg.req.layout_no_kf = request.layout_uncond_no_kf;
@@ -457,11 +517,11 @@ void prepare_cfg_state(Model& model, const Request& request, const plan::Setting
   const layout::Layout& u_layout = cfg.req.active_layout(request.sigmas.front());
 
   std::size_t u_plan_state_bytes = 0;
-  cfg.arena.resize(measure_cfg_arena(cfg.req, attention, evals, text_u, floats, cfg.range_count, cfg.row_mod_stride,
-                                     u_plan_state_bytes));
+  cfg.arena.resize(measure_cfg_arena(cfg.req, attention, evals, text_u, floats, n_row_scales, cfg.range_count,
+                                     cfg.row_mod_stride, cfg.branch_row_scales_stride, u_plan_state_bytes));
   Bump ca = Bump::over(cfg.arena.at(0), cfg.arena.capacity());
   carve_cfg_arena(ca, cfg, floats, text_u, std::max(cfg.req.layout.rows, cfg.req.layout_no_kf.rows), eval_count,
-                  u_plan_state_bytes);
+                  u_plan_state_bytes, n_row_scales);
 
   upload(model.buffers.positions, u_layout.positions, stream);
   embed::build_rope(model.buffers.positions, u_layout.rows, model.weights.inv_freq, cfg.rope, stream);
@@ -477,6 +537,8 @@ void prepare_cfg_state(Model& model, const Request& request, const plan::Setting
   }
   upload(cfg.ranges, u_ranges, stream);
   if (cfg.row_mod) upload(cfg.row_mod, u_row_mod, stream);
+  detail::upload_branch_row_scales(model, u_layout, cfg.branch_row_scales, cfg.branch_row_scales_stride, n_row_scales,
+                                   0, stream);
   cfg.plan = plan::open(attention);
   cfg.plan_open = true;
   plan::begin(attention, u_layout.plan, k_plan_dims, cfg.plan, cfg.plan_state, stream);
@@ -859,6 +921,12 @@ void layout_dit_slots(const Model& model, const DitShape& s, const Request* requ
   slots.add(b.step_curve, std::size_t(s.timesteps) * b.curve_dim, setup, head);
   slots.add(b.step_ranges, std::size_t(s.step_ranges_cap), setup, head);
   slots.add(b.step_sigma, 1, setup, head);
+  if (!model.weights.branch_row_scales.empty()) {
+    b.branch_row_scales_count = int(model.weights.branch_row_scales.size());
+    b.branch_row_scales_stride = int(round_up(std::size_t(s.rows), std::size_t(64)));
+    slots.add(b.branch_row_scales,
+              std::size_t(b.branch_row_scales_count) * std::size_t(b.branch_row_scales_stride), setup, head);
+  }
   if (s.use_row_mod) {
     b.row_mod_stride = s.rows;
     slots.add(b.row_mod, std::size_t(s.steps) * s.rows, setup, head);
@@ -1156,7 +1224,7 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
   auto [plan, liteca_host_history] = pick_dit_plan(
       model, shape, &request, attention, m_va, shape.has_cfg, has_control, true, reserve_bytes,
       [&](const plan::Settings& ma) {
-        return cfg_vram_bytes(request, ma, evals, shape.floats) +
+        return cfg_vram_bytes(request, ma, evals, shape.floats, int(model.weights.branch_row_scales.size())) +
                dwd_capture_bytes(request.layout, !request.dwd_adapter.empty()) +
                guidance::workspace_bytes(request.guidance, shape.floats, shape.has_cfg);
       });
@@ -1358,9 +1426,11 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     dwd_capture.t_emb = da.alloc<float>(curve_dim, 256);
   }
   const coarse::Branch main_branch{&request, &request.layout, b.rope, &model.plan, b.plan_state,
-                                     b.ranges, b.range_count, b.row_mod, b.row_mod_stride};
+                                     b.ranges, b.range_count, b.row_mod, b.row_mod_stride,
+                                     b.branch_row_scales, b.branch_row_scales_stride};
   const coarse::Branch uncond_branch{&cfg.req, &request.layout_uncond, cfg.rope, &cfg.plan, cfg.plan_state,
-                                       cfg.ranges, cfg.range_count, cfg.row_mod, cfg.row_mod_stride};
+                                       cfg.ranges, cfg.range_count, cfg.row_mod, cfg.row_mod_stride,
+                                       cfg.branch_row_scales, cfg.branch_row_scales_stride};
   const std::array<coarse::Branch, 2> branches{main_branch, uncond_branch};
   coarse::Trace trace(model, request, attention,
                         std::span<const coarse::Branch>(branches.data(), has_cfg ? 2 : 1), stream);
@@ -1385,12 +1455,15 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
     }
     const bool cur_no_kf = request.use_no_kf_layout(ev.sigma);
     if (cur_no_kf != prev_no_kf) {
-      auto rebind = [&](const layout::Layout& lay, __nv_bfloat16* rope, plan::Resources& res, void* state) {
-        detail::rebind_layout(model, attention, lay, rope, res, state, stream);
+      auto rebind = [&](const layout::Layout& lay, __nv_bfloat16* rope, plan::Resources& res, void* state,
+                        float* rs_dst, int rs_stride) {
+        detail::rebind_layout(model, attention, lay, rope, res, state, stream, rs_dst, rs_stride);
       };
       if (has_cfg && cfg.req.layout_no_kf.rows > 0)
-        rebind(cfg.req.active_layout(ev.sigma), cfg.rope, cfg.plan, cfg.plan_state);
-      rebind(request.active_layout(ev.sigma), b.rope, model.plan, b.plan_state);
+        rebind(cfg.req.active_layout(ev.sigma), cfg.rope, cfg.plan, cfg.plan_state, cfg.branch_row_scales,
+               cfg.branch_row_scales_stride);
+      rebind(request.active_layout(ev.sigma), b.rope, model.plan, b.plan_state, b.branch_row_scales,
+             b.branch_row_scales_stride);
       b.qkv_stats_valid.fill(false);
       prev_no_kf = cur_no_kf;
     }
@@ -1689,7 +1762,9 @@ FitEstimate estimate_fit(const Model& model, int rows, int text, int ref_rows, i
         std::size_t extra = has_dwd ? std::size_t(rows) * hidden * sizeof(__nv_bfloat16) : 0;
         if (has_cfg)
           extra += floats * sizeof(float) + std::size_t(shape.text) * hidden * sizeof(__nv_bfloat16) +
-                   std::size_t(rows) * 3 * rope_freqs * 4 * sizeof(__nv_bfloat16);
+                   std::size_t(rows) * 3 * rope_freqs * 4 * sizeof(__nv_bfloat16) +
+                   std::size_t(model.weights.branch_row_scales.size()) *
+                       round_up(std::size_t(rows), std::size_t(64)) * sizeof(float);
         if (ma.reuse_blocks > 0 || ma.step_cache == plan::StepCache::reuse)
           extra += std::size_t(rows) * heads * head_dim * sizeof(__nv_bfloat16);
         if (has_control) extra += controlnet::buffer_bytes(rows, floats);

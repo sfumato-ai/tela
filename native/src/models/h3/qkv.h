@@ -58,7 +58,7 @@ struct QkvGroup {
     std::array<nn::Tensor<__nv_bfloat16>, 3> out;
     for (int p = 0; p < 3; ++p) {
       out[p] = c.alloc<__nv_bfloat16>(x.rows, width);
-      parts[p].forward_coded(c, x, out[p]);
+      parts[p].forward_coded(c, x, out[p], mid_row_begin);
     }
     if (shared.empty() || x.rows == 0) return out;
 
@@ -76,7 +76,8 @@ struct QkvGroup {
     if (!c.is_measuring()) {
       std::array<lora::BranchSlice, 3> slices;
       for (int p = 0; p < 3; ++p) slices[p] = {offsets[p], out[p].data};
-      lora::branch_slices(shared, x.plain.data, x.rows, x.cols, width, slices, ws.data, c.stream, c.sigma_dev);
+      lora::branch_slices(shared, x.plain.data, x.rows, x.cols, width, slices, ws.data, c.stream, c.sigma_dev,
+                          c.row_scales.slice(mid_row_begin));
     }
     return out;
   }

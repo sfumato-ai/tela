@@ -75,7 +75,7 @@ struct Linear {
                             int tap_slot = 0) const;
   CodedTensor quantize_norm_into(Ctx& c, const AdaNorm& norm, Tensor<__nv_bfloat16> h, int r0, int n,
                                  Workspace ws, int tap_slot = 0) const;
-  void forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y) const;
+  void forward_coded(Ctx& c, const CodedTensor& x, Tensor<__nv_bfloat16> y, int row_begin = 0) const;
 };
 
 static_assert(std::is_trivially_copyable_v<Linear>);

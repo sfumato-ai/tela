@@ -164,6 +164,7 @@ void clear_branches(Model& model, bool release_va) noexcept {
   w.io = w.base_io;
   reset_branch_head_state(w.head);
   w.branch_factors.clear();
+  w.branch_row_scales.clear();
   w.branch_block_offset = {};
   w.branch_block_bytes = {};
   w.branch_non_block_bytes = 0;
@@ -382,6 +383,7 @@ void attach_branches(Model& model, const lora::Stack& stack, cudaStream_t stream
   model.graph_cache.reset();
   std::swap(model.branch_heap, next_heap);
   std::swap(w.branch_factors, next_factors);
+  w.branch_row_scales = stack.row_scales;
   std::swap(model.branch_rebase_buf, next_rebase_buf);
   w.io = next_io;
   w.head = std::move(next_head);
