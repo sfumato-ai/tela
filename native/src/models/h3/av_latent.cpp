@@ -315,8 +315,10 @@ void write(const std::filesystem::path& path, const Data& data, std::string_view
 
 SlicePlan plan_slice(const Info& src, int requested_frames, bool from_tail, bool include_audio, std::string_view tag) {
   validate_info(src, tag);
-  if (src.has_audio_state || src.has_step_state)
-    fail(tag, "cannot slice incomplete early-stop latent containing step state; finish denoising or use --canvas --resume-step");
+  if (src.has_audio_state)
+    fail(tag, "cannot slice incomplete early-stop latent containing 'audio_state'; finish denoising or use --canvas --resume-step");
+  if (src.has_step_state)
+    fail(tag, "cannot slice incomplete early-stop latent containing step state ('video_xt'); finish denoising or use --canvas --resume-step");
   if (requested_frames < 0) fail(tag, "requested frame count must be non-negative");
   const int raw_frames = requested_frames > 0 ? std::min(src.frames, requested_frames) : src.frames;
   const int snapped = engine::snap_guide_frames(raw_frames);
