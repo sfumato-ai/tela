@@ -23,6 +23,8 @@
 #include <functional>
 #include <limits>
 #include <string>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace engine = tela::engine;
@@ -1927,28 +1929,31 @@ int main(int argc, char** argv) {
             "step-cache=reuse keeps explicit reuse_blocks");
     require(parse({"step-cache=reuse", "step-cache=off"}).attention.reuse_blocks == 0,
             "step-cache=off resets reuse_blocks to 0");
-    require(base.text_precision == tela::text_encoder::WeightPrecision::int8 &&
-                !base.has_explicit_text_precision &&
-                parse({"quant=text=int4"}).text_precision == tela::text_encoder::WeightPrecision::w4a8 &&
-                parse({"quant=text=int4"}).text_encoder == model::k_text_w4a8_file &&
-                parse({"quant=text=w4a8"}).text_precision == tela::text_encoder::WeightPrecision::w4a8 &&
-                parse({"quant=text=w4a8"}).text_encoder == model::k_text_w4a8_file &&
-                parse({"quant=text=w4a16"}).text_precision == tela::text_encoder::WeightPrecision::int4 &&
-                parse({"quant=text=w4a16"}).text_encoder == model::k_text_int8_file &&
-                parse({"quant=text=nvfp4"}).text_precision == tela::text_encoder::WeightPrecision::nvfp4 &&
-                parse({"quant=text=nvfp4"}).text_encoder == model::k_text_nvfp4_file &&
-                parse({"quant=text=nvfp4a8"}).text_precision == tela::text_encoder::WeightPrecision::nvfp4a8 &&
-                parse({"quant=text=nvfp4a8"}).text_encoder == model::k_text_nvfp4_file &&
-                parse({"quant=text=bf16"}).text_precision == tela::text_encoder::WeightPrecision::bf16 &&
-                parse({"quant=text=bf16"}).text_encoder == model::k_text_bf16_file &&
-                !parse({"quant=text=nvfp4", "quant=text=auto"}).has_explicit_text_precision &&
-                parse({"text-encoder=custom.safetensors", "quant=text=int4"}).text_encoder == "custom.safetensors" &&
-                parse({"text-encoder=custom.safetensors", "quant=text=w4a8"}).text_encoder == "custom.safetensors" &&
-                parse({"text-encoder=custom.safetensors", "quant=text=w4a16"}).text_encoder == "custom.safetensors" &&
-                parse({"text-encoder=custom.safetensors", "quant=text=nvfp4"}).text_encoder == "custom.safetensors" &&
-                parse({"quant=text=int4", "quant=text=int8"}).text_precision == tela::text_encoder::WeightPrecision::int8 &&
-                parse({"quant=text=w4a16", "quant=text=int8"}).text_precision == tela::text_encoder::WeightPrecision::int8,
-            "quant=text=auto|int8|int4|w4a8|w4a16|nvfp4|nvfp4a8|bf16 toggles text precision and default checkpoint");
+    require(base.text_precision == tela::text_encoder::WeightPrecision::int8 && !base.has_explicit_text_precision,
+            "default text precision is int8 without explicit override");
+    for (const auto& [arg, want_prec, want_ckpt] :
+         std::initializer_list<std::tuple<const char*, tela::text_encoder::WeightPrecision, std::string_view>>{
+             {"quant=text=int4", tela::text_encoder::WeightPrecision::w4a8, model::k_text_w4a8_file},
+             {"quant=text=w4a8", tela::text_encoder::WeightPrecision::w4a8, model::k_text_w4a8_file},
+             {"quant=text=w4a16", tela::text_encoder::WeightPrecision::int4, model::k_text_int8_file},
+             {"quant=text=nvfp4", tela::text_encoder::WeightPrecision::nvfp4, model::k_text_nvfp4_file},
+             {"quant=text=nvfp4a8", tela::text_encoder::WeightPrecision::nvfp4a8, model::k_text_nvfp4_file},
+             {"quant=text=bf16", tela::text_encoder::WeightPrecision::bf16, model::k_text_bf16_file},
+         }) {
+      const model::Options tq = parse({arg});
+      require(tq.text_precision == want_prec && tq.text_encoder == want_ckpt,
+              std::string(arg) + " toggles text precision and default checkpoint");
+    }
+    require(!parse({"quant=text=nvfp4", "quant=text=auto"}).has_explicit_text_precision,
+            "quant=text=auto clears explicit text precision");
+    for (const char* qarg : {"quant=text=int4", "quant=text=w4a8", "quant=text=w4a16", "quant=text=nvfp4"}) {
+      require(parse({"text-encoder=custom.safetensors", qarg}).text_encoder == "custom.safetensors",
+              std::string("explicit text-encoder survives ") + qarg);
+    }
+    require(parse({"quant=text=int4", "quant=text=int8"}).text_precision == tela::text_encoder::WeightPrecision::int8,
+            "quant=text=int8 overrides int4");
+    require(parse({"quant=text=w4a16", "quant=text=int8"}).text_precision == tela::text_encoder::WeightPrecision::int8,
+            "quant=text=int8 overrides w4a16");
     test_text_int4_ux();
     test_ref_tokens_window_audio(base);
 
@@ -2799,15 +2804,20 @@ int main(int argc, char** argv) {
         require(tela::parse::default_gpu_limit() == 100, "TELA_GPU_LIMIT=auto resolves to 100");
 
         require(parse({}).attention.ref_cache == plan::RefCache::off, "ref-cache defaults to off");
-        require(parse({"ref-cache=dna"}).attention.ref_cache == plan::RefCache::on &&
-                    parse({"ref_cache=on"}).attention.ref_cache == plan::RefCache::on &&
-                    parse({"ref-cache=auto"}).attention.ref_cache == plan::RefCache::auto_ &&
-                    parse({"ref-cache=off"}).attention.ref_cache == plan::RefCache::off &&
-                    parse({"ref-cache=dna:0,3"}).attention.ref_cache == plan::RefCache::steps &&
-                    parse({"ref-cache=dna:0,3"}).attention.ref_cache_mask == ((1ULL << 0) | (1ULL << 3)) &&
-                    parse({"ref-cache=0,6,12"}).attention.ref_cache == plan::RefCache::steps &&
-                    parse({"ref-cache=0,6,12"}).attention.ref_cache_mask == ((1ULL << 0) | (1ULL << 6) | (1ULL << 12)),
-                "ref-cache parses off, auto, dna, on, dna:<steps>, and bare <steps>");
+        for (const auto& [arg, want_mode, want_mask] :
+             std::initializer_list<std::tuple<const char*, plan::RefCache, std::uint64_t>>{
+                 {"ref-cache=dna", plan::RefCache::on, 0ULL},
+                 {"ref_cache=on", plan::RefCache::on, 0ULL},
+                 {"ref-cache=auto", plan::RefCache::auto_, 0ULL},
+                 {"ref-cache=off", plan::RefCache::off, 0ULL},
+                 {"ref-cache=dna:0,3", plan::RefCache::steps, (1ULL << 0) | (1ULL << 3)},
+                 {"ref-cache=0,6,12", plan::RefCache::steps, (1ULL << 0) | (1ULL << 6) | (1ULL << 12)},
+             }) {
+          const model::Options rc = parse({arg});
+          require(rc.attention.ref_cache == want_mode &&
+                      (want_mode != plan::RefCache::steps || rc.attention.ref_cache_mask == want_mask),
+                  std::string(arg) + " parses ref-cache mode and mask");
+        }
         for (const char* bad_rc : {"ref-cache=bogus", "ref-cache=dna:", "ref-cache=dna:0,,3",
                                    "ref-cache=dna:-1", "ref-cache=dna:64", "ref-cache=off:0"})
           expect_rejected(bad_rc, "ref-cache");
@@ -3382,12 +3392,19 @@ int main(int argc, char** argv) {
                 "--help lists remake/pins/keyframe-until/gpu-limit without short-edge");
 
         require(base.gpu_limit == 100 && !base.has_explicit_gpu_limit, "gpu-limit defaults to 100");
-        require(parse({"gpu-limit=50"}).gpu_limit == 50 && parse({"gpu-limit=60%"}).gpu_limit == 60 &&
-                    parse({"gpu_limit=10"}).gpu_limit == 10 && parse({"gpu-limit=10%"}).gpu_limit == 10 &&
-                    parse({"gpu-limit=100"}).gpu_limit == 100 && parse({"gpu-limit=100%"}).gpu_limit == 100 &&
-                    parse({"gpu-limit=off"}).gpu_limit == 100 && parse({"gpu-limit=AUTO"}).gpu_limit == 100 &&
-                    parse({"gpu-limit=60"}).has_explicit_gpu_limit,
-                "gpu-limit parses 10..100[%], off, and auto");
+        for (const auto& [arg, want_lim] : std::initializer_list<std::pair<const char*, int>>{
+                 {"gpu-limit=50", 50},
+                 {"gpu-limit=60%", 60},
+                 {"gpu_limit=10", 10},
+                 {"gpu-limit=10%", 10},
+                 {"gpu-limit=100", 100},
+                 {"gpu-limit=100%", 100},
+                 {"gpu-limit=off", 100},
+                 {"gpu-limit=AUTO", 100},
+             }) {
+          require(parse({arg}).gpu_limit == want_lim, std::string(arg) + " parses gpu-limit");
+        }
+        require(parse({"gpu-limit=60"}).has_explicit_gpu_limit, "gpu-limit=60 marks explicit");
         const model::Options gl_reset = parse({"reset=on"}, parse({"gpu-limit=50"}));
         require(gl_reset.gpu_limit == 100 && !gl_reset.has_explicit_gpu_limit, "reset=on clears gpu_limit");
         for (const char* bad_gl : {"gpu-limit=", "gpu-limit=9", "gpu-limit=9%", "gpu-limit=0", "gpu-limit=-10",
