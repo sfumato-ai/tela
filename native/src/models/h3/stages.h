@@ -179,6 +179,7 @@ struct PackSettings {
   bool is_facefix = false;
   bool is_lock_video = false;
   model::GuidanceConfig guidance;
+  model::rb::Spec region_bias;
   std::vector<float> dial_shift;
 
   bool is_prompt_sheet(std::size_t i) const noexcept {
@@ -387,6 +388,7 @@ class Codecs {
 
   void start_prep(const tela_inputs& inputs, const Geometry& geometry, bool need_guide, bool need_sound);
   void clear_prep();
+  std::vector<std::int32_t> tokenize_text(std::string_view text) const;
   void finish_encode();
   void finish_decode();
   std::optional<Prompt> try_load_cached_prompt(const tela_inputs& inputs, const Geometry& geometry,

@@ -10,6 +10,7 @@
 #include "core/perf.h"
 #include "models/common/blob_store.h"
 #include "models/common/codec_retain.h"
+#include "models/common/tokenizer_io.h"
 #include "gpu/memory_plan.h"
 #include "models/qwen3vl/qwen3vl.h"
 #include "models/h3/audio_vae.h"
@@ -998,6 +999,14 @@ void Codecs::start_prep(const tela_inputs& in, const Geometry& g, bool need_guid
 void Codecs::clear_prep() {
   drain_future(impl_->prep_guides_rgb);
   drain_future(impl_->prep_sound_waves);
+}
+
+std::vector<std::int32_t> Codecs::tokenize_text(std::string_view text) const {
+  if (text.empty()) return {};
+  if (impl_->text) return text_encoder::tokenizer(*impl_->text).encode(text, true);
+  if (impl_->tokenizer_dir.empty()) return {};
+  const seppia::text::Tokenizer tok = tokenizer_io::load(impl_->tokenizer_dir, model::prompt_format::added_tokens());
+  return tok.encode(text, true);
 }
 
 void Codecs::finish_encode() {

@@ -6,11 +6,13 @@
 #include "core/ring.h"
 #include "engine/options.h"
 #include "gpu/profile.h"
+#include "kernels/attn/region_bias.h"
 #include "kernels/linear/linear.h"
 #include "kernels/norm/norm.h"
 #include "models/h3/layout.h"
 #include "lora/lora.h"
 #include "models/h3/ref_lora.h"
+#include "models/h3/region_bias.h"
 #include "models/common/guidance.h"
 #include "models/common/observer.h"
 #include "models/common/sampler.h"
@@ -43,7 +45,7 @@ namespace tela::model {
 
 inline constexpr perf::OffReason k_off_rows_le_32k{"rows<=32k", false}, k_off_ref_lora{"ref_lora", false},
     k_off_slg{"slg", false}, k_off_spectral_trace{"spectral_trace", false}, k_off_controlnet{"controlnet", false},
-    k_off_reuse_cache{"reuse_cache", false}, k_off_liteca{"liteca", false};
+    k_off_reuse_cache{"reuse_cache", false}, k_off_liteca{"liteca", false}, k_off_region_bias{"region_bias", false};
 inline constexpr perf::OffReason k_off_spark_reblock{"spark_reblock", true},
     k_off_streamed_branch{"streamed_branch", true};
 
@@ -97,6 +99,7 @@ struct Request {
   std::vector<float> control_latent;
   std::vector<float> dial_shift;
   engine::ControlSchedule control;
+  rb::Compiled region_bias;
 
   bool has_cfg() const noexcept { return cfg_scale > 1.0f && !text_uncond.empty() && layout_uncond.rows > 0; }
   bool use_no_kf_layout(float sigma) const noexcept {
@@ -128,6 +131,8 @@ struct Result {
   std::vector<double> step_ms;
   std::vector<std::uint8_t> dwd_frames;
   int dwd_frame_count = 0, dwd_width = 0, dwd_height = 0;
+  std::vector<float> region_bias_records;
+  int region_bias_record_count = 0, region_bias_video_rows = 0;
 };
 
 enum class RingMode : std::uint8_t { none, block, linear_2slot };
@@ -296,6 +301,12 @@ struct Buffers {
   int ring_capacity = 0;
   float* control_latent = nullptr;
   __nv_bfloat16* control_c = nullptr;
+  attn::RegionBiasPlan rb_plan{};
+  std::uint64_t rb_layer_mask = 0;
+
+  bool rb_active_for(int block) const noexcept {
+    return rb_plan.active() && block >= 0 && block < 64 && ((rb_layer_mask >> block) & 1ull) != 0ull;
+  }
 };
 
 struct Model {

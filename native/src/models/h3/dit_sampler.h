@@ -32,6 +32,7 @@ struct StepCacheCheck {
   bool has_control = false;
   bool has_spectral = false;
   bool has_slg = false;
+  bool has_region_bias = false;
   bool has_keyframe_until = false;
   bool has_heterogeneous_mask = false;
   bool has_sigma_lora = false;

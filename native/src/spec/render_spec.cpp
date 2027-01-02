@@ -1112,6 +1112,21 @@ void apply_spec_field(RenderSpec& spec, std::string_view raw_key, std::string_vi
     const std::string low = ascii_lower(value);
     if (def->http == engine::HttpMode::deny)
       throw BadRequest("option '" + key + "' is not allowed over HTTP", param, 400, "invalid_value");
+    if (key == "region-bias" && !trusted_upload_path && low != "off" && low != "none") {
+      const std::vector<std::string_view> parts = parse::split(parse::trim(value), ':');
+      for (std::size_t pi = 1; pi < parts.size(); ++pi) {
+        const std::string tok = ascii_lower(parse::trim(parts[pi]));
+        const std::size_t eq = tok.find('=');
+        const std::string_view mk = eq == std::string_view::npos ? std::string_view(tok) : std::string_view(tok).substr(0, eq);
+        const bool safe_mod = (tok == "record") || (eq != std::string_view::npos &&
+                                                    (mk == "in" || mk == "inside" || mk == "out" || mk == "outside" ||
+                                                     mk == "steps" || mk == "layers"));
+        if (!safe_mod) {
+          throw BadRequest("masked 'region-bias' rules over HTTP must pass uploaded mask IDs via the 'region_bias' JSON array",
+                           param, 400, "invalid_value");
+        }
+      }
+    }
     if (def->http == engine::HttpMode::bare_model_id) {
       const bool is_disable = (low == "none" || low == "off");
       if (is_disable && !def->allow_disable)

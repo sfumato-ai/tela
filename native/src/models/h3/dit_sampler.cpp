@@ -351,6 +351,8 @@ struct CfgState {
   void* plan_state = nullptr;
   int range_count = 0;
   int row_mod_stride = 0;
+  attn::RegionBiasPlan rb_plan{};
+  std::uint64_t rb_layer_mask = 0;
   Request req;
 
   ~CfgState() {
@@ -382,6 +384,8 @@ struct CfgSwapGuard {
     std::swap(b.row_mod, cfg.row_mod);
     std::swap(b.row_mod_stride, cfg.row_mod_stride);
     std::swap(b.plan_state, cfg.plan_state);
+    std::swap(b.rb_plan, cfg.rb_plan);
+    std::swap(b.rb_layer_mask, cfg.rb_layer_mask);
     std::swap(model.plan, cfg.plan);
   }
   CfgSwapGuard(Model& m, CfgState& c) noexcept : model(m), cfg(c) {
@@ -481,6 +485,103 @@ void prepare_cfg_state(Model& model, const Request& request, const plan::Setting
   cfg.plan_open = true;
   plan::begin(attention, u_layout.plan, k_plan_dims, cfg.plan, cfg.plan_state, stream);
 }
+
+struct RegionBiasRuntime {
+  struct DevConfig {
+    attn::RegionBiasPlan plan{};
+    std::uint64_t layer_mask = 0;
+  };
+  Arena arena;
+  std::vector<DevConfig> configs;
+  float* record_mass = nullptr;
+  int max_records = 0;
+  int video_rows = 0;
+  int active_cfg = -1;
+  Buffers* bound_buffers = nullptr;
+
+  void init(Buffers& b, const rb::Compiled& comp, cudaStream_t stream) {
+    bound_buffers = &b;
+    b.rb_plan = {};
+    b.rb_layer_mask = 0;
+    configs.clear();
+    record_mass = nullptr;
+    max_records = 0;
+    video_rows = comp.video_rows;
+    active_cfg = -1;
+    if (!comp.active()) return;
+    const std::size_t bytes = rb::vram_bytes(comp);
+    if (bytes == 0) return;
+    arena.resize(bytes);
+    Bump bump = Bump::over(arena.at(0), arena.capacity());
+    for (const rb::CompiledStep& c : comp.configs) max_records = std::max(max_records, c.num_records);
+    if (max_records > 0 && comp.video_rows > 0) {
+      const std::size_t rec_n = std::size_t(max_records) * std::size_t(comp.video_rows);
+      record_mass = bump.alloc<float>(rec_n, 256);
+      CUDA_CHECK(cudaMemsetAsync(record_mass, 0, rec_n * sizeof(float), stream));
+    }
+    configs.reserve(comp.configs.size());
+    for (const rb::CompiledStep& c : comp.configs) {
+      DevConfig dc;
+      dc.layer_mask = c.layer_mask;
+      dc.plan.text_rows = comp.text_rows;
+      dc.plan.video_begin = comp.video_begin;
+      dc.plan.video_rows = comp.video_rows;
+      dc.plan.active_text_count = c.active_text_count;
+      dc.plan.num_records = c.num_records;
+      if (!c.text_bias_log2.empty()) {
+        auto* p = bump.alloc<float>(c.text_bias_log2.size(), 256);
+        detail::upload(p, c.text_bias_log2, stream);
+        dc.plan.text_bias_log2 = p;
+      }
+      if (!c.text_col_to_slot.empty()) {
+        auto* p = bump.alloc<std::int32_t>(c.text_col_to_slot.size(), 256);
+        detail::upload(p, c.text_col_to_slot, stream);
+        dc.plan.text_col_to_slot = p;
+      }
+      if (!c.bias_table_log2.empty()) {
+        auto* p = bump.alloc<float>(c.bias_table_log2.size(), 256);
+        detail::upload(p, c.bias_table_log2, stream);
+        dc.plan.bias_table_log2 = p;
+      }
+      if (c.num_records > 0 && !c.record_col_to_rec.empty() && record_mass != nullptr) {
+        auto* p = bump.alloc<std::int32_t>(c.record_col_to_rec.size(), 256);
+        detail::upload(p, c.record_col_to_rec, stream);
+        dc.plan.record_col_to_rec = p;
+        dc.plan.record_mass = record_mass;
+      }
+      configs.push_back(dc);
+    }
+  }
+
+  bool bind_step(const rb::Compiled& comp, int step) noexcept {
+    if (!bound_buffers) return false;
+    int idx = -1;
+    if (comp.active() && step >= 0 && std::size_t(step) < comp.step_to_config.size()) {
+      const int c = comp.step_to_config[std::size_t(step)];
+      if (c >= 0 && std::size_t(c) < configs.size()) idx = c;
+    }
+    if (idx == active_cfg) return false;
+    active_cfg = idx;
+    if (idx >= 0) {
+      bound_buffers->rb_plan = configs[std::size_t(idx)].plan;
+      bound_buffers->rb_layer_mask = configs[std::size_t(idx)].layer_mask;
+    } else {
+      bound_buffers->rb_plan = {};
+      bound_buffers->rb_layer_mask = 0;
+    }
+    return true;
+  }
+
+  ~RegionBiasRuntime() noexcept {
+    if (bound_buffers) {
+      bound_buffers->rb_plan = {};
+      bound_buffers->rb_layer_mask = 0;
+    }
+  }
+  RegionBiasRuntime() = default;
+  RegionBiasRuntime(const RegionBiasRuntime&) = delete;
+  RegionBiasRuntime& operator=(const RegionBiasRuntime&) = delete;
+};
 
 void upload_request_inputs(Model& model, const Request& request, cudaStream_t stream) {
   using detail::upload;
@@ -1158,7 +1259,8 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
       [&](const plan::Settings& ma) {
         return cfg_vram_bytes(request, ma, evals, shape.floats) +
                dwd_capture_bytes(request.layout, !request.dwd_adapter.empty()) +
-               guidance::workspace_bytes(request.guidance, shape.floats, shape.has_cfg);
+               guidance::workspace_bytes(request.guidance, shape.floats, shape.has_cfg) +
+               rb::vram_bytes(request.region_bias);
       });
 
   int chosen_idx = plan.picked.index;
@@ -1292,7 +1394,8 @@ void prepare_dit_plan(Model& model, const Request& request, const plan::Settings
 
 void run_denoise_loop(Model& model, const Request& request, const plan::Settings& planned_attention,
                       std::span<const EvalPoint> evals, bool has_cfg, bool has_dwd, CfgState& cfg, Arena& dwd_cap_arena,
-                      DwdCapture& dwd_capture, Result& result, const TimerEvents& timer, cudaStream_t stream) {
+                      DwdCapture& dwd_capture, RegionBiasRuntime& rb_rt, Result& result, const TimerEvents& timer,
+                      cudaStream_t stream) {
   const plan::Settings attention = coarse::stage_attention(request, planned_attention);
   if (has_dwd && has_cfg)
     throw std::runtime_error("dwd_adapter: --dwd-adapter does not support CFG (--cfg > 1.0); use --cfg 1.0 or omit --dwd-adapter");
@@ -1368,20 +1471,26 @@ void run_denoise_loop(Model& model, const Request& request, const plan::Settings
   const bool has_sigma = lora::has_sigma_gate(model.weights.branch_factors);
   std::uint64_t prev_regime = has_sigma ? lora::sigma_regime_hash(model.weights.branch_factors, evals[0].sigma) : 0;
   bool prev_no_kf = request.use_no_kf_layout(evals[0].sigma);
+  rb_rt.init(b, request.region_bias, stream);
+  (void)rb_rt.bind_step(request.region_bias, evals[0].step);
   auto eval_model = [&](int eval_idx, const EvalPoint& ev, const float* x_src, bool allow_dwd) {
     trace.refresh(ev.step, stream);
+    bool regime_changed = rb_rt.bind_step(request.region_bias, ev.step);
     if (has_sigma) {
       const std::uint64_t cur_regime = lora::sigma_regime_hash(model.weights.branch_factors, ev.sigma);
       if (cur_regime != prev_regime) {
-        cache.have_prev = false;
-        cache.have_prev2 = false;
-        cache.have_metric = false;
-        cache.consec_skips = 0;
-        b.qkv_stats_valid.fill(false);
-        if (model.plan.reblock_cache) model.plan.reblock_cache->invalidate(stream);
-        if (has_cfg && cfg.plan.reblock_cache) cfg.plan.reblock_cache->invalidate(stream);
+        regime_changed = true;
         prev_regime = cur_regime;
       }
+    }
+    if (regime_changed) {
+      cache.have_prev = false;
+      cache.have_prev2 = false;
+      cache.have_metric = false;
+      cache.consec_skips = 0;
+      b.qkv_stats_valid.fill(false);
+      if (model.plan.reblock_cache) model.plan.reblock_cache->invalidate(stream);
+      if (has_cfg && cfg.plan.reblock_cache) cfg.plan.reblock_cache->invalidate(stream);
     }
     const bool cur_no_kf = request.use_no_kf_layout(ev.sigma);
     if (cur_no_kf != prev_no_kf) {
@@ -1588,6 +1697,7 @@ const char* liteca_disable_reason(const StepCacheCheck& check) noexcept {
   if (stage_count(check.sampler) > 1) return "multi_stage_sampler";
   if (needs_step_noise(check.sampler)) return "stochastic_sampler";
   if (check.has_slg) return "slg";
+  if (check.has_region_bias) return "region_bias";
   if (check.has_dwd || check.has_early_stop) return "dwd_or_early_stop";
   if (check.has_control) return "controlnet";
   if (check.has_heterogeneous_mask) return "heterogeneous_mask";
@@ -1612,22 +1722,25 @@ plan::Settings effective_step_attention(const StepCacheCheck& check, const plan:
       if (log_disable && had_reuse) perf::state().note("liteca_reuse_off", "liteca disables ref_cache and reuse");
     }
   }
-  if (check.has_keyframe_until || check.has_spectral || check.has_sigma_lora) {
+  if (check.has_keyframe_until || check.has_spectral || check.has_sigma_lora || check.has_region_bias) {
     const bool drop_step_cache =
         out.step_cache == plan::StepCache::reuse ||
         (check.has_spectral &&
          (out.step_cache == plan::StepCache::tea || out.step_cache == plan::StepCache::taylor));
-    const bool dropped = out.ref_cache != plan::RefCache::off || out.reuse_blocks > 0 || drop_step_cache;
+    const bool dropped = out.ref_cache != plan::RefCache::off || out.reuse_blocks > 0 || drop_step_cache ||
+                         (check.has_region_bias && out.qkv_chunk != 0);
     out.ref_cache = plan::RefCache::off;
     out.ref_cache_mask = 0;
     out.reuse_blocks = 0;
     out.reuse_adaptive = false;
+    if (check.has_region_bias) out.qkv_chunk = 0;
     if (drop_step_cache) out.step_cache = plan::StepCache::off;
     if (log_disable && dropped)
       perf::state().note("dynamic_layout_cache_disable",
-                         check.has_spectral     ? "spectral_trace disables ref_cache and reuse"
-                         : check.has_sigma_lora ? "sigma_lora disables ref_cache and reuse"
-                                                : "keyframe_until disables ref_cache and reuse");
+                         check.has_spectral      ? "spectral_trace disables ref_cache and reuse"
+                         : check.has_region_bias ? "region_bias disables ref_cache, reuse, and qkv_chunk"
+                         : check.has_sigma_lora  ? "sigma_lora disables ref_cache and reuse"
+                                                 : "keyframe_until disables ref_cache and reuse");
   }
   if (stage_count(check.sampler) > 1 &&
       (out.step_cache == plan::StepCache::tea || out.step_cache == plan::StepCache::taylor)) {
@@ -1649,6 +1762,7 @@ plan::Settings effective_step_attention(const Request& request, const plan::Sett
       .has_control = !request.control_latent.empty(),
       .has_spectral = request.spectral.active(),
       .has_slg = request.guidance.has_slg(),
+      .has_region_bias = request.region_bias.active(),
       .has_keyframe_until = request.layout_no_kf.rows > 0,
       .has_heterogeneous_mask = has_heterogeneous_va_mask(request),
       .has_sigma_lora = has_sigma_lora,
@@ -1752,13 +1866,19 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
 
   Arena dwd_cap_arena;
   DwdCapture dwd_capture{};
-  run_denoise_loop(model, request, eff_attn, evals, has_cfg, has_dwd, cfg, dwd_cap_arena, dwd_capture, result, timer,
-                   stream);
+  RegionBiasRuntime rb_rt;
+  run_denoise_loop(model, request, eff_attn, evals, has_cfg, has_dwd, cfg, dwd_cap_arena, dwd_capture, rb_rt, result,
+                   timer, stream);
 
   const float* out_src = (request.stop_after_step > 0) ? b.denoised : b.x;
   result.video.resize(video_floats);
   result.audio.resize(floats - video_floats);
   if (request.stop_after_step > 0 && floats > video_floats) result.audio_state.resize(floats - video_floats);
+  if (rb_rt.record_mass != nullptr && rb_rt.max_records > 0 && rb_rt.video_rows > 0) {
+    result.region_bias_record_count = rb_rt.max_records;
+    result.region_bias_video_rows = rb_rt.video_rows;
+    result.region_bias_records.resize(std::size_t(rb_rt.max_records) * std::size_t(rb_rt.video_rows));
+  }
   {
     gpu::StreamSyncGuard d2h_guard{stream};
     CUDA_CHECK(cudaMemcpyAsync(result.video.data(), out_src, video_floats * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -1766,6 +1886,9 @@ Result render(Model& model, const Request& request, const plan::Settings& attent
       CUDA_CHECK(cudaMemcpyAsync(result.audio.data(), out_src + video_floats, result.audio.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     if (!result.audio_state.empty())
       CUDA_CHECK(cudaMemcpyAsync(result.audio_state.data(), b.x + video_floats, result.audio_state.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
+    if (!result.region_bias_records.empty())
+      CUDA_CHECK(cudaMemcpyAsync(result.region_bias_records.data(), rb_rt.record_mass,
+                                 result.region_bias_records.size() * sizeof(float), cudaMemcpyDeviceToHost, stream));
     plan::sync(model.plan);
     if (model.ref_lora) model.ref_lora->sync();
     gpu::sync_download(stream);

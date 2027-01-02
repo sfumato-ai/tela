@@ -245,6 +245,7 @@ void check_request(const Request& request) {
   spectral::validate_sigmas(request.sigmas);
   if (request.stop_after_step > 0) reject("is incompatible with an early stop (--stop-after-step)");
   if (!request.guidance.is_default()) reject("is incompatible with --guidance / --slg");
+  if (request.region_bias.active()) reject("is incompatible with --region-bias");
   if (!supports_spectral_trace(request.sampler))
     reject("needs a supported single-stage sampler (lcm, euler, piflow, res_multistep, dpmpp_2m or unipc)");
   check_shape(request.spectral, request.video_t, request.video_h, request.video_w, int(request.sigmas.size()) - 1);

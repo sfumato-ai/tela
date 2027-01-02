@@ -548,11 +548,74 @@ void pack_request_from_encoded(const model::Options& opts, model::Model& model, 
     s.request.control_latent = std::move(s.control_latent);
     s.request.control = opts.controlnet.schedule;
     s.request.spectral = opts.spectral;
+    if (opts.pack.region_bias.active()) {
+      const auto text_seg =
+          std::find_if(s.request.layout.segments.begin(), s.request.layout.segments.end(),
+                       [](const layout::Segment& seg) { return seg.kind == layout::Kind::text; });
+      const auto video_seg =
+          std::find_if(s.request.layout.segments.begin(), s.request.layout.segments.end(),
+                       [](const layout::Segment& seg) { return seg.kind == layout::Kind::video; });
+      if (text_seg != s.request.layout.segments.end() && video_seg != s.request.layout.segments.end()) {
+        const int text_rows = text_seg->end - text_seg->begin;
+        const int video_begin = s.request.layout.engine_row[std::size_t(video_seg->begin)];
+        const int video_rows = video_seg->end - video_seg->begin;
+        const int pt = video_seg->t, ph = video_seg->h, pw = video_seg->w;
+        const std::string_view prompt_sv = s.eff.prompt ? std::string_view(s.eff.prompt) : std::string_view{};
+        const model::rb::TokenizeFn tok_fn = [&](std::string_view sv) { return codecs.tokenize_text(sv); };
+        std::vector<std::vector<std::int32_t>> rule_rows;
+        std::vector<std::vector<float>> rule_masks;
+        rule_rows.reserve(opts.pack.region_bias.rules.size());
+        rule_masks.reserve(opts.pack.region_bias.rules.size());
+        for (const model::rb::Rule& r : opts.pack.region_bias.rules) {
+          rule_rows.push_back(model::rb::resolve_phrase_token_rows(tok_fn, prompt_sv, r.phrase, text_rows));
+          std::vector<float> vm;
+          if (r.has_mask()) {
+            const int f_px = s.geometry.frames;
+            const int h_px = s.geometry.height;
+            const int w_px = s.geometry.width;
+            const std::vector<float> px_mask =
+                engine::inpaint::load_mask(engine::MaskSpec{.path = r.mask_path}, f_px, h_px, w_px);
+            vm.assign(std::size_t(video_rows), 0.f);
+            for (int ti = 0; ti < pt; ++ti) {
+              const int f0 = ti == 0 ? 0 : (1 + (ti - 1) * 4);
+              const int f1 = ti == 0 ? 1 : std::min(f_px, f0 + 4);
+              for (int py = 0; py < ph; ++py) {
+                const int y0 = (py * h_px) / ph;
+                const int y1 = std::max(y0 + 1, ((py + 1) * h_px) / ph);
+                for (int px = 0; px < pw; ++px) {
+                  const int x0 = (px * w_px) / pw;
+                  const int x1 = std::max(x0 + 1, ((px + 1) * w_px) / pw);
+                  double acc = 0.0;
+                  int cnt = 0;
+                  for (int fi = f0; fi < f1; ++fi) {
+                    for (int y = y0; y < y1; ++y) {
+                      for (int x = x0; x < x1; ++x) {
+                        acc += double(px_mask[(std::size_t(fi) * std::size_t(h_px) + std::size_t(y)) * std::size_t(w_px) +
+                                              std::size_t(x)]);
+                        ++cnt;
+                      }
+                    }
+                  }
+                  vm[(std::size_t(ti) * std::size_t(ph) + std::size_t(py)) * std::size_t(pw) + std::size_t(px)] =
+                      cnt > 0 ? float(acc / double(cnt)) : 0.f;
+                }
+              }
+            }
+          }
+          rule_masks.push_back(std::move(vm));
+        }
+        const int steps = std::max(1, int(s.request.sigmas.size()) - 1);
+        s.request.region_bias = model::rb::compile(opts.pack.region_bias, rule_rows, rule_masks, text_rows, video_begin,
+                                                   video_rows, steps, model::block_count);
+      }
+    }
     model::coarse::check_request(s.request);
     out.pack_ms += since_ms(mark);
     return;
   }
   if (opts.spectral.active()) throw engine::ValidationError("spectral: is incompatible with windowed mode", "spectral");
+  if (opts.pack.region_bias.active())
+    throw engine::ValidationError("region-bias: is incompatible with windowed mode", "region-bias");
 
   const std::vector<engine::Prompt> win_prompts =
       window_prompts(opts, model, codecs, s, stream, out, on_prompt_miss);
@@ -723,6 +786,7 @@ WindowPlanChoice plan_h3_windows(const model::Options& opts, const model::Model&
       .has_control = !opts.controlnet.path.empty(),
       .has_spectral = opts.spectral.active(),
       .has_slg = pack.guidance.has_slg(),
+      .has_region_bias = pack.region_bias.active(),
       .has_keyframe_until = pack.keyframe_until > 0.f && (g.has_keyframes() || has_cond_guides),
       .has_heterogeneous_mask = pack.has_audio_window() || has_mask_guides || !opts.mask.empty(),
       .has_sigma_lora = std::any_of(opts.loras.begin(), opts.loras.end(), [](const lora::File& f) {
@@ -738,7 +802,8 @@ WindowPlanChoice plan_h3_windows(const model::Options& opts, const model::Model&
         const model::FitEstimate fe = model::estimate_fit(
             model, int(1024 + est.media_tokens), 1024, int(est.ref_video_tokens), int(est.media_tokens),
             est.latent_floats, steps, probe_attn, cfg_scale > 1.0f, has_dwd, !opts.controlnet.path.empty(),
-            model::guidance::workspace_bytes(pack.guidance, est.latent_floats, cfg_scale > 1.0f) + deferred_dit_bytes);
+            model::guidance::workspace_bytes(pack.guidance, est.latent_floats, cfg_scale > 1.0f) +
+                model::rb::estimate_vram_bytes(pack.region_bias, 1024, int(est.media_tokens)) + deferred_dit_bytes);
         return {fe.fits, fe.peak_bytes};
       });
 }

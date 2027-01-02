@@ -23,6 +23,7 @@ inline std::string usage_text() {
       "                   [--size <0.92mp|WxH> | --width <w> --height <h>] [--frames <n>] [--seed <n|-1>]\n"
       "                   [--sampler <lcm|euler|piflow|res_multistep|res_2s|er_sde|euler_ancestral|dpmpp_2m|dpmpp_2m_sde|dpmpp_3m_sde|unipc>] [--steps <n>] [--knots <csv>] [--cfg <float>] [--shift <vid/aud>]\n"
       "                   [--guidance off|linear|zero-star[:zero-init]|apg[:eta[:norm_thresh[:momentum]]]|tcfg|norm=<f>[:pre|:post],...] [--slg off|<blocks>[:scale=<f>][:range=<a..b>][:rescale=<0..1>]]\n"
+      "                   [--region-bias off|<phrase>[:<mask.png>][:in=<f>][:out=<f>][:steps=0..4][:layers=0..41][:record] ...]\n"
       "                   [--spectral [off|on[:<delta>[:<min_scale>]|:<schedule>]|speed[:<delta>[:<min_scale>]|:<schedule>]]]\n"
       "                   [--audio forced|generate|none|<path>[:<start>-<end>]]\n"
       "                   [--lora none|file[:s[:fold|branch|ref]][:sigma=<lo>..<hi>][:blocks=<spec>]] [--dial none|<name|path>[:strength[:hold]] ...]\n"

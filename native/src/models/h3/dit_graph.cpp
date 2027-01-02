@@ -134,8 +134,37 @@ int current_graph_device(const Model& model) {
 WarmShapeKey make_warm_shape_key(const Model& model, int rows, bool liteca_accum) {
   const Buffers& b = model.buffers;
   const gpu::Precision& p = model.profile.precision;
-  return {current_graph_device(model), rows, b.qkv_chunk, b.head_groups, b.swiglu_chunk,
-          b.swiglu_quant, liteca_accum, p.weights, p.linear, p.dense, p.sparse};
+  return {
+      .device = current_graph_device(model),
+      .rows = rows,
+      .qkv_chunk = b.qkv_chunk,
+      .head_groups = b.head_groups,
+      .swiglu_chunk = b.swiglu_chunk,
+      .swiglu_quant = b.swiglu_quant,
+      .liteca_accum = liteca_accum,
+      .attn_region_bias = b.rb_plan.active() && b.rb_layer_mask != 0,
+      .weights = p.weights,
+      .linear = p.linear,
+      .dense = p.dense,
+      .sparse = p.sparse,
+  };
+}
+
+RegionBiasGraphKey make_region_bias_graph_key(const attn::RegionBiasPlan& p, std::uint64_t layer_mask) noexcept {
+  if (!p.active() || layer_mask == 0) return {};
+  return {
+      .text_rows = p.text_rows,
+      .video_begin = p.video_begin,
+      .video_rows = p.video_rows,
+      .active_text_count = p.active_text_count,
+      .num_records = p.num_records,
+      .text_bias_log2 = reinterpret_cast<std::uintptr_t>(p.text_bias_log2),
+      .text_col_to_slot = reinterpret_cast<std::uintptr_t>(p.text_col_to_slot),
+      .bias_table_log2 = reinterpret_cast<std::uintptr_t>(p.bias_table_log2),
+      .record_mass = reinterpret_cast<std::uintptr_t>(p.record_mass),
+      .record_col_to_rec = reinterpret_cast<std::uintptr_t>(p.record_col_to_rec),
+      .layer_mask = layer_mask,
+  };
 }
 
 GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool has_lagged, cudaStream_t stream,
@@ -184,6 +213,7 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .liteca_w_ptr = (liteca && liteca->cache) ? liteca->cache->w_ptr() : 0,
       .liteca_accum_ptr = (liteca && liteca->cache) ? liteca->cache->accum_ptr() : 0,
       .liteca_active_hash = (liteca && liteca->cache) ? liteca->cache->graph_hash() : 0,
+      .region_bias = make_region_bias_graph_key(b.rb_plan, b.rb_layer_mask),
       .weights_hash = hash_weights(model),
   };
 }
@@ -223,6 +253,7 @@ GraphGate check_graph_gate(const Model& model, const Request& request, int step,
                            const plan::Settings& attention, cudaStream_t stream, std::uint64_t skip_block_mask) {
   if (attention.cuda_graph == plan::CudaGraph::off) return {false, perf::k_off_user};
   if (skip_block_mask != 0) return {false, k_off_slg};
+  if (model.buffers.rb_plan.has_record()) return {false, k_off_region_bias};
   if (gpu::is_paced()) return {false, perf::k_off_gpu_limit};
   if (model.hessian_capture != nullptr) return {false, nn::k_off_hessian_capture};
   if (stream == nullptr) return {false, perf::k_off_default_stream};
