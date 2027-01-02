@@ -31,13 +31,14 @@ std::vector<Factors> materialize_factors(const std::vector<detail::RawFactorSlot
       case AdapterKind::lora:
         out.push_back(Factors::make_lora(static_cast<const __nv_bfloat16*>(s.p0),
                                          static_cast<const __nv_bfloat16*>(s.p1), s.rank, s.out_rows, s.scale,
-                                         s.alpha_scale, s.strength, s.row_offset, s.dora, s.dora_input_axis, s.sigma));
+                                         s.alpha_scale, s.strength, s.row_offset, s.dora, s.dora_input_axis, s.sigma,
+                                         s.row_scale_slot));
         break;
       case AdapterKind::kron:
         out.push_back(Factors::make_kron(static_cast<const __nv_bfloat16*>(s.p0),
                                          static_cast<const __nv_bfloat16*>(s.p1), s.r1, s.c1, s.r2, s.c2, s.swap_halves,
                                          s.scale, s.alpha_scale, s.strength, s.row_offset, s.dora, s.dora_input_axis,
-                                         s.sigma));
+                                         s.sigma, s.row_scale_slot));
         break;
       case AdapterKind::loha:
         out.push_back(Factors::make_loha(static_cast<const __nv_bfloat16*>(s.p0),
@@ -45,11 +46,11 @@ std::vector<Factors> materialize_factors(const std::vector<detail::RawFactorSlot
                                          static_cast<const __nv_bfloat16*>(s.p2),
                                          static_cast<const __nv_bfloat16*>(s.p3), s.loha_r1, s.loha_r2, s.out_rows,
                                          s.scale, s.alpha_scale, s.strength, s.row_offset, s.dora, s.dora_input_axis,
-                                         s.sigma));
+                                         s.sigma, s.row_scale_slot));
         break;
       case AdapterKind::diff:
         out.push_back(Factors::make_diff(static_cast<const __nv_bfloat16*>(s.p0), s.out_rows, s.scale, s.strength,
-                                         s.row_offset, s.dora, s.dora_input_axis, s.sigma));
+                                         s.row_offset, s.dora, s.dora_input_axis, s.sigma, s.row_scale_slot));
         break;
     }
   }
@@ -204,6 +205,7 @@ std::uint64_t hash(const Factors& f) noexcept {
   mix((std::uint64_t(std::bit_cast<std::uint32_t>(f.strength)) << 1) | std::uint64_t(f.dora_input_axis));
   mix((std::uint64_t(std::bit_cast<std::uint32_t>(f.sigma.lo)) << 32) |
       std::uint64_t(std::bit_cast<std::uint32_t>(f.sigma.hi)));
+  mix(std::uint64_t(std::uint16_t(f.row_scale_slot)));
   mix_ptr(f.dora_scale);
   switch (f.kind) {
     case AdapterKind::lora:

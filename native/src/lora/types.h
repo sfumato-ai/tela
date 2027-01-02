@@ -66,12 +66,35 @@ struct SigmaGate {
   bool operator==(const SigmaGate&) const = default;
 };
 
+struct RowScaleSpec {
+  bool video_only = false;
+  std::vector<float> frame_env;
+  bool active() const noexcept { return video_only || !frame_env.empty(); }
+  bool operator==(const RowScaleSpec&) const = default;
+};
+
+struct RowScales {
+  const float* data = nullptr;
+  int stride = 0;
+  int count = 0;
+  int row_begin = 0;
+
+  constexpr bool empty() const noexcept { return data == nullptr || count <= 0 || stride <= 0; }
+  constexpr RowScales slice(int delta) const noexcept {
+    return empty() ? RowScales{} : RowScales{data, stride, count, row_begin + delta};
+  }
+};
+static_assert(std::is_trivially_copyable_v<RowScales>);
+
 struct File {
   std::filesystem::path path;
   float strength = 1.f;
   Apply apply = Apply::fold;
   SigmaGate sigma{};
   BlockMask blocks{};
+  bool video_only = false;
+  std::vector<float> frame_env;
+  bool has_row_scale() const noexcept { return video_only || !frame_env.empty(); }
   bool operator==(const File&) const = default;
 };
 
@@ -116,6 +139,7 @@ struct Stack {
   std::vector<File> files;
   std::vector<Safetensors> maps;
   std::vector<FileStats> stats;
+  std::vector<RowScaleSpec> row_scales;
   std::unique_ptr<Impl> impl;
   Stack();
   ~Stack();
@@ -174,6 +198,7 @@ struct RawFactorSlot {
   float alpha_scale = 1.f;
   float strength = 1.f;
   SigmaGate sigma{};
+  std::int16_t row_scale_slot = -1;
   bool dora_input_axis = false;
   int rank = 0;
   int r1 = 0, c1 = 0, r2 = 0, c2 = 0;

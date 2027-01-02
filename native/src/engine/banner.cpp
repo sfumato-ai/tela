@@ -80,6 +80,8 @@ std::string banner(const Banner& b) {
                                   l.apply == lora::Apply::fold ? "fold" : "branch");
     if (l.sigma.active()) out += std::format(" sigma={}..{}", scale_text(l.sigma.lo), scale_text(l.sigma.hi));
     if (l.blocks.active) out += " blocks=" + lora::format_blocks(l.blocks);
+    if (l.video_only) out += " video-only";
+    if (!l.frame_env.empty()) out += std::format(" env={}f", l.frame_env.size());
     return out;
   });
   const plan::Settings& a = b.attention;

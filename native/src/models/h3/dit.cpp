@@ -301,7 +301,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
         hoisted_xq = qkv_lin.quantize_norm_into(ac, norm1, h, 0, n, xq_ws, qkv_hooks.tap_slot);
         if (n > 0)
           lora::branch_down_packed(qkv_lin.branch, hoisted_xq.plain.data, n, hidden,
-                                   static_cast<__nv_bfloat16*>(mid_ws.data), stream, ac.sigma_dev);
+                                   static_cast<__nv_bfloat16*>(mid_ws.data), stream, ac.sigma_dev, ac.row_scales);
         hoisted_xq.plain = {};
       }
       hoisted_mid = static_cast<const __nv_bfloat16*>(mid_ws.data);
@@ -342,7 +342,7 @@ void run_qkv_chunked_attn(Model& model, const Block& block, const plan::Position
           view = attn::chunked::QkvChunkView::planar(parts[0].data, parts[1].data, parts[2].data, g_heads);
         } else {
           const nn::CodedTensor xq = qkv_lin.quantize_norm(ac, norm1, h, r0, len, qkv_hooks.tap_slot);
-          const auto parts = qkv_sub.forward(ac, xq);
+          const auto parts = qkv_sub.forward(ac, xq, nullptr, r0);
           view = attn::chunked::QkvChunkView::planar(parts[0].data, parts[1].data, parts[2].data, g_heads);
         }
         if (reuse_store)
@@ -1127,9 +1127,11 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
   const nn::LinearHooks qkv_hooks{.tap_slot = 0, .post = ref_active ? &post_ref_qkv : nullptr,
                                   .post_ctx = &ref_post, .post_begin = ref_begin, .post_end = ref_end,
                                   .post_needs_input = false};
+  const lora::RowScales block_rs{b.branch_row_scales, b.branch_row_scales_stride, b.branch_row_scales_count, 0};
   {
     nn::Ctx ac = nn::Ctx::over(b.attn_scratch, b.attn_scratch_bytes, stream, block_tap, true);
     ac.sigma_dev = b.step_sigma;
+    ac.row_scales = block_rs;
     if (b.qkv_chunk > 0 && fused_quant)
       run_qkv_chunked_attn(model, block, at, attention, rows, norm1, h_t, qkv_lin, qkv_hooks, ac);
     else
@@ -1156,6 +1158,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
     perf::Range nvtx_lin("linear");
     nn::Ctx oc = nn::Ctx::over(b.out_scratch, b.out_scratch_bytes, stream, block_tap, true);
     oc.sigma_dev = b.step_sigma;
+    oc.row_scales = block_rs;
     if (fuse_gate) out_lin.add_to(oc, attn_t, attn_gate, out_hooks);
     else {
       out_lin.forward(oc, attn_t, y_t, out_hooks);
@@ -1185,6 +1188,7 @@ void run_block_impl(Model& model, const Block& block_in, const plan::Position& a
     perf::Range nvtx_lin("linear");
     nn::Ctx mc = nn::Ctx::over(b.mlp_scratch, b.mlp_scratch_bytes, stream, block_tap, true);
     mc.sigma_dev = b.step_sigma;
+    mc.row_scales = block_rs;
     if (fuse_gate) {
       mlp.add_to(mc, norm2, mlp_gate, mlp_hooks);
     } else {

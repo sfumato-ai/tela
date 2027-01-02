@@ -1619,6 +1619,13 @@ void test_video_only_lora_audio_warning() {
               make_opts("multi2v_audio.safetensors", 1.0f, engine::AudioMode::generate, 1.0f), true)
               .empty(),
           "non-word-boundary substring like multi2v must not false-positive");
+  {
+    model::Options scoped = make_opts("minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors", 1.0f,
+                                      engine::AudioMode::generate, 1.0f);
+    scoped.loras[0].video_only = true;
+    require(model::video_only_lora_audio_warning(scoped, true).empty(),
+            ":video-only scoped LoRA must not trigger audio-degradation warning");
+  }
 }
 
 void test_issue_549_image_model_ref_two_stage_geometry() {

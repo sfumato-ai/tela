@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/bump.h"
+#include "lora/types.h"
 #include "nn/tensor.h"
 
 #include <cuda_bf16.h>
@@ -47,6 +48,7 @@ struct Ctx {
   Tap tap{};
   bool record_perf = false;
   const float* sigma_dev = nullptr;
+  lora::RowScales row_scales{};
 
   Ctx() = default;
   Ctx(Bump b, std::size_t peak, cudaStream_t s, Tap t, bool perf) noexcept

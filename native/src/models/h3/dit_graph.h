@@ -63,6 +63,9 @@ struct GraphKey {
   std::uintptr_t step_ranges_ptr = 0;
   std::uintptr_t step_row_mod_ptr = 0;
   std::uintptr_t step_sigma_ptr = 0;
+  std::uintptr_t branch_row_scales_ptr = 0;
+  int branch_row_scales_stride = 0;
+  int branch_row_scales_count = 0;
   std::uintptr_t qkv_stats_ptr = 0;
   std::uintptr_t qkv_v_peak_next_ptr = 0;
   std::uintptr_t liteca_w_ptr = 0;

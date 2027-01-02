@@ -104,8 +104,12 @@ void upload(T* to, const std::vector<T>& from, cudaStream_t stream) {
   CUDA_CHECK(cudaMemcpyAsync(to, from.data(), from.size() * sizeof(T), cudaMemcpyHostToDevice, stream));
 }
 
+void upload_branch_row_scales(const Model& model, const layout::Layout& lay, float* dst, int stride, int count,
+                              int frame_offset, cudaStream_t stream);
+
 void rebind_layout(Model& model, const plan::Settings& attention, const layout::Layout& lay, __nv_bfloat16* rope,
-                   plan::Resources& res, void* state, cudaStream_t stream);
+                   plan::Resources& res, void* state, cudaStream_t stream, float* row_scales_dst = nullptr,
+                   int row_scales_stride = 0);
 
 struct StepHistory {
   float* prev = nullptr;

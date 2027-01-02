@@ -183,6 +183,7 @@ struct Weights {
   int curve_dim = model::curve_dim;
   StepHead head;
   std::vector<lora::Factors> branch_factors;
+  std::vector<lora::RowScaleSpec> branch_row_scales;
   std::uint64_t branch_generation = 0;
   std::array<std::size_t, block_count> block_offset{};
   std::array<std::size_t, block_count> block_bytes{};
@@ -208,6 +209,7 @@ struct Weights {
     curve_dim = model::curve_dim;
     head = {};
     branch_factors.clear();
+    branch_row_scales.clear();
     branch_generation = 0;
     block_offset.fill(0);
     block_bytes.fill(0);
@@ -279,6 +281,9 @@ struct Buffers {
   float* step_curve = nullptr;
   norm::Range* step_ranges = nullptr;
   float* step_sigma = nullptr;
+  float* branch_row_scales = nullptr;
+  int branch_row_scales_stride = 0;
+  int branch_row_scales_count = 0;
   int step_ranges_cap = 0;
   std::int32_t* row_mod = nullptr;
   std::int32_t* step_row_mod = nullptr;

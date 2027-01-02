@@ -498,6 +498,17 @@ void test_int4_field_mutations(const gpu::Facts& facts, cudaStream_t stream) {
     dit.model.weights.inv_freq = reinterpret_cast<const float*>(base_ptr + 512);
   });
   check_hash_miss("weights.has_audio", [&] { dit.model.weights.has_audio = false; });
+  check_hash_miss("weights.branch_row_scales", [&] {
+    dit.model.weights.branch_row_scales.push_back(lora::RowScaleSpec{true, {0.5f, 1.5f}});
+  });
+  check_hash_miss("weights.branch_row_scales[0].frame_env", [&] {
+    dit.model.weights.branch_row_scales[0].frame_env[1] = 2.0f;
+  });
+  check_hash_miss("buffers.branch_row_scales", [&] {
+    dit.model.buffers.branch_row_scales = reinterpret_cast<float*>(base_ptr + 576);
+  });
+  check_hash_miss("buffers.branch_row_scales_stride", [&] { dit.model.buffers.branch_row_scales_stride = 128; });
+  check_hash_miss("buffers.branch_row_scales_count", [&] { dit.model.buffers.branch_row_scales_count = 1; });
   check_hash_miss("buffers.row_mod_stride", [&] { dit.model.buffers.row_mod_stride = 7; });
   if (dit.model.graph_cache) dit.model.graph_cache->clear(stream, true);
 }

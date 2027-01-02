@@ -121,6 +121,12 @@ std::uint64_t hash_weights(const Model& model) {
       for (const lora::Factors& f : blk.branch[j]) h.mix(lora::hash(f));
     }
   }
+  h.mix(static_cast<std::uint64_t>(w.branch_row_scales.size()));
+  for (const lora::RowScaleSpec& rs : w.branch_row_scales) {
+    h.mix(static_cast<std::uint64_t>(rs.video_only));
+    h.mix(static_cast<std::uint64_t>(rs.frame_env.size()));
+    for (float v : rs.frame_env) h.mix_f32(v);
+  }
   return h.value;
 }
 
@@ -179,6 +185,9 @@ GraphKey make_graph_key(const Model& model, const layout::Layout& layout, bool h
       .step_ranges_ptr = reinterpret_cast<std::uintptr_t>(b.step_ranges),
       .step_row_mod_ptr = reinterpret_cast<std::uintptr_t>(b.row_mod ? b.step_row_mod : nullptr),
       .step_sigma_ptr = reinterpret_cast<std::uintptr_t>(b.step_sigma),
+      .branch_row_scales_ptr = reinterpret_cast<std::uintptr_t>(b.branch_row_scales),
+      .branch_row_scales_stride = b.branch_row_scales_stride,
+      .branch_row_scales_count = b.branch_row_scales_count,
       .qkv_stats_ptr = reinterpret_cast<std::uintptr_t>(b.qkv_stats),
       .qkv_v_peak_next_ptr = reinterpret_cast<std::uintptr_t>(b.qkv_v_peak_next),
       .liteca_w_ptr = (liteca && liteca->cache) ? liteca->cache->w_ptr() : 0,

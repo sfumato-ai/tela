@@ -27,6 +27,7 @@ struct Factors {
   SigmaGate sigma{};
   const float* dora_scale = nullptr;
   bool dora_input_axis = false;
+  std::int16_t row_scale_slot = -1;
 
   struct Lora {
     const __nv_bfloat16* a;
@@ -57,7 +58,8 @@ struct Factors {
 
   static Factors make_lora(const __nv_bfloat16* a, const __nv_bfloat16* b, int rank, int out_rows, float scale,
                            float alpha_scale, float strength, int row_offset = 0, const float* dora_scale = nullptr,
-                           bool dora_input_axis = false, SigmaGate sigma = {}) noexcept {
+                           bool dora_input_axis = false, SigmaGate sigma = {},
+                           std::int16_t row_scale_slot = -1) noexcept {
     Factors f{};
     f.kind = AdapterKind::lora;
     f.out_rows = out_rows;
@@ -68,6 +70,7 @@ struct Factors {
     f.sigma = sigma;
     f.dora_scale = dora_scale;
     f.dora_input_axis = dora_input_axis;
+    f.row_scale_slot = row_scale_slot;
     f.lora = {a, b, rank};
     return f;
   }
@@ -75,7 +78,7 @@ struct Factors {
   static Factors make_kron(const __nv_bfloat16* w1, const __nv_bfloat16* w2, int r1, int c1, int r2, int c2,
                            bool swap_halves, float scale, float alpha_scale, float strength, int row_offset = 0,
                            const float* dora_scale = nullptr, bool dora_input_axis = false,
-                           SigmaGate sigma = {}) noexcept {
+                           SigmaGate sigma = {}, std::int16_t row_scale_slot = -1) noexcept {
     Factors f{};
     f.kind = AdapterKind::kron;
     f.out_rows = r1 * r2;
@@ -86,6 +89,7 @@ struct Factors {
     f.sigma = sigma;
     f.dora_scale = dora_scale;
     f.dora_input_axis = dora_input_axis;
+    f.row_scale_slot = row_scale_slot;
     f.kron = {w1, w2, r1, c1, r2, c2, swap_halves};
     return f;
   }
@@ -93,7 +97,8 @@ struct Factors {
   static Factors make_loha(const __nv_bfloat16* w1_a, const __nv_bfloat16* w1_b, const __nv_bfloat16* w2_a,
                            const __nv_bfloat16* w2_b, int r1, int r2, int out_rows, float scale, float alpha_scale,
                            float strength, int row_offset = 0, const float* dora_scale = nullptr,
-                           bool dora_input_axis = false, SigmaGate sigma = {}) noexcept {
+                           bool dora_input_axis = false, SigmaGate sigma = {},
+                           std::int16_t row_scale_slot = -1) noexcept {
     Factors f{};
     f.kind = AdapterKind::loha;
     f.out_rows = out_rows;
@@ -104,13 +109,14 @@ struct Factors {
     f.sigma = sigma;
     f.dora_scale = dora_scale;
     f.dora_input_axis = dora_input_axis;
+    f.row_scale_slot = row_scale_slot;
     f.loha = {w1_a, w1_b, w2_a, w2_b, r1, r2};
     return f;
   }
 
   static Factors make_diff(const __nv_bfloat16* delta, int out_rows, float scale, float strength, int row_offset = 0,
                            const float* dora_scale = nullptr, bool dora_input_axis = false,
-                           SigmaGate sigma = {}) noexcept {
+                           SigmaGate sigma = {}, std::int16_t row_scale_slot = -1) noexcept {
     Factors f{};
     f.kind = AdapterKind::diff;
     f.out_rows = out_rows;
@@ -121,6 +127,7 @@ struct Factors {
     f.sigma = sigma;
     f.dora_scale = dora_scale;
     f.dora_input_axis = dora_input_axis;
+    f.row_scale_slot = row_scale_slot;
     f.diff = {delta};
     return f;
   }
@@ -171,9 +178,11 @@ std::size_t branch_scratch_bytes(std::span<const Factors> factors, int rows, int
                                  linear::Input input = linear::Input::plain, bool gated = true, int out_cols = 0);
 std::size_t down_scratch_bytes(std::span<const Factors> factors, int rows);
 int branch_down(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols, void* scratch,
-                linear::SwiGLUBranch* out, int max_out, cudaStream_t stream, const float* sigma_dev = nullptr);
+                linear::SwiGLUBranch* out, int max_out, cudaStream_t stream, const float* sigma_dev = nullptr,
+                RowScales row_scales = {});
 void branch(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
-            __nv_bfloat16* y, void* scratch, cudaStream_t stream, int out_cols = 0, const float* sigma_dev = nullptr);
+            __nv_bfloat16* y, void* scratch, cudaStream_t stream, int out_cols = 0, const float* sigma_dev = nullptr,
+            RowScales row_scales = {});
 struct BranchSlice {
   int first;
   __nv_bfloat16* y;
@@ -181,17 +190,18 @@ struct BranchSlice {
 bool can_share_down(std::span<const Factors> factors, int cols, int out_cols) noexcept;
 std::size_t down_packed_bytes(std::span<const Factors> factors, int rows);
 void branch_down_packed(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols,
-                        __nv_bfloat16* mid, cudaStream_t stream, const float* sigma_dev = nullptr);
+                        __nv_bfloat16* mid, cudaStream_t stream, const float* sigma_dev = nullptr,
+                        RowScales row_scales = {});
 void branch_up_slices(std::span<const Factors> factors, const __nv_bfloat16* mid, int row_begin, int rows, int width,
                       std::span<const BranchSlice> slices, cudaStream_t stream, const float* sigma_dev = nullptr);
 void branch_slices(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols, int width,
                    std::span<const BranchSlice> slices, void* scratch, cudaStream_t stream,
-                   const float* sigma_dev = nullptr);
+                   const float* sigma_dev = nullptr, RowScales row_scales = {});
 bool try_branch_swiglu(std::span<const Factors> factors, const __nv_bfloat16* x, int rows, int cols,
                        __nv_bfloat16* fc1, __nv_bfloat16* out, void* scratch, cudaStream_t stream, int out_cols,
-                       const float* sigma_dev = nullptr);
+                       const float* sigma_dev = nullptr, RowScales row_scales = {});
 void branch_gate(std::span<const Factors> factors, linear::Input input, const __nv_bfloat16* x, int rows, int cols,
                  const linear::Gate& gate, void* scratch, cudaStream_t stream, int out_cols = 0,
-                 const float* sigma_dev = nullptr);
+                 const float* sigma_dev = nullptr, RowScales row_scales = {});
 
 }  // namespace tela::lora

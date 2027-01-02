@@ -1034,7 +1034,7 @@ std::string video_only_lora_audio_warning(const Options& options, bool has_audio
   if (options.pack.guidance.needs_cfg() || options.cfg_scale > 1.0f) return {};
   static constexpr std::string_view k_video_only_tags[] = {"fl2v", "flf2v", "ref2v", "t2v", "i2v"};
   for (const lora::File& f : options.loras) {
-    if (f.strength == 0.f) continue;
+    if (f.strength == 0.f || f.video_only) continue;
     const std::string name = parse::utf8_from_path(f.path.filename());
     const std::string low = ascii_lower(name);
     for (std::string_view tag : k_video_only_tags) {

@@ -143,6 +143,7 @@ bool is_bare_asset(std::string_view value, bool allow_colon_suffix) noexcept {
         const std::string_view mod_key = parse::trim(token.substr(0, eq));
         const std::string_view mod_val = parse::trim(token.substr(eq + 1));
         if (mod_key.find("..") != std::string_view::npos) return false;
+        if (ascii_iequals(mod_key, "env") && mod_val.starts_with('@')) return false;
         const bool range_mod =
             (ascii_iequals(mod_key, "sigma") || ascii_iequals(mod_key, "blocks")) && is_numeric_range_value(mod_val);
         if (!range_mod && mod_val.find("..") != std::string_view::npos) return false;
