@@ -154,9 +154,9 @@ Audit any exported Nsight Systems `.sqlite` trace (default-scoped to `dit_step` 
 # Enforce 0 hot cudaMalloc/cudaFree, 0 pageable H2D, 0 cudaDeviceSynchronize, 0 live graph instantiations, and active CUDA graphs
 python3 scripts/check_nsys_budget.py --sqlite <scratch>/tela_video.sqlite --skip-first-nvtx 2 --strict
 
-# Save and compare against a timing baseline (fail on >3% wall or GPU time regression)
+# Save and compare against a timing baseline (pass --max-regress-pct 1.0 on perf/kernel PRs for <1% wall/GPU regression; script default is 3.0)
 python3 scripts/check_nsys_budget.py --sqlite <scratch>/base.sqlite --skip-first-nvtx 2 --save-baseline <scratch>/base.json --strict
-python3 scripts/check_nsys_budget.py --sqlite <scratch>/after.sqlite --skip-first-nvtx 2 --baseline <scratch>/base.json --max-regress-pct 3.0 --strict
+python3 scripts/check_nsys_budget.py --sqlite <scratch>/after.sqlite --skip-first-nvtx 2 --baseline <scratch>/base.json --max-regress-pct 1.0 --strict
 ```
 
 ### Hard Kernel Concurrency & Arch Invariants
@@ -247,7 +247,7 @@ python3 scripts/check_spills.py build --strict-hot --baseline scripts/spills_bas
 
 ### CUDA Compute-Sanitizer Sweep (`scripts/check_cuda_sanitizers.py`)
 
-Auto-discovers every CTest `-L l0` GPU test via `ctest --show-only=json-v1`, honors exit-77 skips, passes `--fast` to `sanitizer_fast`-labeled tests, runs `compute-sanitizer --error-exitcode 1` across `memcheck`, `synccheck`, and `racecheck` by default (`--full` adds `initcheck --initcheck-address-space all` and `--leak-check full`), supports Windows `CUDA_PATH` fallback, and **fails closed (exit `1`) when `passed == 0`** so an all-skip misconfiguration can never masquerade as green:
+Auto-discovers every CTest `-L l0` GPU test via `ctest --show-only=json-v1`, passes `--fast` to `sanitizer_fast`-labeled tests, runs `compute-sanitizer --error-exitcode 1` across `memcheck`, `synccheck`, `racecheck`, and `initcheck` on `sanitizer_kernel` L0 tests and `memcheck` + `initcheck` on `sanitizer_lifecycle` L0 tests by default (`--initcheck-address-space auto`), enables `memcheck --leak-check full` under `--full`, supports Windows `CUDA_PATH` fallback, and **fails closed (exit `1`) when `failed > 0`, `skipped > 0`, or `passed == 0`** so an all-skip or partial-skip misconfiguration can never masquerade as green. Use `--filter <regex>` for diff-scoped Tier-1/Tier-2 verification; never run full unfiltered multi-tool sweeps while individual cases still fail (see **[AGENTS.md](../AGENTS.md#pre-merge-gates--sota-verification-matrix)**):
 
 ```bash
 # Auto-detects build directory or pass an explicit path

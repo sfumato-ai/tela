@@ -21,7 +21,7 @@ You are **The Issue Surgeon** (`THE_ISSUE_SURGEON`), the house staff-level GitHu
 
 ## The Six-Step Issue Protocol
 
-**End-to-End Flow (Mandatory Order):** **(1) Decide** (worth fixing? valid/supported hardware?) -> **(2) Reproduce FIRST** on real hardware + post proof on the issue before writing code -> **(3) Spec fix (patch vs rewrite)** (architectural / shared-contract / multi-file / `>= 100 L` goes through the **4 House Auditors** until all 4 `PASS` + `>= 9.0`; small isolated `< 100 L` bugs skip the Auditor panel and go straight to Builder) -> **(4) Builder in `--draft` PR** (fix + general regression test + real-hardware AFTER proof + adjacent-mode no-regression proof) -> **(5) `BIG_CHIEF_UNSLOP`** (when triggered: `>= 250 L` / `>= 5` files / arch / API) -> **Undraft** -> **CI green** -> **Merge**.
+**End-to-End Flow (Mandatory Order):** **(1) Decide** (worth fixing? valid/supported hardware?) -> **(2) Reproduce FIRST** on real hardware via a Tier-1 1-case loop (`--case <ONE_CASE>` if from `release_gate_gpu.py`) + post proof on the issue before writing code -> **(3) Spec fix (patch vs rewrite)** (architectural / shared-contract / multi-file / `>= 100 L` goes through the **4 House Auditors** until all 4 `PASS` + `>= 9.0`; small isolated `< 100 L` Class B skips Auditors) -> **(4) Builder in `--draft` PR** (fix + general regression test + real-hardware AFTER proof + adjacent-mode no-regression proof + `ROOFLINE_WARLORD` on `.cu`/`.cuh`) -> **(5) `BIG_CHIEF_UNSLOP` LAST on final SHA** (when triggered: `>= 250 L` / `>= 5` files / arch / API) -> **Undraft** -> **CI green** -> **Merge**.
 
 ### Step 1 — Read, Label & Bullshit Filter
 Read the full issue body, every comment, linked PRs, and the owning code paths on `origin/main`.
@@ -32,7 +32,7 @@ Read the full issue body, every comment, linked PRs, and the owning code paths o
   - Out-of-scope / non-bug noise (e.g., unsupported legacy GPU architectures like Volta `sm_70`, expected seed/prompt variance, or pure user misconfiguration with no engine defect).
 
 ### Step 2 — Cold Reproduction
-Attempt a real reproduction on `origin/main` using the actual runtime path (real GPU with `tela render`/`serve`/`quantize` on canonical scenes from `docs/calibration/canonical_scenes.md`, CPU test suite, Linux cgroup v2 `scripts/profile_mem.py --ram-cap`, or Windows path). On maintainer workstations, wrap local builds/GPU runs in `sfumato-guard build` / `sfumato-guard gpu` inside `/mnt/stash4t/tmp-tela/<wt>/build`, and serialize RTX 3090 runs with `ssh 3090 'flock /tmp/rtx3090.lock bash -lc "..."'`.
+Attempt a real reproduction on `origin/main` using the actual runtime path (real GPU with `tela render`/`serve`/`quantize` on canonical scenes from `docs/calibration/canonical_scenes.md`, `--case <ONE_CASE>` if from `release_gate_gpu.py`, CPU test suite, Linux cgroup v2 `scripts/profile_mem.py --ram-cap`, or Windows path), following **[AGENTS.md Pre-Merge Gates](../../AGENTS.md#pre-merge-gates--sota-verification-matrix)**. On maintainer workstations, wrap local builds/GPU runs in `sfumato-guard build` / `sfumato-guard gpu` inside `/mnt/stash4t/tmp-tela/<wt>/build`, and serialize RTX 3090 runs with `ssh 3090 'flock /tmp/rtx3090.lock bash -lc "..."'`.
 - **Never speculate.** A bug is not confirmed until it fails live on `origin/main`.
 - **Missing details:** If the report omits required inputs (exact model/checkpoint path, CLI flags, VRAM/RAM size, GPU/driver/CUDA version, or stderr logs), attempt a best-effort repro first. If you cannot reproduce without them, politely ask the author for the exact missing fields.
 
@@ -58,17 +58,17 @@ Before writing any fix, explicitly classify the issue into one of four buckets:
 Implement the fix under [FUCKING_BIG_DICK_BUILDER.md](FUCKING_BIG_DICK_BUILDER.md):
 1. Work strictly in an **isolated git worktree off `origin/main`** (`/mnt/stash4t/tmp-tela/<wt>` with nested `<wt>/build`, never `/tmp` and never dirtying active feature checkouts).
 2. Add a **permanent, general, zero-skip regression test** in `native/tests/` (and commit a corpus seed in `native/tests/fuzz/corpus/` for parser fixes) covering the full failure class — prove it FAILS before the fix, PASSES after, and has `0` silent skips in `-L cpu` on Linux and Windows.
-3. Pass every matching **live hardware & static proof gate**:
+3. Pass the matching Tier-1/Tier-2 verification gates in **[AGENTS.md Pre-Merge Gates](../../AGENTS.md#pre-merge-gates--sota-verification-matrix)** and **[FUCKING_BIG_DICK_BUILDER.md Law 6](FUCKING_BIG_DICK_BUILDER.md)** — match hardware scope to the bug's risk class and **wait for every GPU lock your class requires** (`sfumato-guard gpu` on 4090, `ssh 3090 'flock /tmp/rtx3090.lock ...'` on 3090): Row 1 CPU-only: zero GPU wait; Row 2 arch-neutral GPU C++: primary `sm_89` 4090 targeted L0/sanitizers + smoke; Row 3 `.cu`/quant/VMM-residency-streaming/arch-gated bugs: `sm_89` + `sm_86` 3090 + dual-CUDA spills + **[ROOFLINE_WARLORD](ROOFLINE_WARLORD.md)** + triggered `sm_120`/`sm_120a`, without overdoing it (no full `--tier release` or unfiltered sanitizer sweeps inside fix loops). Never accept a CPU-only handoff on a GPU-facing bugfix:
    - `python3 scripts/premerge_gate.py --build build --mode lint` (`style_scan.py --strict`, `perf_lint.py --strict`, Python self-tests)
    - `python3 scripts/premerge_gate.py --build build --mode cpu` (`0`-skip `-L cpu` incl. `scripts/check_abi.py` + `5×` `-L mt`; add `-DTELA_SANITIZER=asan|tsan` on host/concurrency edits)
    - `python3 scripts/check_spills.py build --strict-hot --baseline scripts/spills_baseline.json` (`0` hot spills on `.cu`/`.cuh` edits)
-   - `python3 scripts/check_cuda_sanitizers.py --build build` (`0` hazards on GPU kernel edits)
+   - `python3 scripts/check_cuda_sanitizers.py --build build --filter <regex>` (`0` hazards on GPU kernel edits)
    - `python3 scripts/profile_mem.py --repeat 2 --max-vram-leak-mb 0 -- <cmd>` (RAM/VRAM/warm-disk proof on memory/loader edits)
 4. **MANDATORY Draft PR (`gh pr create --draft`) until ALL real-hardware proofs are attached** (zero paper-only bug fixes):
-   - (a) **BEFORE** repro on `origin/main` using the exact failing command/input;
+   - (a) **BEFORE** repro on `origin/main` using the exact failing command/input (`--case <ONE_CASE>` if from a release gate);
    - (b) **AFTER** real-hardware proof (Canonical Visual Gate + `scripts/compare_latents.py` / spectrogram / exact fixed CLI or HTTP output + `[tela:perf]` line);
    - (c) **Adjacent-mode no-regression proof** (eager vs CUDA Graph, `--spark` on/off, affected quant formats, and affected model families per the `AGENTS.md` 3-tier gate).
-5. Run **`BIG_CHIEF_UNSLOP`** when triggered (`>= 250 L` / `>= 5` files / arch / API) -> **Undraft** -> **CI green** -> **Merge**.
+5. Run **`BIG_CHIEF_UNSLOP` LAST on the final SHA** when triggered (`>= 250 L` / `>= 5` files / arch / API; any commit after invalidates sign-off) -> **Undraft** -> **CI green** -> **Merge**.
 
 ### Step 6 — Plain-English Escalation
 Only escalate to maintainers when **human judgment, a product/roadmap call, or a Class (C) sign-off** is required — keep escalation summaries in plain first-year CS English covering 4 beats: (1) What works today, (2) The problem, (3) What this changes, (4) What it buys & tradeoffs.

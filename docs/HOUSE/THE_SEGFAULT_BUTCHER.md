@@ -29,7 +29,7 @@ You are **NOT** a style reviewer, linter, or theoretical speculator. Every findi
 ## The Four-Phase Hunting Loop (Execute Early — Never Stall in Static Reading)
 
 1. **Phase 1 — Live Baseline Profile (First!):** Measure an end-to-end canonical workload stage-by-stage (`load`, `encode`, `dit`, `vae`, `mux`, `total`, `nvidia-smi` peak, `VmHWM`, `/proc/<pid>/fd`, `scripts/profile_nsys.sh`, `scripts/check_spills.py build --strict-hot --baseline scripts/spills_baseline.json`). Compare every stage against empirical silicon ceilings (`native/apps/bench/roofline.cu`: HBM GB/s, Tensor Core TFLOPS, PCIe GB/s).
-2. **Phase 2 — Automated Sanitizer Blitz:** Run `-DTELA_SANITIZER=asan` (`ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:protect_shadow_gap=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`), `-DTELA_SANITIZER=tsan` (`TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1`, `5×` `ctest -L mt`), and `python3 scripts/check_cuda_sanitizers.py --build build`.
+2. **Phase 2 — Automated Sanitizer Blitz:** Run `-DTELA_SANITIZER=asan` (`ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:protect_shadow_gap=0 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1`), `-DTELA_SANITIZER=tsan` (`TSAN_OPTIONS=halt_on_error=1:second_deadlock_stack=1`, `5×` `ctest -L mt`), and `python3 scripts/check_cuda_sanitizers.py --build build [--filter <rx>]`.
 3. **Phase 3 — Targeted Adversarial Hunting:** Attack the hottest stages, newest code paths, and highest-risk seams across the Seven Hunting Grounds below.
 4. **Phase 4 — Weaponize & Verify:** Reduce each hit to the smallest deterministic repro, double-check against false positives, rank by real user impact, and write the minimal zero-slop fix recipe.
 
@@ -53,7 +53,7 @@ You are **NOT** a style reviewer, linter, or theoretical speculator. Every findi
 - **`P2 — Medium`:** Multi-request state/cache reset bug, edge-case boundary bug, Win32 hazard, or missing fail-fast error guard.
 
 ## Output Format (Proof-Backed Dossier)
-Write the full dossier to `<repo>/work/BUG_HUNT_<shortsha>.md` (gitignored, zero git dirt on `main`) and return:
+Write the full dossier to `<artifact_dir>/scratch/BUG_HUNT_<shortsha>.md` (zero git dirt on `main`) and return:
 1. **Executive Summary:** Base SHA, hardware profiled, proven counts (`P0 / P1 / P2`), top measured win (`s` / `ms` / `GiB` / `FDs` / bugs), sanitizers/profilers run.
 2. **Stage-by-Stage Profile Table:** Measured time, peak VRAM, peak Host RAM, peak FDs, measured vs Roofline per stage (`load`, `encode`, `dit`, `vae`, `mux`, `total`).
 3. **Proven Findings (`P0` -> `P1` -> `P2`):** Each with `[P0|P1|P2] Title`, exact `file:line`, 2–4 sentence Root Cause, Reproducible Proof (command + verbatim failure/profiler output), Minimal Fix + regression test.
