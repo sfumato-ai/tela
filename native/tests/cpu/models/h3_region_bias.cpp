@@ -160,9 +160,13 @@ void test_attention_policy_and_http_security() {
                         cli::SpecMode::http_upload, nullptr, nullptr, true);
   require(trusted.options.size() == 1, "HTTP accepts resolved mask path when trusted_upload_path=true");
 
-  const model::Options parsed = model::parse({"region-bias=umbrella:in=2.0", "region-bias=rain:in=1.0"});
+  const std::vector<std::string_view> two_rules = {"region-bias=umbrella:in=2.0", "region-bias=rain:in=1.0"};
+  const model::Options parsed = model::parse(two_rules);
   require(parsed.pack.region_bias.rules.size() == 2, "model::parse accumulates repeatable --region-bias rules");
-  const model::Options cleared = model::parse({"region-bias=umbrella:in=2.0", "region-bias=off"});
+  const model::Options via_eng = model::parse(engine::parse(two_rules));
+  require(via_eng.pack.region_bias.rules.size() == 2, "engine::parse -> model::parse preserves repeatable rules");
+  const std::vector<std::string_view> clear_rules = {"region-bias=umbrella:in=2.0", "region-bias=off"};
+  const model::Options cleared = model::parse(clear_rules);
   require(!cleared.pack.region_bias.active(), "--region-bias off clears accumulated rules");
 }
 
