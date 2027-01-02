@@ -495,6 +495,141 @@ bool expect_supported(const gpu::Facts& facts) {
   return gpu::supported(attn::Path::mma_fp4, facts);
 }
 
+void test_dense_short_and_tail_rows(const gpu::Facts& facts) {
+  constexpr int heads = 4;
+  const attn::Device dev = gpu::device(facts);
+  for (int rows : {1, 16, 40, 64, 65}) {
+    Rng rng;
+    std::vector<__nv_bfloat16> hq, hk, hv;
+    make_realistic_qkv(heads, rows, hq, hk, hv, rng);
+    const std::vector<__nv_bfloat16> rq = to_row_major(hq, heads, rows);
+    const std::vector<__nv_bfloat16> rk = to_row_major(hk, heads, rows);
+    const std::vector<__nv_bfloat16> rv = to_row_major(hv, heads, rows);
+    std::vector<int> q_rows(rows);
+    std::iota(q_rows.begin(), q_rows.end(), 0);
+    const auto oracle = cpu_oracle_rows(heads, heads, rows, hq, hk, hv, q_rows);
+    const DeviceBuf<__nv_bfloat16> dq(rq), dk(rk), dv(rv);
+    const std::size_t ws_bytes = attn::dense_bytes(attn::Path::mma_fp4, rows, heads);
+    DeviceBuf<char> dws(ws_bytes);
+    DeviceBuf<__nv_bfloat16> dout(rq.size());
+    const attn::Source src{.q = dq.ptr,
+                           .k = dk.ptr,
+                           .v = dv.ptr,
+                           .row_stride = 1LL * heads * attn::head_dim,
+                           .head_stride = attn::head_dim,
+                           .input = attn::Input::normed,
+                           .queries = rows,
+                           .kv_row_stride = 1LL * heads * attn::head_dim};
+    const attn::DenseOperands ops = attn::carve_dense(attn::Path::mma_fp4, dws.ptr, rows, heads);
+    attn::prepare_dense_fp4_120a(src, nullptr, rows, heads, ops, attn::Fp4PvMode::fp4, nullptr, true);
+    attn::run_dense_fp4_120a(src, nullptr, rows, heads, ops, attn::pick_fp4_shape_120a(dev, attn::Fp4PvMode::fp4),
+                             attn::Fp4PvMode::fp4, dout.ptr, nullptr, 0, rows, true, heads, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto p_full = parity_vs_oracle_rows(oracle, dout.download(), heads, q_rows);
+    std::printf("  dense short/tail rows=%d: rel_l2=%.4f rms=%.4f\n", rows, p_full.rel_l2, p_full.rms_ratio);
+    require(p_full.rel_l2 < 0.14 && p_full.rms_ratio >= 0.90 && p_full.rms_ratio <= 1.10,
+            "fp4 full dense short/tail rows failed");
+  }
+  std::printf("dense short/tail rows (1,16,40,64,65): ok\n");
+}
+
+void test_dense_sink_calibration_sweep(const gpu::Facts& facts) {
+  constexpr int heads = 8;
+  constexpr int rows = 512;
+  const attn::Device dev = gpu::device(facts);
+  for (float q_scale : {1.0f, 0.5f, 0.25f}) {
+    Rng rng;
+    std::vector<__nv_bfloat16> hq, hk, hv;
+    make_realistic_qkv(heads, rows, hq, hk, hv, rng);
+    for (auto& x : hq) x = __float2bfloat16(__bfloat162float(x) * q_scale);
+    const std::vector<__nv_bfloat16> rq = to_row_major(hq, heads, rows);
+    const std::vector<__nv_bfloat16> rk = to_row_major(hk, heads, rows);
+    const std::vector<__nv_bfloat16> rv = to_row_major(hv, heads, rows);
+    const float lse_est = std::log(float(rows));
+    const float offsets[4] = {-2.0f, 0.0f, 3.0f, 20.0f};
+    std::vector<float> hsinks(heads);
+    for (int h = 0; h < heads; ++h) hsinks[h] = lse_est + offsets[h % 4];
+    std::vector<int> q_rows;
+    for (int r = 0; r < rows; r += 8) q_rows.push_back(r);
+    const auto oracle = cpu_oracle_rows(heads, heads, rows, hq, hk, hv, q_rows, &hsinks);
+    const DeviceBuf<__nv_bfloat16> dq(rq), dk(rk), dv(rv);
+    const DeviceBuf<float> dsinks(hsinks);
+    const std::size_t ws_bytes = attn::dense_bytes(attn::Path::mma_fp4, rows, heads);
+    DeviceBuf<char> dws(ws_bytes);
+    DeviceBuf<__nv_bfloat16> dout(rq.size());
+    const attn::Source src{.q = dq.ptr,
+                           .k = dk.ptr,
+                           .v = dv.ptr,
+                           .row_stride = 1LL * heads * attn::head_dim,
+                           .head_stride = attn::head_dim,
+                           .input = attn::Input::normed,
+                           .queries = rows,
+                           .kv_row_stride = 1LL * heads * attn::head_dim};
+    const attn::DenseOperands ops = attn::carve_dense(attn::Path::mma_fp4, dws.ptr, rows, heads);
+    attn::prepare_dense_fp4_120a(src, nullptr, rows, heads, ops, attn::Fp4PvMode::fp4, nullptr, false);
+    attn::run_dense_fp4_120a(src, nullptr, rows, heads, ops, attn::pick_fp4_shape_120a(dev, attn::Fp4PvMode::fp4),
+                             attn::Fp4PvMode::fp4, dout.ptr, nullptr, 0, rows, false, heads, dsinks.ptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const auto p = parity_vs_oracle_rows(oracle, dout.download(), heads, q_rows);
+    std::printf("dense sink sweep (q_scale=%.2f rows=%d): rel_l2=%.4f rms=%.4f\n", q_scale, rows, p.rel_l2,
+                p.rms_ratio);
+    require(p.rel_l2 < 0.12 && p.rms_ratio >= 0.88 && p.rms_ratio <= 1.12,
+            "fp4 full dense sink calibration sweep failed");
+  }
+}
+
+void test_dense_zero_q_and_zero_v(const gpu::Facts& facts) {
+  constexpr int heads = 4;
+  constexpr int rows = 256;
+  const std::size_t elems = std::size_t(heads) * rows * attn::head_dim;
+  const std::vector<__nv_bfloat16> zeros(elems, __float2bfloat16_rn(0.0f));
+  const std::vector<__nv_bfloat16> threes(elems, __float2bfloat16_rn(3.0f));
+  const attn::Device dev = gpu::device(facts);
+  const std::size_t ws_bytes = attn::dense_bytes(attn::Path::mma_fp4, rows, heads);
+  DeviceBuf<char> dws(ws_bytes);
+  DeviceBuf<__nv_bfloat16> dout(elems);
+  const DeviceBuf<__nv_bfloat16> dq0(zeros), dk0(zeros), dv0(zeros), dv3(threes);
+  // Zero Q + constant V -> exact output must be 3.0 everywhere.
+  {
+    const attn::Source src{.q = dq0.ptr,
+                           .k = dk0.ptr,
+                           .v = dv3.ptr,
+                           .row_stride = 1LL * heads * attn::head_dim,
+                           .head_stride = attn::head_dim,
+                           .input = attn::Input::normed,
+                           .queries = rows,
+                           .kv_row_stride = 1LL * heads * attn::head_dim};
+    const attn::DenseOperands ops = attn::carve_dense(attn::Path::mma_fp4, dws.ptr, rows, heads);
+    attn::prepare_dense_fp4_120a(src, nullptr, rows, heads, ops, attn::Fp4PvMode::fp4, nullptr, true);
+    attn::run_dense_fp4_120a(src, nullptr, rows, heads, ops, attn::pick_fp4_shape_120a(dev, attn::Fp4PvMode::fp4),
+                             attn::Fp4PvMode::fp4, dout.ptr, nullptr, 0, rows, true, heads, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    for (const auto& v : dout.download()) {
+      require(std::fabs(check::scalar_f64(v) - 3.0) < 0.05, "zero-Q constant-V mismatch");
+    }
+  }
+  // Zero V -> exact output must be 0.0 everywhere.
+  {
+    const attn::Source src{.q = dq0.ptr,
+                           .k = dk0.ptr,
+                           .v = dv0.ptr,
+                           .row_stride = 1LL * heads * attn::head_dim,
+                           .head_stride = attn::head_dim,
+                           .input = attn::Input::normed,
+                           .queries = rows,
+                           .kv_row_stride = 1LL * heads * attn::head_dim};
+    const attn::DenseOperands ops = attn::carve_dense(attn::Path::mma_fp4, dws.ptr, rows, heads);
+    attn::prepare_dense_fp4_120a(src, nullptr, rows, heads, ops, attn::Fp4PvMode::fp4, nullptr, false);
+    attn::run_dense_fp4_120a(src, nullptr, rows, heads, ops, attn::pick_fp4_shape_120a(dev, attn::Fp4PvMode::fp4),
+                             attn::Fp4PvMode::fp4, dout.ptr, nullptr, 0, rows, false, heads, nullptr);
+    CUDA_CHECK(cudaDeviceSynchronize());
+    for (const auto& v : dout.download()) {
+      require(std::fabs(check::scalar_f64(v)) < 1e-6, "zero-V output non-zero");
+    }
+  }
+  std::printf("dense zero-Q/constant-V/zero-V: ok\n");
+}
+
 void test_unsupported_reject(const gpu::Facts& facts) {
   constexpr int heads = 4;
   constexpr int rows = 128;
@@ -554,5 +689,8 @@ int main() {
     test_dense_gqa_sinks_accuracy(facts, 64, 8, 1053);
     test_spark_accuracy(8, 2077, 1920);
     test_spark_gqa_sinks_accuracy(64, 8, 2077, 1920);
+    test_dense_short_and_tail_rows(facts);
+    test_dense_sink_calibration_sweep(facts);
+    test_dense_zero_q_and_zero_v(facts);
   });
 }

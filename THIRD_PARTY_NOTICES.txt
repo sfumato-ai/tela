@@ -129,6 +129,25 @@ Note on CodecOPSD reference algorithm:
   upstream CodecOPSD License (research use only; commercial use requires a
   separate license from the CodecOPSD authors).
 
+
+--------------------------------------------------------------------------------
+Note on NVIDIA Sol-Attn2 Sol-Exp reference implementation (Apache-2.0):
+--------------------------------------------------------------------------------
+The subnormal-mapped NVFP4 probability encoding and tensor-core row-sum helpers
+in `native/src/kernels/attn/common/fp4_ptx.cuh` are adapted (modified) from
+NVIDIA NVlabs/Sana Sol-Attn2 (`arXiv:2612.45446`):
+  - Upstream: https://github.com/NVlabs/Sana
+  - Commit:   03bd0029455e1295cd9055352c7ea67bc2adfb9d
+  - File:     techniques/sparse_backends/sol_attn2/sm120/fragments.cuh
+  - License:  Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+  - Modifications: two-sided scale-grid clamp (per NVlabs/Sana PR #654), upper
+    code-range clamp (<= 7/512) for arbitrary finite logits, quarter-scaled
+    RowSum SFB (0.25) to match tela epilogue quad reduction, and 1-shuffle
+    `__byte_perm` SFA packing for tela lane order.
+
+Copyright (c) NVIDIA CORPORATION & AFFILIATES. Licensed under the Apache
+License, Version 2.0.
+
 --------------------------------------------------------------------------------
 6. Pretrained Model Weights (Downloaded Separately by Users)
 --------------------------------------------------------------------------------
