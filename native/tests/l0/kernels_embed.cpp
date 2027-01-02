@@ -1,9 +1,11 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <string>
@@ -12,6 +14,7 @@
 #include "common/gpu_support.h"
 #include "common/embed_test.h"
 #include "core/check.h"
+#include "core/cuda_raii.h"
 #include "core/safetensors.h"
 #include "models/h3/kernels/dit_embed.h"
 
@@ -192,7 +195,10 @@ void test_inpaint_embed() {
   for (std::size_t i = 0; i < k_lat; ++i) {
     hrows[i] = std::sin(float(i) * 0.011f);
     hlat[i] = std::cos(float(i) * 0.017f);
-    hmask[i] = (i % 3 == 0) ? 0.5f : ((i % 3 == 1) ? 0.f : 1.f);
+    const std::size_t plane = i / (std::size_t(dh) * dw_sz);
+    const std::size_t rem = i % (std::size_t(dh) * dw_sz);
+    const std::size_t pid = (plane * (dh / 2) + (rem / dw_sz) / 2) * (dw_sz / 2) + (rem % dw_sz) / 2;
+    hmask[i] = (pid % 3 == 0) ? 0.5f : ((pid % 3 == 1) ? 0.f : 1.f);
   }
   DeviceBuf<float> drows(k_lat), dlat(k_lat), dmask(k_lat), dfull(k_lat), dhalf(k_lat), dzero(k_lat), dmasked(k_lat);
   CUDA_CHECK(cudaMemcpy(drows.ptr, hrows.data(), k_lat * sizeof(float), cudaMemcpyHostToDevice));
@@ -206,7 +212,7 @@ void test_inpaint_embed() {
   const auto of = download_f64(dfull, unused), oh = download_f64(dhalf, unused), oz = download_f64(dzero, unused),
              om = download_f64(dmasked, unused);
   for (std::size_t i = 0; i < k_lat; ++i) {
-    const double want = (i % 3 == 0) ? oh[i] : ((i % 3 == 1) ? oz[i] : of[i]);
+    const double want = (hmask[i] == 0.5f) ? oh[i] : ((hmask[i] == 0.f) ? oz[i] : of[i]);
     require(std::abs(om[i] - want) <= 1e-5, "feathered velocity scaling matches sigma*m");
   }
 
@@ -239,6 +245,123 @@ void test_inpaint_embed() {
     require(std::abs(oam[i] - want) <= 1e-5, "denoise_audio vel_mask scales raw_out before audio_scale unscaling");
   }
   std::printf("inpaint_embed (per-row head_adaln + feathered denoise + masked denoise_audio) ok\n");
+}
+
+void test_denoise_patch_pooling_and_guards() {
+  test_gpu::VramScope vram;
+  auto stream = tela::gpu::Stream::create(true);
+
+  constexpr int dt = 2, dh = 6, dw = 10;
+  constexpr std::size_t k_hw = std::size_t(dh) * dw;
+  constexpr std::size_t k_planes = std::size_t(24) * dt;
+  constexpr std::size_t k_lat = k_planes * k_hw;
+  constexpr float k_sigma = 0.725f;
+
+  std::vector<float> hrows(k_lat), hx(k_lat), hmask_het(k_lat), hmask_uni(k_lat);
+  for (std::size_t i = 0; i < k_lat; ++i) {
+    hrows[i] = 0.9f * std::sin(float(i) * 0.013f) - 0.25f;
+    hx[i] = 1.1f * std::cos(float(i) * 0.019f) + 0.15f;
+  }
+  const float patterns[6][4] = {
+      {0.f, 1.f, 0.f, 1.f},
+      {0.f, 0.f, 0.f, 1.f},
+      {0.1f, 0.5f, 0.2f, 0.3f},
+      {-0.4f, -0.1f, 0.f, -0.2f},
+      {0.4f, 1.8f, 0.9f, 0.2f},
+      {0.f, 0.f, 0.f, 0.f},
+  };
+  for (std::size_t pl = 0; pl < k_planes; ++pl) {
+    for (int py = 0; py < dh / 2; ++py) {
+      for (int px = 0; px < dw / 2; ++px) {
+        const std::size_t kind = (pl * 5u + std::size_t(py) * 3u + std::size_t(px)) % 6u;
+        const float uni_val = (kind == 0) ? 0.f : ((kind == 1) ? 0.5f : 1.f);
+        for (int dy = 0; dy < 2; ++dy) {
+          for (int dx = 0; dx < 2; ++dx) {
+            const std::size_t idx = (pl * dh + std::size_t(py * 2 + dy)) * dw + std::size_t(px * 2 + dx);
+            hmask_het[idx] = patterns[kind][dy * 2 + dx];
+            hmask_uni[idx] = uni_val;
+          }
+        }
+      }
+    }
+  }
+
+  const DeviceBuf<float> drows(hrows), dx(hx), dmask_het(hmask_het), dmask_uni(hmask_uni);
+  DeviceBuf<float> dout(k_lat), dout_nomask(k_lat), dout_ones(k_lat);
+
+  dout.poison_nan(stream);
+  embed::denoise(drows.ptr, dt, dh, dw, dx.ptr, k_sigma, dout.ptr, stream, dmask_het.ptr);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  const auto got_het = dout.download();
+
+  for (std::size_t i = 0; i < k_lat; ++i) {
+    const std::size_t pl = i / k_hw;
+    const std::size_t rem = i - pl * k_hw;
+    const int py = int(rem / dw), px = int(rem % dw);
+    const int fr = int(pl % dt), c = int(pl / dt);
+    const std::size_t row = (std::size_t(fr) * (dh / 2) + std::size_t(py / 2)) * (dw / 2) + std::size_t(px / 2);
+    const float v_raw = __bfloat162float(__float2bfloat16(hrows[row * 96 + c * 4 + (py & 1) * 2 + (px & 1)]));
+    const std::size_t base = (pl * dh + std::size_t(py & ~1)) * dw + std::size_t(px & ~1);
+    const float m = std::max({hmask_het[base], hmask_het[base + 1], hmask_het[base + dw], hmask_het[base + dw + 1]});
+    const double scaled = (m <= 0.f) ? 0.0 : ((m < 1.f) ? double(v_raw) * double(m) : double(v_raw));
+    const double want = double(hx[i]) + double(k_sigma) * scaled;
+    require(std::fabs(double(got_het[i]) - want) <= 1e-6, "denoise 2x2 patch-pooled FP64 oracle mismatch");
+  }
+
+  const DeviceBuf<float> dones(std::vector<float>(k_lat, 1.f));
+  dout_nomask.poison_nan(stream);
+  dout_ones.poison_nan(stream);
+  embed::denoise(drows.ptr, dt, dh, dw, dx.ptr, k_sigma, dout_nomask.ptr, stream, nullptr);
+  embed::denoise(drows.ptr, dt, dh, dw, dx.ptr, k_sigma, dout_ones.ptr, stream, dones.ptr);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  const auto gn = dout_nomask.download(), go = dout_ones.download();
+  require(std::memcmp(gn.data(), go.data(), k_lat * sizeof(float)) == 0,
+          "denoise mask=1 must be bit-exact vs mask=nullptr");
+
+  dout.poison_nan(stream);
+  embed::denoise(drows.ptr, dt, dh, dw, dx.ptr, k_sigma, dout.ptr, stream, dmask_uni.ptr);
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  const auto got_uni = dout.download();
+  for (std::size_t i = 0; i < k_lat; ++i) {
+    if (hmask_uni[i] == 1.f) {
+      require(std::memcmp(&got_uni[i], &gn[i], sizeof(float)) == 0,
+              "on-grid mask=1 patch must be bit-exact vs mask=nullptr");
+    } else if (hmask_uni[i] == 0.f) {
+      require(std::memcmp(&got_uni[i], &hx[i], sizeof(float)) == 0,
+              "on-grid mask=0 patch must preserve x bit-exact");
+    }
+  }
+
+  test_gpu::verify_graph_capture_parity(
+      stream.get(),
+      [&] { embed::denoise(drows.ptr, dt, dh, dw, dx.ptr, k_sigma, dout.ptr, stream, dmask_het.ptr); },
+      dout, [] {});
+
+  const float nan_v = std::numeric_limits<float>::quiet_NaN();
+  require(!check::error_of([&] { embed::denoise(drows.ptr, 0, dh, dw, dx.ptr, k_sigma, dout.ptr, stream, dmask_het.ptr); }).empty(),
+          "denoise t<=0 must throw");
+  require(!check::error_of([&] { embed::denoise(drows.ptr, dt, 5, dw, dx.ptr, k_sigma, dout.ptr, stream, dmask_het.ptr); }).empty(),
+          "denoise odd h must throw");
+  require(!check::error_of([&] { embed::denoise(drows.ptr, dt, dh, 9, dx.ptr, k_sigma, dout.ptr, stream, dmask_het.ptr); }).empty(),
+          "denoise odd w must throw");
+  require(!check::error_of([&] { embed::denoise(nullptr, dt, dh, dw, dx.ptr, k_sigma, dout.ptr, stream, dmask_het.ptr); }).empty(),
+          "denoise null rows must throw");
+  require(!check::error_of([&] { embed::denoise(drows.ptr, dt, dh, dw, nullptr, k_sigma, dout.ptr, stream, dmask_het.ptr); }).empty(),
+          "denoise null x must throw");
+  require(!check::error_of([&] { embed::denoise(drows.ptr, dt, dh, dw, dx.ptr, k_sigma, nullptr, stream, dmask_het.ptr); }).empty(),
+          "denoise null out must throw");
+  require(!check::error_of([&] { embed::denoise(drows.ptr, dt, dh, dw, dx.ptr, nan_v, dout.ptr, stream, dmask_het.ptr); }).empty(),
+          "denoise NaN sigma must throw");
+  require(!check::error_of([&] { embed::denoise(drows.ptr, dt, dh, dw, dx.ptr, k_sigma, dout.ptr, stream, dout.ptr); }).empty(),
+          "denoise mask==out overlap must throw");
+  require(!check::error_of([&] {
+            embed::denoise(drows.ptr, dt, dh, dw, dx.ptr, k_sigma, dout.ptr + 1, stream, dout.ptr);
+          }).empty(),
+          "denoise partial mask/out overlap must throw");
+
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  vram.check_clean("denoise_patch_pooling_and_guards");
+  std::printf("denoise_patch_pooling_and_guards ok\n");
 }
 
 void test_synthetic_oracles() {
@@ -385,6 +508,7 @@ int main() {
   return test_gpu::run("kernels_embed", [] {
     test_synthetic_oracles();
     test_inpaint_embed();
+    test_denoise_patch_pooling_and_guards();
     const std::filesystem::path root = check::data_root();
     const std::filesystem::path cases_path = root.empty() ? std::filesystem::path{} : (root / "p07/cases.safetensors");
     if (cases_path.empty() || !std::filesystem::exists(cases_path)) return;

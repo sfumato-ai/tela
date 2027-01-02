@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -146,9 +147,16 @@ std::vector<float> shifted_schedule(int steps, float shift, float max_raw_t = 1.
 
 namespace steps {
 
+struct MaskPool {
+  int h = 0;
+  int w = 0;
+  int patch = 1;
+};
+static_assert(std::is_trivially_copyable_v<MaskPool>);
+
 void mask_input(const float* x, const float* noise, const float* clean, const float* mask, float* x_in,
                 std::size_t video_floats, std::size_t floats, float aug, float audio_factor, CudaStream stream,
-                float diff_threshold = -1.f);
+                float diff_threshold = -1.f, MaskPool pool = {});
 void mask_output(const float* clean, const float* mask, float* denoised, std::size_t floats, CudaStream stream,
                  float diff_threshold = -1.f, std::size_t video_floats = 0);
 void velocity_to_x0(const float* x_t, float* pred_io, const float* clean_opt, const float* mask_opt,

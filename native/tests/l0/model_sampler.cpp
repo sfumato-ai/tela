@@ -1,11 +1,14 @@
 #include "common/gpu_support.h"
 #include "core/check.h"
+#include "core/cuda_raii.h"
 #include "core/safetensors.h"
 #include "models/h3/dit.h"
 #include "models/h3/dit_sampler.h"
+#include "models/h3/kernels/dit_embed.h"
 #include "nn/ctx.h"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -197,12 +200,242 @@ void check_bf16_prepare_slots() {
                  "prepare for res_2s must bypass tea step_cache buffer allocation");
 }
 
+void test_h3_offgrid_inpaint_coupling() {
+  test_gpu::VramScope vram;
+  auto stream = gpu::Stream::create(true);
+
+  constexpr int vt = 2, vh = 6, vw = 10;
+  constexpr std::size_t hw = std::size_t(vh) * vw;
+  constexpr std::size_t vf = std::size_t(latent_channels) * vt * hw;
+  constexpr std::size_t af = 13u;
+  constexpr std::size_t floats = vf + af;
+
+  auto build_req = [&](const std::vector<float>& mask_v, bool diff_diff, float aug) {
+    Request req;
+    req.video_t = vt;
+    req.video_h = vh;
+    req.video_w = vw;
+    req.visual_aug = aug;
+    req.audio_scale = 1.f;
+    req.shift_video = 12.f;
+    req.shift_audio = 3.f;
+    req.sampler = Sampler::euler;
+    req.sigmas = {1.0f, 0.5f, 0.0f};
+    req.diff_diffusion = diff_diff;
+    req.mask_video = mask_v;
+    const int text_rows = 4;
+    const int v_rows = vt * (vh / 2) * (vw / 2);
+    const std::array<layout::Segment, 2> segs{{
+        {0, text_rows, layout::Kind::text, 0, 0, 0, false},
+        {text_rows, text_rows + v_rows, layout::Kind::video, vt, vh / 2, vw / 2, false},
+    }};
+    req.layout = layout::regroup(segs, std::vector<double>(std::size_t(text_rows + v_rows) * 3, 0.0),
+                                 std::vector<std::uint8_t>(text_rows, 1));
+    return req;
+  };
+
+  std::vector<float> clean(floats), noise(floats), mask_bin(floats, 0.f), mask_soft(floats, 0.f);
+  for (std::size_t i = 0; i < floats; ++i) {
+    clean[i] = float(int(i % 15u) - 7) * 0.125f;
+    noise[i] = float(int((i * 5u + 3u) % 17u) - 8) * 0.125f;
+  }
+  for (int c = 0; c < latent_channels; ++c) {
+    for (int f = 0; f < vt; ++f) {
+      for (int y = 0; y < vh; ++y) {
+        for (int x = 0; x < vw; ++x) {
+          const std::size_t idx = ((std::size_t(c) * vt + f) * vh + y) * vw + x;
+          const bool in_box = (y >= 1 && y < 5 && x >= 1 && x < 7);
+          mask_bin[idx] = in_box ? 1.f : 0.f;
+          const int py = y / 2, px = x / 2, dy = y & 1, dx = x & 1;
+          if (py == 0 && px == 0) {
+            const float vals[2][2] = {{0.1f, 0.6f}, {0.2f, 0.4f}};
+            mask_soft[idx] = vals[dy][dx];
+          } else if (py == 0 && px == 1) {
+            const float vals[2][2] = {{0.1f, 0.5f}, {0.2f, 0.4f}};
+            mask_soft[idx] = vals[dy][dx];
+          } else if (py == 1 && px == 2) {
+            const float vals[2][2] = {{0.0f, 1.0f}, {0.0f, 1.0f}};
+            mask_soft[idx] = vals[dy][dx];
+          } else {
+            mask_soft[idx] = 0.f;
+          }
+        }
+      }
+    }
+  }
+  for (std::size_t a = 0; a < af; ++a) {
+    mask_bin[vf + a] = float(a % 4u) * 0.25f;
+    mask_soft[vf + a] = float((a + 1u) % 4u) * 0.25f;
+  }
+
+  std::vector<float> v_true_lat(vf);
+  for (std::size_t i = 0; i < vf; ++i) v_true_lat[i] = clean[i] - noise[i];
+
+  const DeviceBuf<float> d_clean(clean), d_noise(noise), d_v_lat(v_true_lat);
+  DeviceBuf<float> d_rows(vf);
+  embed::patchify(d_v_lat.ptr, vt, vh, vw, d_rows.ptr, stream);
+
+  auto verify_case = [&](const std::vector<float>& hm, bool diff_diff, int step_idx) {
+    const std::vector<float> mask_v(hm.begin(), hm.begin() + std::ptrdiff_t(vf));
+    const Request req = build_req(mask_v, diff_diff, 1.0f);
+    const float sigma = req.sigmas[std::size_t(step_idx)];
+    const float tau = diff_threshold_for_step(req.sigmas, step_idx, diff_diff, false);
+
+    std::vector<float> x_host(floats);
+    for (std::size_t i = 0; i < floats; ++i) x_host[i] = (1.f - sigma) * clean[i] + sigma * noise[i];
+
+    const DeviceBuf<float> d_x(x_host), d_mask(hm);
+    DeviceBuf<float> d_x_in(floats), d_den(floats);
+    d_x_in.poison_nan(stream);
+    d_den.poison_nan(stream);
+    const Latents lat{d_noise.ptr, d_clean.ptr, d_mask.ptr, nullptr, vf, floats};
+
+    mask_input(req, lat, step_idx, d_x.ptr, d_x_in.ptr, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto got_in = d_x_in.download();
+
+    for (std::size_t i = 0; i < vf; ++i) {
+      const std::size_t pl = i / hw;
+      const std::size_t rem = i - pl * hw;
+      const std::size_t base = (pl * vh + ((rem / vw) & ~std::size_t(1))) * vw + ((rem % vw) & ~std::size_t(1));
+      float m_patch = std::max({hm[base], hm[base + 1], hm[base + vw], hm[base + vw + 1]});
+      if (tau >= 0.f) m_patch = (m_patch > 1e-6f && m_patch > tau) ? 1.f : 0.f;
+      const double want_in = double(m_patch) * double(x_host[i]) + (1.0 - double(m_patch)) * double(clean[i]);
+      check::require(std::fabs(double(got_in[i]) - want_in) <= 1e-5,
+                     "H3 mask_input must mix video using pooled m_patch");
+    }
+    for (std::size_t a = 0; a < af; ++a) {
+      const float ma = hm[vf + a];
+      const double want_a = double(ma) * double(x_host[vf + a]) + (1.0 - double(ma)) * double(clean[vf + a]);
+      check::require(std::fabs(double(got_in[vf + a]) - want_a) <= 1e-5,
+                     "H3 mask_input must leave audio tail unpooled");
+    }
+
+    const float* vel_mask = diff_diff ? nullptr : d_mask.ptr;
+    embed::denoise(d_rows.ptr, vt, vh, vw, d_x_in.ptr, sigma, d_den.ptr, stream, vel_mask);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto got_pre = d_den.download();
+
+    const Modulation mod = assign_modulation(req, sigma, tau);
+    const float stream_t = 1.f - sigma;
+    const float pin = std::max(stream_t, k_visual_pin);
+
+    for (std::size_t i = 0; i < vf; ++i) {
+      const std::size_t pl = i / hw;
+      const std::size_t rem = i - pl * hw;
+      const int py = int((rem / vw) / 2), px = int((rem % vw) / 2), fr = int(pl % vt);
+      const std::size_t base = (pl * vh + std::size_t(py * 2)) * vw + std::size_t(px * 2);
+      const float raw_patch = std::max({hm[base], hm[base + 1], hm[base + vw], hm[base + vw + 1]});
+      if (!diff_diff) {
+        check::require(std::fabs(double(got_pre[i]) - double(clean[i])) <= 1e-5,
+                       "pre-mask_output embed::denoise must recover clean on all 4 sub-cells of binary and soft patches");
+      } else {
+        const bool active = (raw_patch > 1e-6f && raw_patch > tau);
+        const float t_mod = mod.timesteps[std::size_t(mod.video_head_t[(std::size_t(fr) * (vh / 2) + py) * (vw / 2) + px])];
+        check::require(std::fabs(t_mod - (active ? stream_t : pin)) < 1e-6f,
+                       "assign_modulation must agree with mask_input pooled threshold");
+        if (active) {
+          check::require(std::fabs(double(got_pre[i]) - double(clean[i])) <= 1e-5,
+                         "diff_diffusion active straddling patch must recover clean pre-mask_output");
+        }
+      }
+    }
+  };
+
+  verify_case(mask_bin, false, 0);
+  verify_case(mask_soft, false, 0);
+  verify_case(mask_soft, true, 0);
+  verify_case(mask_soft, true, 1);
+
+  for (Sampler smp : {Sampler::euler, Sampler::lcm}) {
+    const std::vector<float> mask_v(mask_bin.begin(), mask_bin.begin() + std::ptrdiff_t(vf));
+    Request req = build_req(mask_v, false, k_visual_pin);
+    req.sampler = smp;
+    req.sigmas = {1.0f, 0.65f, 0.35f, 0.0f};
+    const int n_steps = int(req.sigmas.size()) - 1;
+    if (needs_step_noise(smp)) {
+      req.step_noise_video.assign(std::size_t(n_steps - 1), std::vector<float>(vf, 0.125f));
+      req.step_noise_audio.assign(std::size_t(n_steps - 1), std::vector<float>(af, -0.125f));
+    }
+    DeviceBuf<float> d_x(noise), d_x_in(floats), d_den(floats), d_sn(floats), d_mask(mask_bin);
+    const Latents lat{d_noise.ptr, d_clean.ptr, d_mask.ptr, needs_step_noise(smp) ? d_sn.ptr : nullptr, vf, floats};
+    for (int s = 0; s < n_steps; ++s) {
+      mask_input(req, lat, s, d_x.ptr, d_x_in.ptr, stream);
+      embed::denoise(d_rows.ptr, vt, vh, vw, d_x_in.ptr, req.sigmas[std::size_t(s)], d_den.ptr, stream, d_mask.ptr);
+      CUDA_CHECK(cudaMemcpyAsync(d_den.ptr + vf, d_clean.ptr + vf, af * sizeof(float), cudaMemcpyDeviceToDevice, stream));
+      mask_output(req, lat, s, d_den.ptr, stream);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      const auto got_out = d_den.download();
+      for (std::size_t i = 0; i < vf; ++i) {
+        if (mask_bin[i] == 0.f) {
+          check::require(std::memcmp(&got_out[i], &clean[i], sizeof(float)) == 0,
+                         "3-step mask_output must preserve m_cell==0 bit-exact clean");
+        }
+      }
+      step_sampler(req, lat, s, d_den.ptr, nullptr, nullptr, d_x.ptr, stream);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto final_x = d_x.download();
+    for (std::size_t i = 0; i < vf; ++i) {
+      if (mask_bin[i] == 0.f) {
+        check::require(std::memcmp(&final_x[i], &clean[i], sizeof(float)) == 0,
+                       "final 3-step Euler/LCM latent keeps m_cell==0 bit-exact clean");
+      }
+    }
+  }
+
+  {
+    const std::vector<float> mask_v(mask_bin.begin(), mask_bin.begin() + std::ptrdiff_t(vf));
+    Request base_req = build_req(mask_v, false, 1.0f);
+    base_req.video = noise;
+    base_req.video.resize(vf);
+    base_req.clean_video.assign(clean.begin(), clean.begin() + std::ptrdiff_t(vf));
+    base_req.noise_video.assign(noise.begin(), noise.begin() + std::ptrdiff_t(vf));
+    ContextWindow win{};
+    win.layout = base_req.layout;
+    win.video_begin = 0;
+    win.video_len = vt;
+    win.pin_video = {0, 1};
+    const Request p1_req = make_window_request(base_req, win);
+    DeviceBuf<float> d_x(base_req.video), d_x_in(vf), d_wmask(p1_req.mask_video);
+    const Latents wlat{d_noise.ptr, d_clean.ptr, d_wmask.ptr, nullptr, vf, vf};
+    mask_input(p1_req, wlat, 0, d_x.ptr, d_x_in.ptr, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto got_w = d_x_in.download();
+    for (int c = 0; c < latent_channels; ++c) {
+      for (std::size_t p = 0; p < hw; ++p) {
+        const std::size_t idx0 = (std::size_t(c) * vt + 0) * hw + p;
+        check::require(std::fabs(got_w[idx0] - clean[idx0]) <= 1e-6f,
+                       "windowed Phase-1 pin_video={0,1} keeps frame 0 at m_patch=0 without cross-frame bleed");
+      }
+    }
+  }
+
+  {
+    const DeviceBuf<float> d_x(noise), d_mask(mask_bin);
+    DeviceBuf<float> d_x_in(floats);
+    const Latents lat{d_noise.ptr, d_clean.ptr, d_mask.ptr, nullptr, vf, floats};
+    for (const std::pair<int, int> bad_hw : std::initializer_list<std::pair<int, int>>{{-2, -2}, {0, 0}, {6, 0}, {5, 6}}) {
+      Request bad = build_req({}, false, 1.0f);
+      bad.video_h = bad_hw.first;
+      bad.video_w = bad_hw.second;
+      check::require(!check::error_of([&] { mask_input(bad, lat, 0, d_x.ptr, d_x_in.ptr, stream); }).empty(),
+                     "invalid H3 Request video_h/video_w with mask must fail fast");
+    }
+  }
+
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  vram.check_clean("h3_offgrid_inpaint_coupling");
+  std::printf("h3_offgrid_inpaint_coupling ok\n");
+}
+
 }
 
 int main() {
   return test_gpu::run("model_sampler", [] {
     check_bf16_prepare_slots();
     all_samplers_gpu_oracle();
+    test_h3_offgrid_inpaint_coupling();
     const std::filesystem::path root = check::data_root();
     const std::filesystem::path req_path = root.empty() ? std::filesystem::path{} : (root / "p01/crush-05mp/request.safetensors");
     const std::filesystem::path steps_path = root.empty() ? std::filesystem::path{} : (root / "p01/crush-05mp/steps.safetensors");
@@ -211,6 +444,11 @@ int main() {
     const Safetensors steps(steps_path);
 
     Request request;
+    const TensorView& nv_view = captured.at("noise_video");
+    check::require(nv_view.shape.size() == 4, "captured noise_video must have 4D CTHW shape");
+    request.video_t = int(nv_view.shape[1]);
+    request.video_h = int(nv_view.shape[2]);
+    request.video_w = int(nv_view.shape[3]);
     request.sampler = Sampler::lcm;
     request.sigmas = check::read<float>(captured, "sigmas");
     request.visual_aug = scalar_of(captured, "visual_aug");

@@ -862,6 +862,130 @@ void test_audio_state_stop_resume_roundtrip() {
                  "last_audio_state rejects out-of-bounds ndim > shape.size()");
 }
 
+void test_offgrid_patch_mask_and_window_slicing() {
+  constexpr int w = 96, h = 64, frames = 22;
+  constexpr int lh = h / 16, lw = w / 16;
+  const int t_lat = latent_frames(frames);
+  check::require(lh == 4 && lw == 6 && t_lat == 7, "96x64 22f maps to 7x4x6 latent grid");
+
+  std::vector<float> pix_bin(std::size_t(frames) * h * w, 0.f);
+  for (int f = 0; f < frames; ++f)
+    for (int y = 16; y < 48; ++y)
+      for (int x = 16; x < 64; ++x) pix_bin[(std::size_t(f) * h + y) * w + x] = 1.f;
+
+  std::vector<int> starts;
+  const std::vector<float> lat_bin =
+      inpaint::reduce_mask_to_latent(pix_bin, frames, h, w, h3_mask_grid(frames, starts));
+  const std::size_t vf = std::size_t(model::latent_channels) * t_lat * lh * lw;
+  check::require(lat_bin.size() == vf, "reduced off-grid binary mask matches CTHW size");
+  for (int c = 0; c < model::latent_channels; ++c) {
+    for (int f = 0; f < t_lat; ++f) {
+      for (int y = 0; y < lh; ++y) {
+        for (int x = 0; x < lw; ++x) {
+          const float want = (y >= 1 && y < 3 && x >= 1 && x < 4) ? 1.f : 0.f;
+          const float got = lat_bin[((std::size_t(c) * t_lat + f) * lh + y) * lw + x];
+          check::require(got == want, "reduce_mask_to_latent keeps exact 16 px cells on off-grid box");
+        }
+      }
+    }
+  }
+
+  Encoded enc;
+  enc.prompt.tags = {1, 1, 1, 1};
+  enc.prompt.states.assign(4 * model::text_dim, __nv_bfloat16{});
+  enc.canvas.t = t_lat;
+  enc.canvas.h = lh;
+  enc.canvas.w = lw;
+  enc.canvas.latent.assign(vf, 0.5f);
+  enc.canvas.mask = lat_bin;
+
+  tela_inputs in{};
+  in.prompt = "offgrid";
+  in.width = w;
+  in.height = h;
+  in.frames = frames;
+  in.seed = 19;
+
+  PackSettings settings;
+  settings.knots = {1.0f, 0.8f, 0.5f, 0.0f};
+  settings.audio_mode = AudioMode::none;
+  settings.diff_diffusion = DiffDiffusion::off;
+
+  const model::Request req = pack(enc, in, settings);
+  check::require(req.video_t == t_lat && req.video_h == lh && req.video_w == lw,
+                 "pack preserves non-square video_h=4 video_w=6");
+
+  const float sigma = req.sigmas[1];
+  const float stream_t = 1.f - sigma;
+  const float pin = std::max(stream_t, model::k_visual_pin);
+  const model::Modulation bin_mod = model::assign_modulation(req, sigma, -1.f);
+  const int ph = lh / model::patch, pw = lw / model::patch;
+  check::require(bin_mod.video_head_t.size() == std::size_t(t_lat) * ph * pw,
+                 "modulation covers all 7*2*3 video patches");
+  for (int f = 0; f < t_lat; ++f) {
+    for (int py = 0; py < ph; ++py) {
+      for (int px = 0; px < pw; ++px) {
+        const std::size_t idx = (std::size_t(f) * ph + py) * pw + px;
+        const float ti = bin_mod.timesteps[std::size_t(bin_mod.video_head_t[idx])];
+        const float want_t = (px < 2) ? stream_t : pin;
+        check::require(std::fabs(ti - want_t) < 1e-6f,
+                       "off-grid binary straddling patches get stream_t while untouched patches pin");
+      }
+    }
+  }
+
+  model::Request soft_req = req;
+  std::fill(soft_req.mask_video.begin(), soft_req.mask_video.end(), 0.f);
+  const float p00[2][2] = {{0.1f, 0.7f}, {0.2f, 0.4f}};
+  const float p01[2][2] = {{0.1f, 0.5f}, {0.2f, 0.4f}};
+  const float p10[2][2] = {{0.0f, 0.0f}, {0.0f, 0.51f}};
+  for (int c = 0; c < model::latent_channels; ++c) {
+    for (int f = 0; f < t_lat; ++f) {
+      for (int dy = 0; dy < 2; ++dy) {
+        for (int dx = 0; dx < 2; ++dx) {
+          soft_req.mask_video[((std::size_t(c) * t_lat + f) * lh + dy) * lw + dx] = p00[dy][dx];
+          soft_req.mask_video[((std::size_t(c) * t_lat + f) * lh + dy) * lw + (2 + dx)] = p01[dy][dx];
+          soft_req.mask_video[((std::size_t(c) * t_lat + f) * lh + (2 + dy)) * lw + dx] = p10[dy][dx];
+        }
+      }
+    }
+  }
+  const model::Modulation soft_mod = model::assign_modulation(soft_req, sigma, 0.5f);
+  for (int f = 0; f < t_lat; ++f) {
+    for (int py = 0; py < ph; ++py) {
+      for (int px = 0; px < pw; ++px) {
+        const std::size_t idx = (std::size_t(f) * ph + py) * pw + px;
+        const float ti = soft_mod.timesteps[std::size_t(soft_mod.video_head_t[idx])];
+        const bool active = (py == 0 && px == 0) || (py == 1 && px == 0);
+        const float want_t = active ? stream_t : pin;
+        check::require(std::fabs(ti - want_t) < 1e-6f,
+                       "diff_diffusion assigns stream_t when patch max > tau and pin when patch max == tau");
+      }
+    }
+  }
+
+  model::ContextWindow win{};
+  win.layout = req.layout;
+  win.video_begin = 2;
+  win.video_len = 5;
+  const model::Request wreq = model::make_window_request(req, win);
+  check::require(wreq.video_t == 5 && wreq.video_h == lh && wreq.video_w == lw,
+                 "make_window_request preserves video_h=4 and video_w=6");
+  check::require(wreq.mask_video.size() == std::size_t(model::latent_channels) * 5 * lh * lw,
+                 "windowed mask_video preserves full per-cell CTHW shape");
+  for (int c = 0; c < model::latent_channels; ++c) {
+    for (int f = 0; f < 5; ++f) {
+      for (int y = 0; y < lh; ++y) {
+        for (int x = 0; x < lw; ++x) {
+          const float want = req.mask_video[((std::size_t(c) * t_lat + (f + 2)) * lh + y) * lw + x];
+          const float got = wreq.mask_video[((std::size_t(c) * 5 + f) * lh + y) * lw + x];
+          check::require(got == want, "make_window_request preserves exact per-cell mask_video");
+        }
+      }
+    }
+  }
+}
+
 }
 
 int main() {
@@ -879,5 +1003,6 @@ int main() {
     test_pack_and_modulation_invariants();
     test_common_diff_threshold_and_parse();
     test_audio_state_stop_resume_roundtrip();
+    test_offgrid_patch_mask_and_window_slicing();
   });
 }

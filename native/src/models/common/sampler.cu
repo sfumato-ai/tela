@@ -23,13 +23,35 @@ __device__ __forceinline__ float effective_mask(float m, std::size_t i, std::siz
   return m;
 }
 
+template <bool HasPool>
 __global__ void mask_input_kernel(const float* x, const float* __restrict__ noise,
                                   const float* __restrict__ clean, const float* __restrict__ mask,
                                   float* x_in, std::size_t video_floats, std::size_t floats, float aug,
-                                  float audio_factor, float diff_threshold) {
+                                  float audio_factor, float diff_threshold, steps::MaskPool pool) {
   const std::size_t i = blockIdx.x * std::size_t(blockDim.x) + threadIdx.x;
   if (i >= floats) return;
-  const float m = effective_mask(mask[i], i, video_floats, diff_threshold);
+  float raw_m;
+  if constexpr (HasPool) {
+    if (i < video_floats) {
+      const std::size_t hw = std::size_t(pool.h) * std::size_t(pool.w);
+      const std::size_t w = std::size_t(pool.w);
+      const std::size_t p = std::size_t(pool.patch);
+      const std::size_t rem = i % hw;
+      const std::size_t y0 = ((rem / w) / p) * p;
+      const std::size_t x0 = ((rem % w) / p) * p;
+      const std::size_t base = (i - rem) + y0 * w + x0;
+      raw_m = mask[base];
+      for (std::size_t dy = 0; dy < p; ++dy)
+        for (std::size_t dx = 0; dx < p; ++dx)
+          raw_m = fmaxf(raw_m, mask[base + dy * w + dx]);
+    } else {
+      raw_m = mask[i];
+    }
+  } else {
+    (void)pool;
+    raw_m = mask[i];
+  }
+  const float m = effective_mask(raw_m, i, video_floats, diff_threshold);
   const float injected =
       i < video_floats ? blend(aug, clean[i], 1.f - aug, noise[i]) : __fmul_rn(clean[i], audio_factor);
   x_in[i] = blend(x[i], m, injected, 1.f - m);
@@ -527,11 +549,36 @@ namespace steps {
 
 void mask_input(const float* x, const float* noise, const float* clean, const float* mask, float* x_in,
                 std::size_t video_floats, std::size_t floats, float aug, float audio_factor, cudaStream_t stream,
-                float diff_threshold) {
-  if (mask == nullptr) return copy_floats(x, x_in, floats, stream);
+                float diff_threshold, MaskPool pool) {
+  TELA_CHECK(pool.patch >= 1, "steps::mask_input: pool.patch must be >= 1");
+  TELA_CHECK(std::isfinite(aug) && std::isfinite(audio_factor) && std::isfinite(diff_threshold),
+             "steps::mask_input: non-finite scalar parameter");
+  TELA_CHECK(video_floats <= floats, "steps::mask_input: video_floats exceeds floats");
+  const bool use_pool = (pool.patch > 1 && video_floats > 0);
+  if (use_pool) {
+    TELA_CHECK(pool.h > 0 && pool.w > 0 && (pool.h % pool.patch) == 0 && (pool.w % pool.patch) == 0,
+               "steps::mask_input: pool.h and pool.w must be positive multiples of pool.patch");
+    const std::size_t hw = std::size_t(pool.h) * std::size_t(pool.w);
+    TELA_CHECK(video_floats % hw == 0, "steps::mask_input: video_floats must be a multiple of pool.h * pool.w");
+  }
   if (floats == 0) return;
-  mask_input_kernel<<<blocks_for(floats, k_threads), k_threads, 0, stream>>>(
-      x, noise, clean, mask, x_in, video_floats, floats, aug, audio_factor, diff_threshold);
+  TELA_CHECK(x != nullptr && x_in != nullptr, "steps::mask_input: x and x_in must be non-null");
+  if (mask == nullptr) {
+    copy_floats(x, x_in, floats, stream);
+    return;
+  }
+  TELA_CHECK(clean != nullptr, "steps::mask_input: clean must be non-null when mask is provided");
+  TELA_CHECK(video_floats == 0 || noise != nullptr,
+             "steps::mask_input: noise must be non-null when video_floats > 0");
+  if (use_pool) {
+    TELA_CHECK(!overlaps(x_in, floats * sizeof(float), mask, video_floats * sizeof(float)),
+               "steps::mask_input: x_in and mask must not overlap when spatial pooling is enabled");
+    mask_input_kernel<true><<<blocks_for(floats, k_threads), k_threads, 0, stream>>>(
+        x, noise, clean, mask, x_in, video_floats, floats, aug, audio_factor, diff_threshold, pool);
+  } else {
+    mask_input_kernel<false><<<blocks_for(floats, k_threads), k_threads, 0, stream>>>(
+        x, noise, clean, mask, x_in, video_floats, floats, aug, audio_factor, diff_threshold, pool);
+  }
   CUDA_CHECK(cudaGetLastError());
 }
 

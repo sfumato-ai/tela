@@ -4,6 +4,7 @@
 #include "core/math.h"
 #include "models/h3/config.h"
 
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -46,15 +47,27 @@ __global__ void pack_audio_kernel(const float* latent, int a, float scale, float
 
 __global__ void denoise_kernel(const float* rows, int t, int h, int w, const float* x, float sigma,
                                const float* mask, float* out) {
+  const std::size_t total = std::size_t(latent_channels) * std::size_t(t) * std::size_t(h) * std::size_t(w);
   const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= std::size_t(latent_channels) * t * h * w) return;
-  const int px = int(i % w), py = int(i / w % h);
-  const int frame = int(i / (std::size_t(w) * h) % t), c = int(i / (std::size_t(w) * h * t));
-  const std::size_t row = (std::size_t(frame) * (h / 2) + py / 2) * (w / 2) + px / 2;
-  float velocity = round_bf16(rows[row * video_in + c * 4 + py % 2 * 2 + px % 2]);
-  if (mask) {
-    const float m = mask[i];
-    if (m < 1.f) velocity = __fmul_rn(velocity, fmaxf(m, 0.f));
+  if (i >= total) return;
+  const std::size_t hw = std::size_t(h) * std::size_t(w);
+  const std::size_t plane = i / hw;
+  const std::size_t rem = i - plane * hw;
+  const int py = int(rem / std::size_t(w));
+  const int px = int(rem % std::size_t(w));
+  const int frame = int(plane % std::size_t(t));
+  const int c = int(plane / std::size_t(t));
+  const std::size_t row = (std::size_t(frame) * std::size_t(h / 2) + std::size_t(py / 2)) * std::size_t(w / 2) +
+                          std::size_t(px / 2);
+  float velocity = round_bf16(rows[row * video_in + std::size_t(c) * 4 + std::size_t(py & 1) * 2 + std::size_t(px & 1)]);
+  if (mask != nullptr) {
+    const std::size_t y0 = std::size_t(py & ~1);
+    const std::size_t x0 = std::size_t(px & ~1);
+    const std::size_t base = (plane * std::size_t(h) + y0) * std::size_t(w) + x0;
+    const float m = fmaxf(fmaxf(mask[base], mask[base + 1]),
+                          fmaxf(mask[base + std::size_t(w)], mask[base + std::size_t(w) + 1]));
+    if (m <= 0.f) velocity = 0.f;
+    else if (m < 1.f) velocity = __fmul_rn(velocity, m);
   }
   out[i] = __fadd_rn(x[i], __fmul_rn(sigma, velocity));
 }
@@ -344,9 +357,16 @@ void run_head(const __nv_bfloat16* x, int n, const __nv_bfloat16* norm_weight, f
 
 void denoise(const float* rows, int t, int h, int w, const float* x, float sigma, float* out, cudaStream_t stream,
              const float* mask) {
-  require(t > 0 && h > 0 && w > 0 && h % 2 == 0 && w % 2 == 0, "denoise needs a positive latent with even height and width");
-  denoise_kernel<<<blocks_for(std::size_t(latent_channels) * t * h * w, k_block), k_block, 0, stream>>>(
-      rows, t, h, w, x, sigma, mask, out);
+  TELA_CHECK(t > 0 && h > 0 && w > 0 && (h % 2) == 0 && (w % 2) == 0,
+             "embed::denoise: t, h, w must be positive with even h and w");
+  TELA_CHECK(rows != nullptr && x != nullptr && out != nullptr && std::isfinite(sigma),
+             "embed::denoise: rows, x, out must be non-null and sigma must be finite");
+  const std::size_t total = std::size_t(latent_channels) * std::size_t(t) * std::size_t(h) * std::size_t(w);
+  if (mask != nullptr) {
+    TELA_CHECK(!overlaps(out, total * sizeof(float), mask, total * sizeof(float)),
+               "embed::denoise: out and mask must not overlap");
+  }
+  denoise_kernel<<<blocks_for(total, k_block), k_block, 0, stream>>>(rows, t, h, w, x, sigma, mask, out);
   CUDA_CHECK(cudaGetLastError());
 }
 

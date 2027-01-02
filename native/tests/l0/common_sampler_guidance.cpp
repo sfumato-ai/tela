@@ -430,11 +430,299 @@ void test_guidance_fp64_oracles_and_channels_last() {
   std::printf("  [PASS] guidance FP64 oracles (tcfg, zero_star, apg, cfg_norm channels_last, slg, locked-stream omission)\n");
 }
 
+void test_mask_input_patch_pooling_oracle_and_guards() {
+  VramScope vram;
+  auto stream = gpu::Stream::create(true);
+
+  auto oracle_mask_input = [](const std::vector<float>& x, const std::vector<float>& noise,
+                              const std::vector<float>& clean, const std::vector<float>& mask, std::size_t video_floats,
+                              float aug, float audio_factor, float diff_threshold, model::steps::MaskPool pool) {
+    const std::size_t floats = x.size();
+    std::vector<double> out(floats, 0.0);
+    const bool use_pool = (pool.patch > 1 && video_floats > 0);
+    const std::size_t hw = use_pool ? (std::size_t(pool.h) * std::size_t(pool.w)) : 1u;
+    const std::size_t w = std::size_t(pool.w);
+    const std::size_t p = std::size_t(pool.patch);
+    for (std::size_t i = 0; i < floats; ++i) {
+      float raw_m = mask[i];
+      if (use_pool && i < video_floats) {
+        const std::size_t rem = i % hw;
+        const std::size_t y0 = ((rem / w) / p) * p;
+        const std::size_t x0 = ((rem % w) / p) * p;
+        const std::size_t base = (i - rem) + y0 * w + x0;
+        raw_m = mask[base];
+        for (std::size_t dy = 0; dy < p; ++dy)
+          for (std::size_t dx = 0; dx < p; ++dx) raw_m = std::fmax(raw_m, mask[base + dy * w + dx]);
+      }
+      double m = double(raw_m);
+      if (diff_threshold >= 0.f && i < video_floats) m = (raw_m > 1e-6f && raw_m > diff_threshold) ? 1.0 : 0.0;
+      const double injected = (i < video_floats) ? (double(aug) * double(clean[i]) + (1.0 - double(aug)) * double(noise[i]))
+                                                 : (double(clean[i]) * double(audio_factor));
+      out[i] = double(x[i]) * m + injected * (1.0 - m);
+    }
+    return out;
+  };
+
+  struct Case {
+    int c, t, h, w, patch;
+    std::size_t audio_tail;
+  };
+  constexpr float k_aug = 0.999f;
+  constexpr float k_afac = 0.73f;
+
+  for (const Case& cfg : std::initializer_list<Case>{{3, 2, 6, 10, 1, 37},
+                                                    {3, 2, 6, 10, 2, 37},
+                                                    {3, 2, 6, 9, 3, 37},
+                                                    {2, 2, 8, 12, 4, 37}}) {
+    const std::size_t hw = std::size_t(cfg.h) * std::size_t(cfg.w);
+    const std::size_t planes = std::size_t(cfg.c) * std::size_t(cfg.t);
+    const std::size_t vf = planes * hw;
+    const std::size_t floats = vf + cfg.audio_tail;
+
+    const auto hx = make_wave(floats, 0.031f, 0.2f, 1.3f);
+    const auto hn = make_wave(floats, 0.053f, -0.4f, 0.9f);
+    const auto hc = make_wave(floats, 0.019f, 0.7f, 1.1f);
+    std::vector<float> hm(floats, 0.f);
+    for (std::size_t pl = 0; pl < planes; ++pl) {
+      for (int y = 0; y < cfg.h; ++y) {
+        for (int x = 0; x < cfg.w; ++x) {
+          const int py = y / cfg.patch;
+          const int px = x / cfg.patch;
+          const int dy = y % cfg.patch;
+          const int dx = x % cfg.patch;
+          const int kind = int((pl * 7u + std::size_t(py) * 5u + std::size_t(px) * 3u) % 6u);
+          float val = 0.f;
+          if (kind == 0) val = 0.f;
+          else if (kind == 1) val = (dx == cfg.patch - 1) ? 1.f : 0.f;
+          else if (kind == 2) val = (dy == cfg.patch - 1 && dx == cfg.patch - 1) ? 1.f : 0.f;
+          else if (kind == 3) val = 0.1f + 0.15f * float(dy) + 0.12f * float(dx);
+          else if (kind == 4) val = (dy == 0 && dx == 1) ? 0.5f : 0.2f;
+          else val = (dy == 0 && dx == 0) ? 2e-6f : 1e-6f;
+          hm[pl * hw + std::size_t(y) * std::size_t(cfg.w) + std::size_t(x)] = val;
+        }
+      }
+    }
+    for (std::size_t a = 0; a < cfg.audio_tail; ++a) hm[vf + a] = float(a % 5u) * 0.25f;
+
+    auto dx = DeviceArray<float>::guarded(floats);
+    auto dn = DeviceArray<float>::guarded(floats);
+    auto dc = DeviceArray<float>::guarded(floats);
+    auto dm = DeviceArray<float>::guarded(floats);
+    auto dout = DeviceArray<float>::guarded(floats);
+    dx.upload(hx);
+    dn.upload(hn);
+    dc.upload(hc);
+    dm.upload(hm);
+
+    const model::steps::MaskPool pool{cfg.h, cfg.w, cfg.patch};
+    for (float tau : {-1.f, 0.5f, 0.0f}) {
+      dout.poison_nan(stream);
+      model::steps::mask_input(dx.get(), dn.get(), dc.get(), dm.get(), dout.get(), vf, floats, k_aug, k_afac, stream,
+                               tau, pool);
+      CUDA_CHECK(cudaStreamSynchronize(stream));
+      const auto got = dout.download();
+      const auto ref = oracle_mask_input(hx, hn, hc, hm, vf, k_aug, k_afac, tau, pool);
+      for (std::size_t i = 0; i < floats; ++i) {
+        require(std::fabs(double(got[i]) - ref[i]) <= 1e-6, "mask_input patch pooling FP64 oracle mismatch");
+      }
+
+      if (cfg.patch == 2 || cfg.patch == 3) {
+        auto dinplace = DeviceArray<float>::guarded(floats);
+        dinplace.upload(hx);
+        model::steps::mask_input(dinplace.get(), dn.get(), dc.get(), dm.get(), dinplace.get(), vf, floats, k_aug,
+                                 k_afac, stream, tau, pool);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto got_ip = dinplace.download();
+        require(std::memcmp(got_ip.data(), got.data(), floats * sizeof(float)) == 0,
+                "mask_input in-place x==x_in must be bit-exact vs out-of-place");
+        dinplace.check_guards("dinplace");
+      }
+    }
+
+    if (cfg.patch == 1 || cfg.patch == 2 || cfg.patch == 3) {
+      for (float tau : {-1.f, 0.5f}) {
+        verify_graph_capture_parity(
+            stream.get(),
+            [&] {
+              model::steps::mask_input(dx.get(), dn.get(), dc.get(), dm.get(), dout.get(), vf, floats, k_aug, k_afac,
+                                       stream, tau, pool);
+            },
+            dout, [] {});
+      }
+    }
+
+    dx.check_guards("dx");
+    dn.check_guards("dn");
+    dc.check_guards("dc");
+    dm.check_guards("dm");
+    dout.check_guards("dout");
+  }
+
+  {
+    constexpr int c = 2, t = 2, h = 6, w = 10;
+    constexpr std::size_t vf = std::size_t(c) * t * h * w;
+    constexpr std::size_t floats = vf + 37u;
+    const auto hx = make_wave(floats, 0.023f, 0.1f);
+    const auto hn = make_wave(floats, 0.041f, -0.3f);
+    const auto hc = make_wave(floats, 0.017f, 0.5f);
+    std::vector<float> hm(floats, 0.f);
+    for (int pl = 0; pl < c * t; ++pl)
+      for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+          hm[std::size_t(pl) * h * w + std::size_t(y) * w + x] = (((y / 2) + (x / 2) + pl) % 3) * 0.5f;
+    for (std::size_t a = 0; a < 37u; ++a) hm[vf + a] = (a & 1u) ? 1.f : 0.f;
+
+    auto dx = DeviceArray<float>::guarded(floats);
+    auto dn = DeviceArray<float>::guarded(floats);
+    auto dc = DeviceArray<float>::guarded(floats);
+    auto dm = DeviceArray<float>::guarded(floats);
+    auto d1 = DeviceArray<float>::guarded(floats);
+    auto d2 = DeviceArray<float>::guarded(floats);
+    dx.upload(hx);
+    dn.upload(hn);
+    dc.upload(hc);
+    dm.upload(hm);
+
+    model::steps::mask_input(dx.get(), dn.get(), dc.get(), dm.get(), d1.get(), vf, floats, k_aug, k_afac, stream, -1.f,
+                             {h, w, 1});
+    model::steps::mask_input(dx.get(), dn.get(), dc.get(), dm.get(), d2.get(), vf, floats, k_aug, k_afac, stream, -1.f,
+                             {h, w, 2});
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto g1 = d1.download(), g2 = d2.download();
+    require(std::memcmp(g1.data(), g2.data(), floats * sizeof(float)) == 0,
+            "on-grid uniform 2x2 mask must be bit-exact between patch=1 and patch=2");
+
+    auto d_audio = DeviceArray<float>::guarded(37u);
+    d_audio.poison_nan(stream);
+    model::steps::mask_input(dx.get() + vf, nullptr, dc.get() + vf, dm.get() + vf, d_audio.get(), 0u, 37u, k_aug,
+                             k_afac, stream, -1.f, {h, w, 2});
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    const auto ga = d_audio.download();
+    for (std::size_t a = 0; a < 37u; ++a) {
+      const double want = double(hx[vf + a]) * double(hm[vf + a]) +
+                          double(hc[vf + a]) * double(k_afac) * (1.0 - double(hm[vf + a]));
+      require(std::fabs(double(ga[a]) - want) <= 1e-6, "video_floats=0 audio-only mask_input with null noise");
+    }
+
+    model::steps::mask_input(nullptr, nullptr, nullptr, nullptr, nullptr, 0u, 0u, k_aug, k_afac, stream, -1.f,
+                             {h, w, 2});
+
+    d1.poison_nan(stream);
+    model::steps::mask_input(dx.get(), nullptr, nullptr, nullptr, d1.get(), vf, floats, k_aug, k_afac, stream, -1.f,
+                             {h, w, 2});
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    require(d1.download() == hx, "mask=nullptr copies x verbatim");
+
+    const float nan_v = std::numeric_limits<float>::quiet_NaN();
+    const float inf_v = std::numeric_limits<float>::infinity();
+    require(!check::error_of([&] {
+              model::steps::mask_input(dx.get(), dn.get(), dc.get(), nullptr, d1.get(), vf, floats, k_aug, k_afac,
+                                       stream, -1.f, {h, w, 0});
+            }).empty(),
+            "patch=0 with mask=nullptr must fail fast");
+    require(!check::error_of([&] {
+              model::steps::mask_input(nullptr, nullptr, nullptr, nullptr, nullptr, 0u, 0u, k_aug, k_afac, stream, -1.f,
+                                       {h, w, -2});
+            }).empty(),
+            "negative patch with floats=0 must fail fast");
+    require(!check::error_of([&] {
+              model::steps::mask_input(dx.get(), dn.get(), dc.get(), dm.get(), d1.get(), vf, floats, k_aug, k_afac,
+                                       stream, -1.f, {0, w, 2});
+            }).empty(),
+            "h=0 must fail fast");
+    require(!check::error_of([&] {
+              model::steps::mask_input(dx.get(), dn.get(), dc.get(), dm.get(), d1.get(), vf, floats, k_aug, k_afac,
+                                       stream, -1.f, {h, 0, 2});
+            }).empty(),
+            "w=0 must fail fast");
+    require(!check::error_of([&] {
+              model::steps::mask_input(dx.get(), dn.get(), dc.get(), dm.get(), d1.get(), vf, floats, k_aug, k_afac,
+                                       stream, -1.f, {5, w, 2});
+            }).empty(),
+            "odd h for patch=2 must fail fast");
+    require(!check::error_of([&] {
+              model::steps::mask_input(dx.get(), dn.get(), dc.get(), dm.get(), d1.get(), vf, floats, k_aug, k_afac,
+                                       stream, -1.f, {h, 10, 3});
+            }).empty(),
+            "w % patch != 0 must fail fast");
+    require(!check::error_of([&] {
+              model::steps::mask_input(dx.get(), dn.get(), dc.get(), dm.get(), d1.get(), floats + 1u, floats, k_aug,
+                                       k_afac, stream, -1.f, {h, w, 2});
+            }).empty(),
+            "video_floats > floats must fail fast");
+    require(!check::error_of([&] {
+              model::steps::mask_input(dx.get(), dn.get(), dc.get(), dm.get(), d1.get(), vf - 1u, floats, k_aug, k_afac,
+                                       stream, -1.f, {h, w, 2});
+            }).empty(),
+            "video_floats % (h*w) != 0 must fail fast");
+    require(!check::error_of([&] {
+              model::steps::mask_input(nullptr, dn.get(), dc.get(), dm.get(), d1.get(), vf, floats, k_aug, k_afac,
+                                       stream, -1.f, {h, w, 2});
+            }).empty(),
+            "null x must fail fast");
+    require(!check::error_of([&] {
+              model::steps::mask_input(dx.get(), dn.get(), dc.get(), dm.get(), nullptr, vf, floats, k_aug, k_afac,
+                                       stream, -1.f, {h, w, 2});
+            }).empty(),
+            "null x_in must fail fast");
+    require(!check::error_of([&] {
+              model::steps::mask_input(dx.get(), dn.get(), nullptr, dm.get(), d1.get(), vf, floats, k_aug, k_afac,
+                                       stream, -1.f, {h, w, 2});
+            }).empty(),
+            "null clean must fail fast");
+    require(!check::error_of([&] {
+              model::steps::mask_input(dx.get(), nullptr, dc.get(), dm.get(), d1.get(), vf, floats, k_aug, k_afac,
+                                       stream, -1.f, {h, w, 2});
+            }).empty(),
+            "null noise when video_floats > 0 must fail fast");
+    for (float bad : {nan_v, inf_v, -inf_v}) {
+      require(!check::error_of([&] {
+                model::steps::mask_input(dx.get(), dn.get(), dc.get(), dm.get(), d1.get(), vf, floats, bad, k_afac,
+                                         stream, -1.f, {h, w, 2});
+              }).empty(),
+              "non-finite aug must fail fast");
+      require(!check::error_of([&] {
+                model::steps::mask_input(dx.get(), dn.get(), dc.get(), dm.get(), d1.get(), vf, floats, k_aug, bad,
+                                         stream, -1.f, {h, w, 2});
+              }).empty(),
+              "non-finite audio_factor must fail fast");
+      require(!check::error_of([&] {
+                model::steps::mask_input(dx.get(), dn.get(), dc.get(), dm.get(), d1.get(), vf, floats, k_aug, k_afac,
+                                         stream, bad, {h, w, 2});
+              }).empty(),
+              "non-finite diff_threshold must fail fast");
+    }
+    require(!check::error_of([&] {
+              model::steps::mask_input(dx.get(), dn.get(), dc.get(), dm.get(), dm.get(), vf, floats, k_aug, k_afac,
+                                       stream, -1.f, {h, w, 2});
+            }).empty(),
+            "x_in == mask overlap must fail fast");
+    require(!check::error_of([&] {
+              model::steps::mask_input(dx.get(), dn.get(), dc.get(), dm.get(), dm.get() + 1, vf, vf, k_aug, k_afac,
+                                       stream, -1.f, {h, w, 2});
+            }).empty(),
+            "x_in == mask + 1 partial overlap must fail fast");
+
+    d_audio.check_guards("d_audio");
+    dx.check_guards("dx");
+    dn.check_guards("dn");
+    dc.check_guards("dc");
+    dm.check_guards("dm");
+    d1.check_guards("d1");
+    d2.check_guards("d2");
+  }
+
+  CUDA_CHECK(cudaStreamSynchronize(stream));
+  vram.check_clean("mask_input_patch_pooling_oracle_and_guards");
+  std::printf("  [PASS] mask_input patch pooling FP64 oracle (p=1,2,3,4) + in-place + graph parity + guards\n");
+}
+
 }  // namespace
 
 int main() {
   return tela::test::l0::run_gpu("common_sampler_guidance", [] {
     test_velocity_to_x0_oracle_and_zero_bleed();
     test_guidance_fp64_oracles_and_channels_last();
+    test_mask_input_patch_pooling_oracle_and_guards();
   });
 }
